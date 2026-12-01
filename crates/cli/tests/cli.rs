@@ -163,6 +163,7 @@ fn notice_hook_survives_a_closed_stdout() {
         .env("AGENT_GC_DATA_DIR", home.path().join("data"))
         .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
         .args(["notice", "--hook"])
+        .stdin(std::process::Stdio::null())
         .stdout(writer)
         .stderr(std::process::Stdio::null())
         .status()

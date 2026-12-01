@@ -1,7 +1,7 @@
 //! The session-start notice: an opt-in Claude Code SessionStart hook that
 //! tells the user what Agent GC switched off since they were last told.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use agent_gc_core::chrono::{DateTime, Utc};
 use agent_gc_core::config_edit::edit_json;
@@ -37,23 +37,114 @@ pub fn notice_text(entries: &[Entry], since: DateTime<Utc>) -> Option<String> {
     ))
 }
 
-/// The hook output, if there is anything new to say; then remember now.
-pub fn hook_json(engine: &Engine) -> anyhow::Result<Option<String>> {
+/// What Claude Code tells a SessionStart hook on stdin that we use.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HookInput {
+    pub cwd: PathBuf,
+    /// The installation: the ancestor of `transcript_path` holding `projects`.
+    pub config_dir: PathBuf,
+}
+
+/// `None` on anything missing, malformed or outside a config directory.
+pub fn parse_hook_input(stdin: &str) -> Option<HookInput> {
+    let v: Value = serde_json::from_str(stdin).ok()?;
+    let cwd = PathBuf::from(v["cwd"].as_str().filter(|s| !s.is_empty())?);
+    let transcript = PathBuf::from(v["transcript_path"].as_str().filter(|s| !s.is_empty())?);
+    let config_dir = transcript
+        .ancestors()
+        .skip(1)
+        .find(|a| a.join("projects").is_dir())?
+        .to_path_buf();
+    Some(HookInput { cwd, config_dir })
+}
+
+fn k(tokens: u32) -> u32 {
+    ((tokens as u64 + 500) / 1000) as u32
+}
+
+/// The repo-budget warning for this session's repo and installation, if over.
+fn budget_text(engine: &Engine, input: &HookInput) -> Option<String> {
+    use agent_gc_core::budget::{read_budget, repo_root, BudgetFile};
+    let repo = repo_root(&input.cwd)?;
+    // Cheap path: most repositories have no budget file.
+    let BudgetFile::Budget(limit) = read_budget(&repo) else {
+        return None;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let want = canon(&input.config_dir);
+    let rb = engine.repo_budget(&input.cwd)?;
+    let i = rb.installs.iter().find(|i| canon(&i.config_dir) == want)?;
+    let measured = i.measured?;
+    if !i.over {
+        return None;
+    }
+    let mut s = format!(
+        "Sessions in this repo start at {}k tokens (budget {}k): repo {}k, your setup {}k",
+        k(measured),
+        k(limit),
+        k(i.repo_part),
+        k(i.machine_part.unwrap_or(0))
+    );
+    if !i.heaviest_machine.is_empty() {
+        let list: Vec<String> = i
+            .heaviest_machine
+            .iter()
+            .take(3)
+            .map(|(n, t)| format!("{n} {}k", k(*t)))
+            .collect();
+        s.push_str(&format!(" \u{2014} {}", list.join(", ")));
+    }
+    s.push_str(". Run `agent-gc budget repo` for the breakdown.");
+    Some(s)
+}
+
+/// The hook output, if there is anything to say. The switch-off notice is
+/// told once (then remembered); the budget warning at every session start
+/// while the repository is over.
+pub fn hook_json(engine: &Engine, input: Option<&HookInput>) -> anyhow::Result<Option<String>> {
     let mut settings = engine.store.settings_strict()?;
     let since = settings.notice_seen.unwrap_or(DateTime::UNIX_EPOCH);
     let now = Utc::now();
-    let Some(text) = notice_text(&engine.graveyard().list(), since) else {
-        return Ok(None);
+    let switched = notice_text(&engine.graveyard().list(), since);
+    let budget = input.and_then(|i| budget_text(engine, i));
+    let text = match (&switched, budget) {
+        (None, None) => return Ok(None),
+        (Some(a), Some(b)) => format!("{a}\n\n{b}"),
+        (Some(a), None) => a.clone(),
+        (None, Some(b)) => b,
     };
     let out = serde_json::to_string(&json!({ "systemMessage": text }))?;
-    settings.notice_seen = Some(now);
-    engine.store.save_settings(&settings)?;
+    if switched.is_some() {
+        settings.notice_seen = Some(now);
+        engine.store.save_settings(&settings)?;
+    }
     Ok(Some(out))
+}
+
+/// The hook's stdin, unless it is a terminal. Capped in size and in time: a
+/// parent that never closes the pipe must not hold up the session start.
+fn read_stdin() -> String {
+    use std::io::{IsTerminal as _, Read as _};
+    if std::io::stdin().is_terminal() {
+        return String::new();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        let _ = std::io::stdin()
+            .lock()
+            .take(64 * 1024)
+            .read_to_string(&mut buf);
+        let _ = tx.send(buf);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_default()
 }
 
 /// `agent-gc notice --hook`: on any error, say nothing; always succeed.
 pub fn run_hook() {
-    let out = Engine::system().and_then(|e| hook_json(&e));
+    let input = parse_hook_input(&read_stdin());
+    let out = Engine::system().and_then(|e| hook_json(&e, input.as_ref()));
     if let Ok(Some(json)) = out {
         // Not println!: it panics (exit 101) when stdout is closed.
         use std::io::Write as _;
@@ -257,7 +348,7 @@ mod tests {
         let e = engine(d.path());
         put(&e, "big", 19_000);
         fs::write(e.store.root().join("settings.json"), "{ not json").unwrap();
-        assert!(hook_json(&e).is_err());
+        assert!(hook_json(&e, None).is_err());
         // run_hook swallows the error; the corrupt file is not overwritten.
         assert_eq!(
             fs::read_to_string(e.store.root().join("settings.json")).unwrap(),
@@ -270,14 +361,136 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let e = engine(d.path());
         put(&e, "big", 19_000);
-        let out = hook_json(&e).unwrap().unwrap();
+        let out = hook_json(&e, None).unwrap().unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(v["systemMessage"]
             .as_str()
             .unwrap()
             .starts_with("Agent GC switched off big"));
         assert_eq!(v.as_object().unwrap().len(), 1);
-        assert_eq!(hook_json(&e).unwrap(), None);
+        assert_eq!(hook_json(&e, None).unwrap(), None);
+    }
+
+    /// A repo with a 5k budget and one measured 9k session in installation `home/.claude`.
+    fn budget_fixture(d: &Path, start: u32) -> (Engine, HookInput) {
+        let home = d.join("home");
+        let repo = d.join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+        fs::write(
+            repo.join(".agent-gc.toml"),
+            "[budget]\nmax_start_tokens = 5000\n",
+        )
+        .unwrap();
+        let cfg = home.join(".claude");
+        let proj = cfg
+            .join("projects")
+            .join(agent_gc_core::claude::measure::encode_project_dir(&repo));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(12000)).unwrap();
+        let user = json!({"type":"user","cwd":repo});
+        let asst = json!({"type":"assistant","isSidechain":false,"sessionId":"s1",
+            "timestamp":Utc::now().to_rfc3339(),
+            "message":{"usage":{"input_tokens":start,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+        fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+        let input = HookInput {
+            cwd: repo,
+            config_dir: cfg,
+        };
+        (engine(&home), input)
+    }
+
+    fn message(out: Option<String>) -> String {
+        let v: Value = serde_json::from_str(&out.unwrap()).unwrap();
+        v["systemMessage"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn parse_hook_input_cases() {
+        let d = tempfile::tempdir().unwrap();
+        let cfg = d.path().join("cfg");
+        fs::create_dir_all(cfg.join("projects/p")).unwrap();
+        let t = cfg.join("projects/p/s.jsonl");
+        let ok = json!({"cwd":"/w/app","transcript_path":t,"session_id":"x"}).to_string();
+        assert_eq!(
+            parse_hook_input(&ok),
+            Some(HookInput {
+                cwd: "/w/app".into(),
+                config_dir: cfg.clone()
+            })
+        );
+        assert_eq!(parse_hook_input(""), None);
+        assert_eq!(parse_hook_input("not json"), None);
+        assert_eq!(parse_hook_input("{}"), None);
+        let outside = json!({"cwd":"/w/app","transcript_path":d.path().join("x/s.jsonl")});
+        assert_eq!(parse_hook_input(&outside.to_string()), None);
+    }
+
+    #[test]
+    fn over_budget_adds_budget_line_every_time() {
+        let d = tempfile::tempdir().unwrap();
+        let (e, input) = budget_fixture(d.path(), 9000);
+        for _ in 0..2 {
+            let m = message(hook_json(&e, Some(&input)).unwrap());
+            assert!(
+                m.starts_with(
+                    "Sessions in this repo start at 9k tokens (budget 5k): repo 1k, your setup 8k"
+                ),
+                "{m}"
+            );
+            assert!(m.contains("~/.claude/CLAUDE.md 3k"), "{m}");
+            assert!(
+                m.ends_with(". Run `agent-gc budget repo` for the breakdown."),
+                "{m}"
+            );
+        }
+        // No budget file: nothing, without needing the engine's report.
+        fs::remove_file(input.cwd.join(".agent-gc.toml")).unwrap();
+        assert_eq!(hook_json(&e, Some(&input)).unwrap(), None);
+    }
+
+    #[test]
+    fn under_budget_adds_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let (e, input) = budget_fixture(d.path(), 4000);
+        assert_eq!(hook_json(&e, Some(&input)).unwrap(), None);
+        // A different installation's config dir matches nothing.
+        let (e, mut input) = budget_fixture(&d.path().join("o"), 9000);
+        input.config_dir = d.path().join("elsewhere");
+        assert_eq!(hook_json(&e, Some(&input)).unwrap(), None);
+        // No input at all: the switch-off part only.
+        assert_eq!(hook_json(&e, None).unwrap(), None);
+    }
+
+    #[test]
+    fn switch_off_notice_still_once() {
+        let d = tempfile::tempdir().unwrap();
+        let (e, input) = budget_fixture(d.path(), 9000);
+        put(&e, "big", 19_000);
+        let first = message(hook_json(&e, Some(&input)).unwrap());
+        assert!(first.contains("Agent GC switched off big"), "{first}");
+        let second = message(hook_json(&e, Some(&input)).unwrap());
+        assert!(!second.contains("switched off"), "{second}");
+        assert!(second.starts_with("Sessions in this repo"), "{second}");
+    }
+
+    #[test]
+    fn both_parts_joined() {
+        let d = tempfile::tempdir().unwrap();
+        let (e, input) = budget_fixture(d.path(), 9000);
+        put(&e, "big", 19_000);
+        let m = message(hook_json(&e, Some(&input)).unwrap());
+        let (a, b) = m.split_once("\n\n").expect(&m);
+        assert!(a.starts_with("Agent GC switched off big"));
+        assert!(b.starts_with("Sessions in this repo start at 9k"));
+    }
+
+    #[test]
+    fn budget_part_does_not_touch_notice_seen() {
+        let d = tempfile::tempdir().unwrap();
+        let (e, input) = budget_fixture(d.path(), 9000);
+        hook_json(&e, Some(&input)).unwrap().unwrap();
+        assert_eq!(e.store.settings_strict().unwrap().notice_seen, None);
     }
 
     const SETTINGS: &str = r#"{
