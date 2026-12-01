@@ -112,19 +112,54 @@ pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
     out
 }
 
-/// The line `limits on` prints. The status line clause only when some install
-/// had a status line of its own that is now wrapped.
-fn on_message(engine: &Engine, n: usize) -> String {
+/// How many Claude installations have our status line installed now.
+fn installs_on(engine: &Engine) -> usize {
+    engine
+        .installs()
+        .iter()
+        .filter(|(_, inst)| inst.agent == AgentKind::Claude)
+        .filter(|(_, inst)| {
+            read_settings(&inst.config_dir.join("settings.json"))
+                .map(|v| status_line_is_ours(&v))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+/// The line `limits on` prints, given how many installations it `changed`.
+/// The status line clause only when some install had a status line of its
+/// own that is now wrapped.
+fn on_message(engine: &Engine, changed: usize) -> String {
     let wrapped = engine.store.settings().wrapped_status_line;
     let any = engine
         .installs()
         .iter()
         .any(|(_, inst)| inst.agent == AgentKind::Claude && wrapped.contains_key(&inst.id));
-    let mut msg = format!("limits status line is on in {n} Claude Code installation(s)");
+    let on = installs_on(engine);
+    let mut msg = if changed == 0 {
+        format!("limits status line is already on in {on} Claude Code installation(s)")
+    } else {
+        format!("limits status line is on in {on} Claude Code installation(s) ({changed} changed)")
+    };
     if any {
         msg.push_str("; an existing status line is kept and still shown");
     }
     msg
+}
+
+/// The line `limits off` prints, given how many installations it `changed`.
+fn off_message(engine: &Engine, changed: usize) -> String {
+    let others = owner::users(&engine.store.settings());
+    if !others.is_empty() {
+        format!(
+            "limits is off; the status line stays for {}",
+            others.join(", ")
+        )
+    } else if changed == 0 {
+        "limits status line is already off".to_string()
+    } else {
+        format!("limits status line is off ({changed} installation(s) changed)")
+    }
 }
 
 /// `agent-gc limits on|off|status`.
@@ -137,15 +172,7 @@ pub fn limits(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
         Some("off") => {
             let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
             let n = owner::release(engine, &exe, owner::LIMITS)?;
-            let others = owner::users(&engine.store.settings());
-            if others.is_empty() {
-                println!("limits status line is off ({n} installation(s) changed)");
-            } else {
-                println!(
-                    "limits is off; the status line stays for {}",
-                    others.join(", ")
-                );
-            }
+            println!("{}", off_message(engine, n));
         }
         Some("status") => {
             for line in status(engine, Utc::now()) {
@@ -228,11 +255,31 @@ mod tests {
         let msg = on_message(&e, n);
         assert_eq!(
             msg,
-            "limits status line is on in 1 Claude Code installation(s)"
+            "limits status line is on in 1 Claude Code installation(s) (1 changed)"
         );
         let (_d, e, _path) = setup(Some(USER));
         let n = set_limits(&e, Path::new(EXE), true, None).unwrap();
         assert!(on_message(&e, n).ends_with("an existing status line is kept and still shown"));
+    }
+
+    #[test]
+    fn repeated_on_and_off_say_already() {
+        let (_d, e, _path) = setup(Some(r#"{"x":1}"#));
+        let exe = Path::new(EXE);
+        set_limits(&e, exe, true, None).unwrap();
+        let n = set_limits(&e, exe, true, None).unwrap();
+        assert_eq!(n, 0);
+        assert_eq!(
+            on_message(&e, n),
+            "limits status line is already on in 1 Claude Code installation(s)"
+        );
+        let n = set_limits(&e, exe, false, None).unwrap();
+        assert_eq!(
+            off_message(&e, n),
+            "limits status line is off (1 installation(s) changed)"
+        );
+        let n = set_limits(&e, exe, false, None).unwrap();
+        assert_eq!(off_message(&e, n), "limits status line is already off");
     }
 
     #[test]
