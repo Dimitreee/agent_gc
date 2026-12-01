@@ -9,7 +9,7 @@ description: "Install Agent GC, see your own start cost, and switch off what you
 brew install dimitreee/tap/agent-gc
 ```
 
-No Homebrew? `npx agent-gc-cli` works too. All options: [Install](/agent_gc/install/).
+No Homebrew? `npm i -g agent-gc-cli`. To try it without installing, `npx agent-gc-cli scan` — but the steps below need a permanent install. All options: [Install](/agent_gc/install/).
 
 ## 2. See your receipt
 
@@ -43,12 +43,13 @@ agent-gc
 
 Arrows move, space switches a source off or on, `o` switches off everything unused for 30 days (after asking), `q` quits. The next session starts without it.
 
-Changed your mind? Switch it back on the same way, or list everything that can be put back:
+Changed your mind? Switch it back on the same way (space again), or from the shell:
 
 ```sh
-agent-gc restore         # what can be put back
-agent-gc restore <id>    # put one back
+agent-gc toggle claude:~/.claude mcp:global:meshy on
 ```
+
+`agent-gc scan --json` lists the installation and source ids.
 
 ## 4. Let it run on its own (optional)
 
@@ -57,5 +58,12 @@ agent-gc auto on
 ```
 
 This is the one-time confirmation for automatic mode: Agent GC then cleans up every hour and switches off sources unused for 30 days — always reversibly. [What it will and won't do](/agent_gc/features/cleaning/).
+
+Whatever automatic mode cleaned or switched off is listed by `restore`:
+
+```sh
+agent-gc restore         # what can be put back
+agent-gc restore <id>    # put one back
+```
 
 `agent-gc notify on` adds one line at the next session start when something was switched off.

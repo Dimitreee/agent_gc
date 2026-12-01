@@ -53,6 +53,25 @@ const rules = [
 		},
 	},
 	{
+		name: 'newcomer-path',
+		test(files) {
+			const home = files.get('index.html') ?? '';
+			const qs = files.get('quick-start/index.html') ?? '';
+			// npx leaves no `agent-gc` on PATH: offer a permanent npm install instead.
+			if (!home.includes('npm i -g agent-gc-cli')) return 'index.html: npm tab must be "npm i -g agent-gc-cli"';
+			for (const [path, html] of [['index.html', home], ['quick-start/index.html', qs]]) {
+				if (/npx agent-gc-cli(?! scan)/.test(html)) return `${path}: bare "npx agent-gc-cli" is followed by agent-gc commands that npx does not provide`;
+			}
+			// A source switched off by hand comes back with toggle, not restore.
+			const back = qs.indexOf('Let it run on its own');
+			if (back < 0 || qs.indexOf('agent-gc restore') < back) return 'quick-start: agent-gc restore must only appear under automatic mode';
+			if (!/agent-gc toggle \S+ \S+ on/.test(qs.replace(/<[^>]+>/g, ''))) return 'quick-start: missing how to switch a source back on (agent-gc toggle … on)';
+			// Removed items expire (README: a day / a week).
+			if (!home.includes('can be brought back for a while')) return 'index.html: restore promise must say "for a while"';
+			return null;
+		},
+	},
+	{
 		name: 'cli-complete',
 		test(files) {
 			// Every command in USAGE (crates/cli/src/main.rs) must be documented.

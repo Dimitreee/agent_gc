@@ -36,7 +36,7 @@ import Receipt from '../../components/Receipt.astro';
 	</TabItem>
 	<TabItem label="npm">
 		```sh
-		npx agent-gc-cli
+		npm i -g agent-gc-cli
 		```
 	</TabItem>
 	<TabItem label="curl">
@@ -51,7 +51,7 @@ Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent
 ## What it won't do without asking
 
 - **Nothing is removed or switched off** until you confirm once.
-- **Everything it removes or switches off can be brought back.**
+- **Everything it removes or switches off can be brought back for a while** — a switched-off source can be switched back on at any time.
 - **It never kills an agent session**, never touches agent memory and never deletes a config.
 - **Nothing leaves your machine** — no telemetry, no network calls.
 
