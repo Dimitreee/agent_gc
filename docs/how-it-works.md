@@ -57,7 +57,7 @@ flowchart LR
     subgraph Heaps
         H1[tmp]
         H2[transcripts]
-        H3[plugin temp / versions]
+        H3[plugin temp / versions<br/>edit history]
         H4[worktrees / worktree records]
         H5[orphaned helpers]
         H6[idle sessions]
@@ -128,6 +128,7 @@ The heaps and their policies:
 | plugin temp | old | 1 d | – | – | yes | interrupted installs (`temp_*`) |
 | plugin version | old | 7 d | 7 d | yes | yes | anchored by `installPath` in every installation's `installed_plugins.json` |
 | transcript | old | `cleanupPeriodDays` (≥ 1 d) | – | yes | yes | the agent's own retention setting |
+| edit history | old | 1 d | – | yes | yes | `file-history/<session>`: `Garbage` only once the session's transcript is gone, so `/resume` and `/rewind` keep working |
 | worktree | old | 3 d (HEAD, reflog) | – | – | yes | `Garbage` only if clean **and** HEAD is an ancestor of the default branch |
 | worktree records | old | – | – | – | yes | `git worktree prune` for records whose directory is gone |
 

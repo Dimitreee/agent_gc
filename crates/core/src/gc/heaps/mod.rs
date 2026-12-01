@@ -1,11 +1,13 @@
 //! One heap per kind of garbage.
 
+pub mod file_history;
 pub mod plugin;
 pub mod procs;
 pub mod tmp;
 pub mod transcript;
 pub mod worktree;
 
+pub use file_history::FileHistoryHeap;
 pub use plugin::{PluginTempHeap, PluginVersionHeap};
 pub use procs::{IdleSessionHeap, OrphanHeap};
 pub use tmp::TmpHeap;

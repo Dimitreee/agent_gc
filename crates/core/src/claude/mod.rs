@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::agent::Agent;
-use crate::gc::heaps::{PluginTempHeap, PluginVersionHeap, TranscriptHeap};
+use crate::gc::heaps::{FileHistoryHeap, PluginTempHeap, PluginVersionHeap, TranscriptHeap};
 use crate::gc::Heap;
 use crate::model::{Installation, Measurement, Source};
 use crate::store::Store;
@@ -45,6 +45,7 @@ impl Agent for ClaudeAgent {
             Box::new(TranscriptHeap { config_dir: dir() }),
             Box::new(PluginTempHeap { config_dir: dir() }),
             Box::new(PluginVersionHeap { config_dir: dir() }),
+            Box::new(FileHistoryHeap { config_dir: dir() }),
         ]
     }
 }

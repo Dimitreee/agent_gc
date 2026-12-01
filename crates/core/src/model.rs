@@ -66,6 +66,7 @@ pub enum GarbageKind {
     IdleSession,
     Worktree,
     WorktreePrune,
+    FileHistory,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
