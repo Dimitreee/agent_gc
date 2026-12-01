@@ -441,6 +441,7 @@ mod sched_settings_tests {
         assert_eq!(s.sched.same_err, (3, 4));
         let p: Settings = serde_json::from_str(r#"{"sched":{"enabled":true}}"#).unwrap();
         assert!(p.sched.enabled);
-        assert_eq!(p.sched.subagent_hard_tokens, 240_000);
+        assert_eq!(p.sched.subagent_soft_tokens, 110_000);
+        assert_eq!(p.sched.subagent_hard_tokens, 230_000);
     }
 }

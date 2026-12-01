@@ -390,7 +390,7 @@ mod tests {
             &mut st,
             &bash("x"),
             &[],
-            Some(240_000),
+            Some(230_000),
             None,
             true,
             None,
@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(
             r,
             Output::Deny(
-                "agent-gc: stopped — subagent quota of 240k tokens used. Return what you have found to the parent.".into()
+                "agent-gc: stopped — subagent quota of 230k tokens used. Return what you have found to the parent.".into()
             )
         );
         let mut st = AgentState::default();
@@ -407,7 +407,7 @@ mod tests {
             &mut st,
             &bash("x"),
             &[],
-            Some(160_999),
+            Some(110_999),
             None,
             true,
             None,
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(
             r,
             Output::Note(
-                "agent-gc: warned — subagent used 160k of its 240k quota. Wrap up and report."
+                "agent-gc: warned — subagent used 110k of its 230k quota. Wrap up and report."
                     .into()
             )
         );
