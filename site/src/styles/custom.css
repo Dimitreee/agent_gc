@@ -1,0 +1,11 @@
+/* Cool teal accent — never red/orange for primary actions. */
+:root {
+	--sl-color-accent-low: #0b2e33;
+	--sl-color-accent: #1f8a96;
+	--sl-color-accent-high: #b8e6ec;
+}
+:root[data-theme='light'] {
+	--sl-color-accent-low: #cfeff3;
+	--sl-color-accent: #137480;
+	--sl-color-accent-high: #0b3a40;
+}

@@ -1,0 +1,59 @@
+// Post-build guards for the docs site. Exits 1 on the first failed rule.
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative } from 'node:path';
+
+const DIST = new URL('../dist/', import.meta.url).pathname;
+const BASE = '/agent_gc/';
+
+function walk(dir, out = new Map()) {
+	for (const name of readdirSync(dir)) {
+		const p = join(dir, name);
+		if (statSync(p).isDirectory()) walk(p, out);
+		else if (p.endsWith('.html')) out.set(relative(DIST, p), readFileSync(p, 'utf8'));
+	}
+	return out;
+}
+
+/** @type {{ name: string, test: (files: Map<string, string>) => string | null }[]} */
+const rules = [
+	{
+		name: 'no-third-party',
+		test(files) {
+			const banned = /googletagmanager|google-analytics|plausible|fonts\.googleapis|fonts\.gstatic/;
+			const remoteScript = /<script[^>]*\ssrc="https?:/;
+			const remoteStyle = /<link[^>]*rel="stylesheet"[^>]*href="https?:/;
+			for (const [path, html] of files) {
+				if (banned.test(html)) return `${path}: analytics or remote font host`;
+				if (remoteScript.test(html)) return `${path}: remote <script src>`;
+				if (remoteStyle.test(html)) return `${path}: remote stylesheet`;
+			}
+			return null;
+		},
+	},
+	{
+		name: 'base-path',
+		test(files) {
+			const rootRef = /\s(?:href|src)="(\/[^"]*)"/g;
+			for (const [path, html] of files) {
+				for (const [, url] of html.matchAll(rootRef)) {
+					if (!url.startsWith(BASE) && !url.startsWith('//')) return `${path}: ${url} is outside ${BASE}`;
+				}
+			}
+			return null;
+		},
+	},
+];
+
+const files = existsSync(DIST) ? walk(DIST) : new Map();
+if (files.size === 0) {
+	console.error('check-dist: dist/ is empty — run npm run build first');
+	process.exit(1);
+}
+for (const rule of rules) {
+	const err = rule.test(files);
+	if (err) {
+		console.error(`check-dist [${rule.name}] ${err}`);
+		process.exit(1);
+	}
+}
+console.log(`check-dist: ${rules.length} rules passed on ${files.size} pages`);
