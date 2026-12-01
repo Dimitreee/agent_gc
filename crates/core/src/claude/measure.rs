@@ -220,6 +220,83 @@ pub fn measure_dir(config_dir: &Path) -> Vec<Measurement> {
         .collect()
 }
 
+/// Claude Code's directory name for a working directory: every character
+/// outside `[A-Za-z0-9]` becomes `-`.
+pub fn encode_project_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The `cwd` of the first transcript line that records one.
+fn transcript_cwd(path: &Path) -> Option<PathBuf> {
+    let file = fs::File::open(path).ok()?;
+    BufReader::new(file)
+        .lines()
+        .map_while(|l| l.ok())
+        .filter(|l| l.contains("\"cwd\""))
+        .find_map(|l| {
+            let v: Value = serde_json::from_str(&l).ok()?;
+            v["cwd"].as_str().map(PathBuf::from)
+        })
+}
+
+/// Start-cost measurements of the sessions that ran in `repo` or inside it.
+/// Only project directories named like the repo are opened; the transcript's
+/// own `cwd` decides membership (by path components, so `/w/app-old` is not
+/// inside `/w/app`).
+pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
+    let prefix = encode_project_dir(repo);
+    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for project in projects.filter_map(|e| e.ok()) {
+        if !project.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        for path in files
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        {
+            if !transcript_cwd(&path).is_some_and(|cwd| cwd.starts_with(repo)) {
+                continue;
+            }
+            let Ok(file) = fs::File::open(&path) else {
+                continue;
+            };
+            if let Some((session_id, at, start_tokens)) = start_cost(BufReader::new(file)) {
+                out.push(Measurement {
+                    session_id,
+                    at,
+                    start_tokens,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A repository's typical start cost: the 7-day median, or the median of its
+/// newest 10 sessions when fewer than 3 fall in the window.
+pub fn repo_headline(ms: &[Measurement], now: DateTime<Utc>) -> Option<u32> {
+    let in_window = ms
+        .iter()
+        .filter(|m| m.at > now - Duration::days(7) && m.at <= now)
+        .count();
+    if in_window >= 3 {
+        return headline(ms, now);
+    }
+    let mut newest: Vec<&Measurement> = ms.iter().filter(|m| m.at <= now).collect();
+    newest.sort_by_key(|m| std::cmp::Reverse(m.at));
+    median(newest.iter().take(10).map(|m| m.start_tokens).collect())
+}
+
 fn median(mut v: Vec<u32>) -> Option<u32> {
     if v.is_empty() {
         return None;
@@ -359,5 +436,59 @@ mod tests {
         let out = hook_outputs(Cursor::new(success("PostToolUse", json)));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "lint: 2 warnings");
+    }
+
+    #[test]
+    fn encodes_like_claude_code() {
+        assert_eq!(
+            encode_project_dir(Path::new("/Users/a/Personal")),
+            "-Users-a-Personal"
+        );
+        assert_eq!(encode_project_dir(Path::new("/w/my.app")), "-w-my-app");
+    }
+
+    fn write_session(config: &Path, dir: &str, file: &str, cwd: &str, session: &str, at: &str) {
+        let d = config.join("projects").join(dir);
+        fs::create_dir_all(&d).unwrap();
+        let text = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"user","cwd":cwd}),
+            ASSISTANT
+                .replace("\"s1\"", &format!("\"{session}\""))
+                .replace("2026-11-30T10:34:10.781Z", at)
+        );
+        fs::write(d.join(file), text).unwrap();
+    }
+
+    #[test]
+    fn subdirectory_sessions_count_sibling_prefix_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        let t = "2026-11-30T10:00:00Z";
+        write_session(c, "-w-app", "a.jsonl", "/w/app", "root", t);
+        write_session(c, "-w-app-sub", "b.jsonl", "/w/app/sub", "sub", t);
+        write_session(c, "-w-app-old", "c.jsonl", "/w/app-old", "old", t);
+        let mut ids: Vec<String> = repo_measurements(c, Path::new("/w/app"))
+            .into_iter()
+            .map(|m| m.session_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["root", "sub"]);
+    }
+
+    #[test]
+    fn repo_headline_falls_back_to_last_ten() {
+        let now = Utc::now();
+        assert_eq!(repo_headline(&[], now), None);
+        let recent = [m(1, 10, now), m(2, 30, now)];
+        // fewer than 3 in the window: median of the newest ten overall
+        let mut ms: Vec<Measurement> = recent.to_vec();
+        for i in 0..12 {
+            ms.push(m(10 + i, 100 + i as u32, now));
+        }
+        // newest ten: 10, 30, then 100..=107 -> sorted median of 10 values
+        assert_eq!(repo_headline(&ms, now), Some(102));
+        let three = [m(1, 10, now), m(2, 30, now), m(3, 20, now), m(20, 999, now)];
+        assert_eq!(repo_headline(&three, now), Some(20));
     }
 }
