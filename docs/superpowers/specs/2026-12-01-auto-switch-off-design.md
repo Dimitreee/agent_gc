@@ -44,7 +44,7 @@ The point of Agent GC is that it cleans up on its own. Today it collects leftove
 
 New `GarbageKind::ContextSource`, one object per source of an installation that is enabled and toggleable (`Source::idle` from #9 is the starting point).
 
-- **Generation:** old (checked daily, and on agent exit in live mode).
+- **Generation:** old. Live mode already sleeps until the exact moment an object stops being alive only because of time (`next_due`), so a source is checked when its 30 days run out, and in the daily old collection.
 - **`last_touch`:** the later of
   - the last time the source was used (newest transcript in which its skill, `mcp__<server>`, or slash command appears), and
   - the first time Agent GC saw it enabled (recorded in the store on first scan; seeded from `installedAt` for plugins when available).
@@ -69,7 +69,7 @@ Reclaim calls the existing `set_enabled(false)` (atomic config edit with a backu
 
 ### Optional budget
 
-`max_start_tokens` per installation in Agent GC's own settings (set from the TUI/app or `agent-gc budget <install> <tokens>|off`). With a budget, plan orders dead context sources by tokens, heaviest first, and stops once the measured start cost minus what it has switched off fits the budget. Without one, every dead source is taken.
+`max_start_tokens` per installation in Agent GC's own settings, set with `agent-gc budget <install> <tokens>|off` (TUI/app controls later). With a budget, plan orders dead context sources by tokens, heaviest first, and stops once the measured start cost minus what it has switched off fits the budget. Without one, every dead source is taken.
 
 ### Telling the user
 
