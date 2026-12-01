@@ -194,6 +194,10 @@ impl ContextSourceHeap {
         if matches!(hold, Hold::None) && !usage_complete {
             hold = Hold::Unknown("transcripts cannot be read".into());
         }
+        // Without the records every plugin would look first seen at install.
+        if matches!(hold, Hold::None) && !store.first_seen_readable() {
+            hold = Hold::Unknown("Agent GC's first_seen.json cannot be read".into());
+        }
         // Only on a reliable read: with settings unreadable, sources Agent
         // GC switched off may look enabled.
         if !matches!(hold, Hold::Unknown(_)) {
@@ -722,6 +726,16 @@ mod tests {
         let unknown = all_unknown(&f);
         chmod(&settings, 0o644);
         assert!(unknown);
+    }
+
+    #[test]
+    fn corrupt_first_seen_record_is_unknown_and_kept() {
+        let f = fixture();
+        installed_days_ago(&f, "tiny@m", 60);
+        let path = f.store.root().join("first_seen.json");
+        fs::write(&path, "{oops").unwrap();
+        assert!(all_unknown(&f), "re-seeded from installedAt");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{oops", "overwritten");
     }
 
     #[test]

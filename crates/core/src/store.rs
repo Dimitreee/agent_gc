@@ -218,13 +218,30 @@ impl Store {
     pub fn save_registry(&self, r: &ProcessRegistry) -> Result<()> {
         self.write("registry.json", r)
     }
+    /// The first-seen records for a read-modify-write: a missing file is
+    /// empty, an unreadable one is an error, never an empty map that would
+    /// overwrite (and so re-start) every record.
+    fn first_seen_strict(&self) -> Result<BTreeMap<String, DateTime<Utc>>> {
+        match fs::read(self.root.join("first_seen.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .context("Agent GC's first_seen.json is unreadable; it is kept as it is"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Whether the first-seen records can be read (or do not exist yet).
+    pub fn first_seen_readable(&self) -> bool {
+        self.first_seen_strict().is_ok()
+    }
     /// When `key` was first seen; records now on the first call.
     pub fn first_seen(&self, key: &str) -> DateTime<Utc> {
-        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        let now = Utc::now();
+        let Ok(mut all) = self.first_seen_strict() else {
+            return now;
+        };
         if let Some(t) = all.get(key) {
             return *t;
         }
-        let now = Utc::now();
         all.insert(key.to_string(), now);
         let _ = self.write("first_seen.json", &all);
         now
@@ -235,13 +252,13 @@ impl Store {
         all.get(key).copied()
     }
     pub fn set_first_seen(&self, key: &str, at: DateTime<Utc>) -> Result<()> {
-        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        let mut all = self.first_seen_strict()?;
         all.insert(key.to_string(), at);
         self.write("first_seen.json", &all)
     }
     /// Forget keys not in `keep` (things that are no longer unreferenced).
     pub fn retain_first_seen(&self, prefix: &str, keep: &[String]) -> Result<()> {
-        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        let mut all = self.first_seen_strict()?;
         let before = all.len();
         all.retain(|k, _| !k.starts_with(prefix) || keep.contains(k));
         if all.len() != before {
