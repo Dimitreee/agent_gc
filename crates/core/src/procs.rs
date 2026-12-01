@@ -31,35 +31,108 @@ pub struct SystemProcesses;
 
 impl ProcessTable for SystemProcesses {
     fn list(&self) -> Vec<Proc> {
-        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        use sysinfo::System;
         let mut sys = System::new();
-        sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing()
-                .with_cmd(UpdateKind::Always)
-                .with_cwd(UpdateKind::Always)
-                .with_memory(),
-        );
-        sys.processes()
-            .values()
-            .map(|p| Proc {
-                pid: p.pid().as_u32(),
-                ppid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
-                name: p.name().to_string_lossy().to_string(),
-                cmdline: p
-                    .cmd()
-                    .iter()
-                    .map(|a| a.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                start_time: p.start_time(),
-                cwd: p.cwd().map(Path::to_path_buf),
-                rss: p.memory(),
-                stopped: p.status() == sysinfo::ProcessStatus::Stop,
-            })
-            .collect()
+        refresh(&mut sys, false);
+        sys.processes().values().map(to_proc).collect()
     }
+}
+
+fn refresh(sys: &mut sysinfo::System, cpu: bool) {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let mut kind = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_cwd(UpdateKind::Always)
+        .with_memory();
+    if cpu {
+        kind = kind.with_cpu();
+    }
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+}
+
+fn to_proc(p: &sysinfo::Process) -> Proc {
+    Proc {
+        pid: p.pid().as_u32(),
+        ppid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
+        name: p.name().to_string_lossy().to_string(),
+        cmdline: p
+            .cmd()
+            .iter()
+            .map(|a| a.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" "),
+        start_time: p.start_time(),
+        cwd: p.cwd().map(Path::to_path_buf),
+        rss: p.memory(),
+        stopped: p.status() == sysinfo::ProcessStatus::Stop,
+    }
+}
+
+/// A process plus its CPU usage (percent of one core).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcInfo {
+    pub proc: Proc,
+    /// `None` until a second sample of that pid.
+    pub cpu: Option<f32>,
+}
+
+/// Keeps one `sysinfo::System` alive so CPU usage can be measured between samples.
+pub struct ProcSampler {
+    sys: sysinfo::System,
+    /// pid -> start_time of every process seen by an earlier sample.
+    seen: std::collections::HashMap<u32, u64>,
+}
+
+impl Default for ProcSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProcSampler {
+    pub fn new() -> Self {
+        ProcSampler {
+            sys: sysinfo::System::new(),
+            seen: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn sample(&mut self) -> Vec<ProcInfo> {
+        refresh(&mut self.sys, true);
+        let out: Vec<ProcInfo> = self
+            .sys
+            .processes()
+            .values()
+            .map(|p| {
+                let proc = to_proc(p);
+                let known = self.seen.get(&proc.pid) == Some(&proc.start_time);
+                ProcInfo {
+                    cpu: known.then(|| p.cpu_usage()),
+                    proc,
+                }
+            })
+            .collect();
+        self.seen = out
+            .iter()
+            .map(|i| (i.proc.pid, i.proc.start_time))
+            .collect();
+        out
+    }
+}
+
+/// Children, grandchildren, … of `root` (not `root` itself).
+pub fn descendants(all: &[ProcInfo], root: u32) -> Vec<&ProcInfo> {
+    let mut out: Vec<&ProcInfo> = Vec::new();
+    let mut frontier = vec![root];
+    while let Some(parent) = frontier.pop() {
+        for p in all.iter().filter(|p| p.proc.ppid == parent) {
+            if p.proc.pid != root && !out.iter().any(|o| o.proc.pid == p.proc.pid) {
+                out.push(p);
+                frontier.push(p.proc.pid);
+            }
+        }
+    }
+    out
 }
 
 /// A coding agent process (Claude Code or Codex CLI).
@@ -286,5 +359,55 @@ mod tests {
         );
         terminate(&SystemProcesses, pid, real.start_time).unwrap();
         assert!(child.wait().is_ok());
+    }
+
+    fn info(pid: u32, ppid: u32) -> ProcInfo {
+        ProcInfo {
+            proc: Proc {
+                pid,
+                ppid,
+                name: String::new(),
+                cmdline: String::new(),
+                start_time: 1,
+                cwd: None,
+                rss: 0,
+                stopped: false,
+            },
+            cpu: None,
+        }
+    }
+
+    #[test]
+    fn descendants_walks_tree() {
+        let all = [
+            info(10, 1),
+            info(11, 10),
+            info(12, 11),
+            info(20, 1),
+            info(13, 10),
+        ];
+        let mut got: Vec<u32> = descendants(&all, 10).iter().map(|p| p.proc.pid).collect();
+        got.sort();
+        assert_eq!(got, vec![11, 12, 13]);
+        assert!(descendants(&all, 99).is_empty());
+        // Cycle-safe, and the root is never its own descendant.
+        let cyc = [info(1, 2), info(2, 1), info(3, 3)];
+        let got: Vec<u32> = descendants(&cyc, 1).iter().map(|p| p.proc.pid).collect();
+        assert_eq!(got, vec![2]);
+        assert!(descendants(&cyc, 3).is_empty());
+    }
+
+    #[test]
+    fn first_sample_has_no_cpu() {
+        let me = std::process::id();
+        let mut s = ProcSampler::new();
+        let first = s.sample();
+        let mine = first.iter().find(|p| p.proc.pid == me).unwrap();
+        assert_eq!(mine.cpu, None);
+        assert!(!mine.proc.cmdline.is_empty());
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(50));
+        let second = s.sample();
+        let mine = second.iter().find(|p| p.proc.pid == me).unwrap();
+        assert!(mine.cpu.is_some());
     }
 }
