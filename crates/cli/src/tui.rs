@@ -237,6 +237,11 @@ pub fn draw(f: &mut Frame, s: &Screen) {
         )
     } else if !s.status.is_empty() {
         Line::raw(s.status.clone())
+    } else if let Some(first) = s.report.clean_errors.first() {
+        Line::styled(
+            format!("Could not clean {}: {first}", s.report.clean_errors.len()),
+            Style::new().fg(Color::Yellow),
+        )
     } else if !s.report.auto_clean_confirmed {
         Line::raw(format!(
             "Can clean {}, {} items",
@@ -409,6 +414,7 @@ mod tests {
             }],
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: confirmed,
+            clean_errors: vec![],
         }
     }
 
@@ -547,6 +553,7 @@ mod tests {
             garbage: vec![],
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: false,
+            clean_errors: vec![],
         });
         assert!(s.sources().is_empty());
         assert_eq!(s.on_key(key(KeyCode::Char(' '))), Action::None);

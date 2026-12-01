@@ -70,14 +70,17 @@ pub fn is_agent(p: &Proc) -> bool {
     base == "claude" || p.name == "claude" || p.cmdline.contains("@anthropic-ai/claude-code")
 }
 
-/// Remember every descendant of a live agent; forget records whose process is gone.
+/// Remember the direct children of a live agent; forget records whose process is gone.
 pub fn update_registry(t: &[Proc], reg: &mut ProcessRegistry) {
     reg.children.retain(|pid, rec| {
         t.iter()
             .any(|p| p.pid == *pid && p.start_time == rec.start_time)
     });
     for p in t.iter().filter(|p| !is_agent(p)) {
-        if let Some(agent) = agent_ancestor(t, p) {
+        // Direct children only: MCP servers and hooks. Anything further down
+        // (a dev server started through the agent's shell) belongs to the user.
+        let parent_is_agent = t.iter().any(|x| x.pid == p.ppid && is_agent(x));
+        if let Some(agent) = agent_ancestor(t, p).filter(|_| parent_is_agent) {
             reg.children.entry(p.pid).or_insert_with(|| ProcessRecord {
                 cmdline: p.cmdline.clone(),
                 start_time: p.start_time,
@@ -224,7 +227,9 @@ mod tests {
             p(102, 101, "python serena", 3),
         ];
         update_registry(&alive, &mut reg);
-        assert_eq!(reg.children.len(), 2);
+        // Only direct children (MCP servers, hooks) are remembered: a dev
+        // server the agent started through a shell is the user's to keep.
+        assert_eq!(reg.children.keys().collect::<Vec<_>>(), [&101]);
         // The agent exits; its helpers are re-parented to launchd.
         let after = [
             p(101, 1, "node /x/serena-mcp", 2),

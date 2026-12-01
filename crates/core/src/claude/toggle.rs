@@ -95,6 +95,9 @@ fn toggle_mcp(inst: &Installation, store: &Store, scope: &str, name: &str, on: b
         edit_json(&path, &store.backups_dir(), |v| {
             let map =
                 servers_mut(v, scope).with_context(|| format!("no MCP server list for {scope}"))?;
+            if map.contains_key(name) {
+                bail!("an MCP server named {name} already exists; remove it first or keep the switched-off copy");
+            }
             map.shift_insert(
                 index.min(map.len()),
                 name.to_string(),
@@ -104,8 +107,19 @@ fn toggle_mcp(inst: &Installation, store: &Store, scope: &str, name: &str, on: b
         })?;
         store.stash_take(&key)?;
     } else {
+        // Stash first: if the stash cannot be written, the config is not touched.
+        let mut current = super::sources::read_json(&path);
+        let map = servers_mut(&mut current, scope)
+            .with_context(|| format!("no MCP server list for {scope}"))?;
+        let index = map
+            .keys()
+            .position(|k| k == name)
+            .with_context(|| format!("no MCP server {name}"))?;
+        let entry = json!({"value": map[name].clone(), "index": index});
+        store.stash_put(&key, entry.clone())?;
+
         let removed = RefCell::new(None);
-        edit_json(&path, &store.backups_dir(), |v| {
+        let edited = edit_json(&path, &store.backups_dir(), |v| {
             let map =
                 servers_mut(v, scope).with_context(|| format!("no MCP server list for {scope}"))?;
             let index = map
@@ -115,8 +129,15 @@ fn toggle_mcp(inst: &Installation, store: &Store, scope: &str, name: &str, on: b
             let value = map.shift_remove(name).unwrap_or_default();
             *removed.borrow_mut() = Some(json!({"value": value, "index": index}));
             Ok(())
-        })?;
-        store.stash_put(&key, removed.into_inner().context("nothing removed")?)?;
+        });
+        if let Err(e) = edited {
+            let _ = store.stash_take(&key);
+            return Err(e);
+        }
+        // The agent may have changed the entry between our read and the edit.
+        if let Some(actual) = removed.into_inner().filter(|r| *r != entry) {
+            store.stash_put(&key, actual)?;
+        }
     }
     Ok(())
 }
@@ -129,28 +150,43 @@ fn hash_of(v: &Value) -> String {
 
 fn disable_hook(inst: &Installation, store: &Store, event: &str, index: usize) -> Result<()> {
     let path = inst.config_dir.join("settings.json");
-    let label = settings_hook_groups(&super::sources::read_json(&path))
+    let current = super::sources::read_json(&path);
+    let label = settings_hook_groups(&current)
         .into_iter()
         .find(|(id, _)| *id == format!("hook:{event}:{index}"))
         .map(|(_, g)| g.label)
         .with_context(|| format!("no hook {event}:{index}"))?;
-    let removed = RefCell::new(None);
-    edit_json(&path, &store.backups_dir(), |v| {
+    let expected = current["hooks"][event][index].clone();
+
+    // Stash first, under a key no other stashed hook uses.
+    let base = format!("{}|hook|{event}|{}", inst.id, hash_of(&expected));
+    let mut key = base.clone();
+    let mut n = 2;
+    while store.stash_peek(&key).is_some() {
+        key = format!("{base}-{n}");
+        n += 1;
+    }
+    store.stash_put(
+        &key,
+        json!({"value": expected, "index": index, "label": label}),
+    )?;
+
+    let edited = edit_json(&path, &store.backups_dir(), |v| {
         let groups = v["hooks"][event]
             .as_array_mut()
             .with_context(|| format!("no {event} hooks"))?;
-        if index >= groups.len() {
-            bail!("no hook {event}:{index}");
+        // Only the hook the user saw: positions shift when hooks are edited.
+        if groups.get(index) != Some(&expected) {
+            bail!("hooks changed since the last scan; rescan and try again");
         }
-        *removed.borrow_mut() = Some(groups.remove(index));
+        groups.remove(index);
         Ok(())
-    })?;
-    let value = removed.into_inner().context("nothing removed")?;
-    let key = format!("{}|hook|{event}|{}", inst.id, hash_of(&value));
-    store.stash_put(
-        &key,
-        json!({"value": value, "index": index, "label": label}),
-    )
+    });
+    if let Err(e) = edited {
+        let _ = store.stash_take(&key);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn enable_hook(inst: &Installation, store: &Store, rest: &str) -> Result<()> {
@@ -260,6 +296,44 @@ mod tests {
         assert_eq!(j.len(), 1);
         assert_eq!(j[0].action, "disable");
         assert_eq!(j[0].target, "claude:~/.claude-x plugin:tiny@m");
+    }
+
+    #[test]
+    fn unwritable_stash_leaves_config_untouched() {
+        let f = build();
+        let path = f.inst.config_dir.join(".claude.json");
+        let original = fs::read_to_string(&path).unwrap();
+        fs::write(f.store.root().join("stash.json"), "{broken").unwrap();
+        assert!(set_enabled(&f.inst, &f.store, "mcp:global:dead", false).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            original,
+            "server removed but never stashed"
+        );
+        let settings = f.inst.config_dir.join("settings.json");
+        let original = fs::read_to_string(&settings).unwrap();
+        assert!(set_enabled(&f.inst, &f.store, "hook:SessionStart:0", false).is_err());
+        assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+    }
+
+    #[test]
+    fn readded_server_with_a_stashed_twin_has_unique_ids_and_is_not_overwritten() {
+        let f = build();
+        set_enabled(&f.inst, &f.store, "mcp:global:dead", false).unwrap();
+        // The user adds a new server under the same name by hand.
+        let path = f.inst.config_dir.join(".claude.json");
+        let mut v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        v["mcpServers"]["dead"] = json!({"type": "http", "url": "https://new.example.com"});
+        fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+        let list = sources(&f.inst, &f.store);
+        let mut ids: Vec<_> = list.iter().map(|s| s.id.clone()).collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "duplicate source ids");
+        assert!(set_enabled(&f.inst, &f.store, "mcp:global:dead", true).is_err());
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["dead"]["url"], "https://new.example.com");
     }
 
     #[test]

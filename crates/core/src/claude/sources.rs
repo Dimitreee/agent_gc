@@ -258,6 +258,11 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         ));
     }
 
+    // One row per id: a live entry wins over a switched-off twin of the same
+    // name, and a skill found twice is listed once (the UI keys rows by id).
+    let mut seen = HashSet::new();
+    list.retain(|s| seen.insert(s.id.clone()));
+
     calibrate(&mut list, headline_for(inst));
     list.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
     list

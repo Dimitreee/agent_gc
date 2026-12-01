@@ -19,12 +19,12 @@ struct AppState {
 
 impl AppState {
     fn publish(&self, app: &AppHandle, report: Report) -> Report {
-        *self.report.lock().unwrap() = Some(report.clone());
+        *scheduler::lock(&self.report) = Some(report.clone());
         let _ = app.emit("report-updated", &report);
         report
     }
     fn rescan(&self, app: &AppHandle) -> Report {
-        let report = self.engine.lock().unwrap().scan();
+        let report = scheduler::lock(&self.engine).scan();
         self.publish(app, report)
     }
 }
@@ -33,7 +33,7 @@ type CmdResult<T> = Result<T, String>;
 
 #[tauri::command(async)]
 fn get_report(app: AppHandle, state: State<AppState>) -> Report {
-    let cached = state.report.lock().unwrap().clone();
+    let cached = scheduler::lock(&state.report).clone();
     cached.unwrap_or_else(|| state.rescan(&app))
 }
 
@@ -50,10 +50,7 @@ fn set_enabled(
     source_id: String,
     on: bool,
 ) -> CmdResult<Report> {
-    state
-        .engine
-        .lock()
-        .unwrap()
+    scheduler::lock(&state.engine)
         .set_enabled(&install_id, &source_id, on)
         .map_err(|e| format!("{e:#}"))?;
     Ok(state.rescan(&app))
@@ -61,10 +58,7 @@ fn set_enabled(
 
 #[tauri::command(async)]
 fn confirm_auto_clean(app: AppHandle, state: State<AppState>) -> CmdResult<Report> {
-    state
-        .engine
-        .lock()
-        .unwrap()
+    scheduler::lock(&state.engine)
         .confirm_auto_clean()
         .map_err(|e| format!("{e:#}"))?;
     Ok(state.rescan(&app))
@@ -77,10 +71,7 @@ fn terminate_session(
     pid: u32,
     start_time: u64,
 ) -> CmdResult<Report> {
-    state
-        .engine
-        .lock()
-        .unwrap()
+    scheduler::lock(&state.engine)
         .terminate_session(pid, start_time)
         .map_err(|e| format!("{e:#}"))?;
     Ok(state.rescan(&app))
@@ -89,7 +80,7 @@ fn terminate_session(
 #[tauri::command(async)]
 fn journal_today(state: State<AppState>) -> Vec<JournalEntry> {
     let since = chrono_midnight();
-    state.engine.lock().unwrap().store.journal_since(since)
+    scheduler::lock(&state.engine).store.journal_since(since)
 }
 
 fn chrono_midnight() -> agent_gc_core::chrono::DateTime<agent_gc_core::chrono::Utc> {
@@ -177,7 +168,7 @@ pub fn run() {
             // Launch at login is on by default; afterwards the menu decides.
             let state = app.state::<AppState>();
             {
-                let engine = state.engine.lock().unwrap();
+                let engine = scheduler::lock(&state.engine);
                 let mut settings = engine.store.settings();
                 // Dev builds must not register themselves as a login item.
                 if !settings.autostart_set && !cfg!(debug_assertions) {
@@ -259,8 +250,9 @@ pub fn run() {
             let handle = app.handle().clone();
             std::thread::spawn(move || loop {
                 let state = handle.state::<AppState>();
-                let report = scheduler::tick(&*state.engine.lock().unwrap());
-                state.publish(&handle, report);
+                if let Some(report) = scheduler::safe_tick(&state.engine) {
+                    state.publish(&handle, report);
+                }
                 std::thread::sleep(scheduler::INTERVAL);
             });
             Ok(())

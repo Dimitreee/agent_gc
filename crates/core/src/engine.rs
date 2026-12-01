@@ -41,6 +41,9 @@ pub struct Report {
     pub garbage: Vec<GarbageItem>,
     pub cleaned_today: CleanedSummary,
     pub auto_clean_confirmed: bool,
+    /// What the last automatic cleaning could not do, so it is not silent.
+    #[serde(default)]
+    pub clean_errors: Vec<String>,
 }
 
 pub const TREND_WEEKS: usize = 8;
@@ -116,6 +119,7 @@ impl Engine {
             garbage: self.garbage(),
             cleaned_today: self.cleaned_today(),
             auto_clean_confirmed: self.store.settings().auto_clean_confirmed,
+            clean_errors: self.store.last_clean_errors(),
         }
     }
 
@@ -208,6 +212,7 @@ impl Engine {
                 summary.errors.push(format!("{}: {e:#}", item.label));
             }
         }
+        let _ = self.store.set_last_clean_errors(&summary.errors);
         Ok(summary)
     }
 
@@ -448,6 +453,33 @@ mod tests {
             )
             .unwrap();
         assert!(has(&e));
+    }
+
+    #[test]
+    fn clean_errors_reach_the_report() {
+        struct BrokenTrash;
+        impl Trasher for BrokenTrash {
+            fn trash(&self, _: &Path) -> Result<()> {
+                anyhow::bail!("Finder said no")
+            }
+        }
+        let f = build();
+        let home = f._home.path();
+        let leftover = f.inst.config_dir.join("plugins/cache/temp_git_1");
+        fs::create_dir_all(&leftover).unwrap();
+        set_mtime(
+            &leftover,
+            SystemTime::now() - std::time::Duration::from_secs(3 * 86400),
+        );
+        let mut e = engine(home);
+        e.trasher = Box::new(BrokenTrash);
+        e.confirm_auto_clean().unwrap();
+        let r = e.scan();
+        assert!(
+            r.clean_errors.iter().any(|m| m.contains("Finder said no")),
+            "{:?}",
+            r.clean_errors
+        );
     }
 
     #[test]

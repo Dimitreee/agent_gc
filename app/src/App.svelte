@@ -109,6 +109,9 @@
 
     {#if report}
       <footer>
+        {#if report.clean_errors.length}
+          <p class="error" title={report.clean_errors.join("\n")}>{t(lang, "cleanErrors", { n: report.clean_errors.length, first: report.clean_errors[0] })}</p>
+        {/if}
         {#if !report.auto_clean_confirmed}
           <button class="link" onclick={() => (showGarbage = !showGarbage)}>{t(lang, "canClean", { bytes: formatBytes(autoBytes), n: auto.length })}</button>
           {#if showGarbage}

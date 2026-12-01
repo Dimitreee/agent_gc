@@ -28,7 +28,15 @@ pub struct SystemTrash;
 
 impl Trasher for SystemTrash {
     fn trash(&self, path: &Path) -> Result<()> {
-        trash::delete(path)?;
+        #[allow(unused_mut)]
+        let mut ctx = trash::TrashContext::default();
+        // Not through Finder: no "control Finder" prompt and no sound per item.
+        #[cfg(target_os = "macos")]
+        {
+            use trash::macos::{DeleteMethod, TrashContextExtMacos};
+            ctx.set_delete_method(DeleteMethod::NsFileManager);
+        }
+        ctx.delete(path)?;
         Ok(())
     }
 }

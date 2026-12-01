@@ -24,6 +24,7 @@ const en = {
   rescan: "Rescan",
   scanning: "Scanning…",
   other: "system & other",
+  cleanErrors: "Could not clean {n}: {first}",
 };
 
 const ru: typeof en = {
@@ -48,6 +49,7 @@ const ru: typeof en = {
   rescan: "Обновить",
   scanning: "Сканирую…",
   other: "системное и прочее",
+  cleanErrors: "Не удалось убрать {n}: {first}",
 };
 
 export const dict = { en, ru };

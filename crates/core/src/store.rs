@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -93,18 +93,48 @@ impl Store {
     fn stash(&self) -> BTreeMap<String, Value> {
         self.read("stash.json")
     }
+    /// The stash for a read-modify-write: an unreadable stash is an error,
+    /// never an empty map that would overwrite every switched-off entry.
+    fn stash_strict(&self) -> Result<BTreeMap<String, Value>> {
+        match fs::read(self.root.join("stash.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context(
+                "Agent GC's stash.json is unreadable; switched-off entries are kept as they are",
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Serialize stash updates across processes (tray app and CLI).
+    fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        use std::os::unix::io::AsRawFd;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join("stash.lock"))?;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            anyhow::bail!("cannot lock Agent GC's stash");
+        }
+        let result = f();
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+        result
+    }
     pub fn stash_put(&self, key: &str, value: Value) -> Result<()> {
-        let mut all = self.stash();
-        all.insert(key.to_string(), value);
-        self.write("stash.json", &all)
+        self.locked(|| {
+            let mut all = self.stash_strict()?;
+            all.insert(key.to_string(), value);
+            self.write("stash.json", &all)
+        })
     }
     pub fn stash_take(&self, key: &str) -> Result<Option<Value>> {
-        let mut all = self.stash();
-        let taken = all.remove(key);
-        if taken.is_some() {
-            self.write("stash.json", &all)?;
-        }
-        Ok(taken)
+        self.locked(|| {
+            let mut all = self.stash_strict()?;
+            let taken = all.remove(key);
+            if taken.is_some() {
+                self.write("stash.json", &all)?;
+            }
+            Ok(taken)
+        })
     }
     pub fn stash_peek(&self, key: &str) -> Option<Value> {
         self.stash().get(key).cloned()
@@ -165,6 +195,12 @@ impl Store {
             self.write("first_seen.json", &all)?;
         }
         Ok(())
+    }
+    pub fn last_clean_errors(&self) -> Vec<String> {
+        self.read("last_clean_errors.json")
+    }
+    pub fn set_last_clean_errors(&self, errors: &[String]) -> Result<()> {
+        self.write("last_clean_errors.json", &errors)
     }
     pub fn cache_get(&self, key: &str) -> Option<Value> {
         let all: BTreeMap<String, CacheEntry> = self.read("cache.json");
@@ -259,6 +295,19 @@ mod tests {
         assert!(s.root().join("stash.json.corrupt").exists());
         s.stash_put("k", json!(1)).unwrap();
         assert_eq!(s.stash_take("k").unwrap(), Some(json!(1)));
+    }
+
+    #[test]
+    fn stash_put_refuses_unreadable_stash() {
+        let (_d, s) = store();
+        s.stash_put("a", json!(1)).unwrap();
+        fs::write(s.root().join("stash.json"), "{half").unwrap();
+        assert!(s.stash_put("b", json!(2)).is_err());
+        assert!(s.stash_take("a").is_err());
+        assert_eq!(
+            fs::read_to_string(s.root().join("stash.json")).unwrap(),
+            "{half"
+        );
     }
 
     #[test]
