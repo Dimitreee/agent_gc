@@ -353,7 +353,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
 /// A server or plugin name as Claude Code puts it in tool names
 /// (`mcp__<server>__<tool>`): every character outside `[A-Za-z0-9_-]`
 /// becomes `_`.
-fn tool_name_part(name: &str) -> String {
+pub(crate) fn tool_name_part(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {

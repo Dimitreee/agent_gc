@@ -1,6 +1,6 @@
 //! Real session start cost from Claude Code transcripts.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 
+use crate::claude::sources::tool_name_part;
 use crate::model::Measurement;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +47,117 @@ pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
         return Some((session, at, tokens.min(u32::MAX as u64) as u32));
     }
     None
+}
+
+/// What Claude Code actually put in context at session start, by source,
+/// read from the attachment lines of a transcript.
+#[derive(Default, Debug, Clone, PartialEq)]
+pub struct ContextSeen {
+    /// key: server in tool-name form (`tool_name_part(display name)`), value: chars
+    /// of its instructions block + its deferred tool lines + its surfaced definitions.
+    pub mcp: HashMap<String, usize>,
+    /// key: skill name exactly as in `skill_listing.names`, value: chars of its line + 1.
+    pub skills: HashMap<String, usize>,
+    /// key: agent type as in `agent_listing_delta.addedTypes`, value: chars of its line + 1.
+    pub agents: HashMap<String, usize>,
+    /// a `skill_listing` attachment was present.
+    pub listing_seen: bool,
+}
+
+/// Server part of an `mcp__<server>__<tool>` tool name.
+fn mcp_server_of(tool: &str) -> Option<&str> {
+    tool.strip_prefix("mcp__")?.split_once("__").map(|(s, _)| s)
+}
+
+fn strings(v: &Value) -> Vec<&str> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default()
+}
+
+/// Sizes of the context sources named in a transcript's attachments.
+/// Instruction blocks, skill lines and agent lines: the latest observation per
+/// name wins. Deferred tool lines and surfaced definitions are deduplicated by
+/// tool name and summed per server. Lines that do not parse are skipped.
+pub fn context_seen(lines: impl BufRead) -> ContextSeen {
+    let mut seen = ContextSeen::default();
+    let mut instructions: HashMap<String, usize> = HashMap::new();
+    let mut tool_lines: HashMap<String, (String, usize)> = HashMap::new();
+    let mut definitions: HashMap<String, (String, usize)> = HashMap::new();
+    for line in lines.lines().map_while(|l| l.ok()) {
+        if !line.contains("\"attachment\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let a = &v["attachment"];
+        match a["type"].as_str() {
+            Some("mcp_instructions_delta") => {
+                let blocks = strings(&a["addedBlocks"]);
+                for (name, block) in strings(&a["addedNames"]).into_iter().zip(blocks) {
+                    instructions.insert(tool_name_part(name), block.chars().count());
+                }
+            }
+            Some("deferred_tools_delta") => {
+                let names = strings(&a["addedNames"]);
+                for (i, text) in strings(&a["addedLines"]).into_iter().enumerate() {
+                    let tool = names.get(i).copied().unwrap_or(text);
+                    if let Some(server) = mcp_server_of(tool) {
+                        let chars = text.chars().count() + 1;
+                        tool_lines.insert(tool.to_string(), (server.to_string(), chars));
+                    }
+                }
+                for d in a["surfacedDefinitions"].as_array().into_iter().flatten() {
+                    let Some(tool) = d["name"].as_str() else {
+                        continue;
+                    };
+                    if let (Some(server), Ok(json)) =
+                        (mcp_server_of(tool), serde_json::to_string(&d["definition"]))
+                    {
+                        definitions
+                            .insert(tool.to_string(), (server.to_string(), json.chars().count()));
+                    }
+                }
+            }
+            Some("skill_listing") => {
+                seen.listing_seen = true;
+                let content = a["content"].as_str().unwrap_or("");
+                // An entry runs from its `- <name>` line to the next entry's;
+                // descriptions can span several lines.
+                let names = strings(&a["names"]);
+                let entry_of = |l: &str| {
+                    names.iter().copied().find(|n| {
+                        l.strip_prefix("- ")
+                            .and_then(|r| r.strip_prefix(n))
+                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+                    })
+                };
+                let mut current: Option<&str> = None;
+                for l in content.lines() {
+                    if let Some(name) = entry_of(l) {
+                        current = Some(name);
+                        seen.skills.insert(name.to_string(), 0);
+                    }
+                    if let Some(name) = current {
+                        *seen.skills.entry(name.to_string()).or_insert(0) += l.chars().count() + 1;
+                    }
+                }
+            }
+            Some("agent_listing_delta") => {
+                let added = strings(&a["addedLines"]);
+                for (ty, text) in strings(&a["addedTypes"]).into_iter().zip(added) {
+                    seen.agents.insert(ty.to_string(), text.chars().count() + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    seen.mcp = instructions;
+    for (server, chars) in tool_lines.values().chain(definitions.values()) {
+        *seen.mcp.entry(server.clone()).or_insert(0) += chars;
+    }
+    seen
 }
 
 /// The part of a successful hook's output that reaches the model. JSON output
@@ -435,6 +547,118 @@ pub(crate) mod tests {
             at: now - Duration::days(days_ago),
             start_tokens: tokens,
         }
+    }
+
+    fn attach(body: &str) -> String {
+        format!(r#"{{"type":"attachment","attachment":{body}}}"#)
+    }
+
+    fn seen_of(lines: &[String]) -> ContextSeen {
+        context_seen(Cursor::new(lines.join("\n")))
+    }
+
+    #[test]
+    fn context_seen_attributes_mcp_by_tool_name_form() {
+        let (b1, b2) = ("x".repeat(100), "y".repeat(50));
+        let lines = [
+            attach(&format!(
+                r#"{{"type":"mcp_instructions_delta","addedNames":["claude.ai Docs","plugin:mem:search"],"addedBlocks":["{b1}","{b2}"]}}"#
+            )),
+            attach(
+                r#"{"type":"deferred_tools_delta","addedLines":["mcp__claude_ai_Docs__a","mcp__plugin_mem_search__bb","CronCreate"]}"#,
+            ),
+        ];
+        let seen = seen_of(&lines);
+        assert_eq!(seen.mcp["claude_ai_Docs"], 100 + 23);
+        assert_eq!(seen.mcp["plugin_mem_search"], 50 + 27);
+        assert_eq!(seen.mcp.len(), 2);
+    }
+
+    #[test]
+    fn context_seen_counts_reconnected_server_once() {
+        let block = "z".repeat(200);
+        let one = attach(&format!(
+            r#"{{"type":"mcp_instructions_delta","addedNames":["heavy"],"addedBlocks":["{block}"]}}"#
+        ));
+        let seen = seen_of(&[one.clone(), one]);
+        assert_eq!(seen.mcp["heavy"], 200);
+    }
+
+    #[test]
+    fn context_seen_sums_deferred_tools_across_attachments_deduped_by_name() {
+        let first =
+            attach(r#"{"type":"deferred_tools_delta","addedLines":["mcp__s__a","mcp__s__b"]}"#);
+        let second =
+            attach(r#"{"type":"deferred_tools_delta","addedLines":["mcp__s__b","mcp__s__c"]}"#);
+        let seen = seen_of(&[first, second]);
+        assert_eq!(seen.mcp["s"], 3 * 10);
+    }
+
+    #[test]
+    fn context_seen_counts_surfaced_definitions() {
+        let l = attach(
+            r#"{"type":"deferred_tools_delta","addedLines":[],"surfacedDefinitions":[{"name":"mcp__s__a","definition":{"k":1}}]}"#,
+        );
+        assert_eq!(seen_of(&[l.clone(), l]).mcp["s"], r#"{"k":1}"#.len());
+    }
+
+    #[test]
+    fn context_seen_skill_lines() {
+        let l = attach(r#"{"type":"skill_listing","content":"- a: hello\n- b","names":["a","b"]}"#);
+        let seen = seen_of(&[l]);
+        assert_eq!(seen.skills["a"], 11);
+        assert_eq!(seen.skills["b"], 4);
+        assert!(seen.listing_seen);
+    }
+
+    #[test]
+    fn context_seen_skill_entry_spans_continuation_lines() {
+        let l = attach(
+            r#"{"type":"skill_listing","content":"- a: hello\nmore text\n- b: x","names":["a","b"]}"#,
+        );
+        let seen = seen_of(&[l]);
+        assert_eq!(seen.skills["a"], 11 + 10);
+        assert_eq!(seen.skills["b"], 7);
+    }
+
+    #[test]
+    fn context_seen_agent_lines_align_by_index() {
+        let l = attach(
+            r#"{"type":"agent_listing_delta","addedTypes":["x","y"],"addedLines":["- x: one","- y: two2"]}"#,
+        );
+        let seen = seen_of(&[l]);
+        assert_eq!(seen.agents["x"], 9);
+        assert_eq!(seen.agents["y"], 10);
+    }
+
+    #[test]
+    fn context_seen_survives_truncated_last_line() {
+        let l = attach(
+            r#"{"type":"mcp_instructions_delta","addedNames":["srv"],"addedBlocks":["abc"]}"#,
+        );
+        let seen = seen_of(&[l, r#"{"type":"attach"#.to_string()]);
+        assert_eq!(seen.mcp["srv"], 3);
+    }
+
+    #[test]
+    fn calibration_matches_ab_measurement() {
+        use crate::tokens::measured_tokens;
+        let load = |name: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/attachments")
+                .join(format!("{name}.jsonl"));
+            context_seen(BufReader::new(fs::File::open(path).unwrap()))
+        };
+        let cost = |s: &ContextSeen| {
+            measured_tokens(s.mcp.values().sum::<usize>() + s.skills.values().sum::<usize>())
+        };
+        let baseline = load("baseline");
+        let meshy = cost(&baseline) - cost(&load("meshy_off"));
+        assert!((2000..=3000).contains(&meshy), "meshy {meshy}");
+        let unused = cost(&baseline) - cost(&load("all_unused_off"));
+        assert!((3120..=4680).contains(&unused), "unused {unused}");
+        let heavy = measured_tokens(baseline.mcp["heavy"]);
+        assert!((2000..=3000).contains(&heavy), "heavy {heavy}");
     }
 
     #[test]
