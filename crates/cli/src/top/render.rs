@@ -546,7 +546,7 @@ mod tests {
             "busy",
             "└ ac9ed17e",
             "Fix bug",
-            "personal-46",
+            "notes-46",
             "SESSION / AGENT",
             "CTX",
             "MODEL",
@@ -564,7 +564,7 @@ mod tests {
         rows[1].stats.ctx_tokens = None;
         rows[1].stats.compactions = None;
         let t = text(&TopScreen::new(rows, t0()));
-        let line = t.lines().find(|l| l.contains("personal-46")).unwrap();
+        let line = t.lines().find(|l| l.contains("notes-46")).unwrap();
         assert!(line.contains('—'), "{line}");
         assert!(line.contains('…'), "{line}");
     }
@@ -642,7 +642,7 @@ mod tests {
                 other: Some(Share::Estimated(8.2)),
             },
             AccountLimits {
-                installs: vec!["claude:~/.claude-personal".into()],
+                installs: vec!["claude:~/.claude-work".into()],
                 five_hour: Some(Window {
                     used_percentage: 10.0,
                     resets_at: (t0() + Duration::hours(1)).timestamp(),
@@ -673,16 +673,13 @@ mod tests {
         let want = format!("~/.claude  5h 42% resets {five} · 7d 18% resets {seven} · other ~8%");
         assert!(t.contains(&want), "missing {want:?} in\n{t}");
         let five = local((t0() + Duration::hours(1)).timestamp(), "%H:%M");
-        let line = t
-            .lines()
-            .find(|l| l.contains("~/.claude-personal"))
-            .expect(&t);
+        let line = t.lines().find(|l| l.contains("~/.claude-work")).expect(&t);
         assert!(
-            line.trim_end() == format!("~/.claude-personal  5h 10% resets {five}"),
+            line.trim_end() == format!("~/.claude-work  5h 10% resets {five}"),
             "{line}"
         );
         // Header lines sit above the column titles.
-        let head = t.lines().position(|l| l.contains("~/.claude-personal"));
+        let head = t.lines().position(|l| l.contains("~/.claude-work"));
         let cols = t.lines().position(|l| l.contains("SESSION / AGENT"));
         assert!(head < cols, "{t}");
     }
@@ -753,7 +750,7 @@ mod tests {
             col_of(&t, "blog-18", "~12%") > col_of(&t, "blog-18", "712k"),
             "{t}"
         );
-        assert!(col_of(&t, "personal-46", "31%u") > col_of(&t, "personal-46", "180k"));
+        assert!(col_of(&t, "notes-46", "31%u") > col_of(&t, "notes-46", "180k"));
         assert_eq!(
             col_of(&t, "SESSION", " 5h") + 2,
             col_of(&t, "blog-18", "~12%") + 3
@@ -772,7 +769,7 @@ mod tests {
         assert!(!t.contains("-0"), "{t}");
         let line = |n: &str| t.lines().find(|l| l.contains(n)).unwrap().to_string();
         assert!(line("blog-18").contains(" 0%u"), "{t}");
-        assert!(line("personal-46").contains(" ~0%"), "{t}");
+        assert!(line("notes-46").contains(" ~0%"), "{t}");
     }
 
     #[test]
@@ -783,7 +780,7 @@ mod tests {
         let cols = t.lines().find(|l| l.contains("SESSION / AGENT")).unwrap();
         assert!(cols.contains("WAITING ON"), "{cols}");
         assert!(cols.contains("MODEL"), "{cols}");
-        let line = t.lines().find(|l| l.contains("personal-46")).unwrap();
+        let line = t.lines().find(|l| l.contains("notes-46")).unwrap();
         assert!(
             line.contains("waiting on model/API, no local activity (6m)"),
             "{line}"
@@ -798,7 +795,7 @@ mod tests {
             child: None,
         });
         let t = text_at(&TopScreen::new(rows, t0()), 160);
-        let line = t.lines().find(|l| l.contains("personal-46")).unwrap();
+        let line = t.lines().find(|l| l.contains("notes-46")).unwrap();
         assert!(line.contains("Bash: cargo test --all (8m)"), "{line}");
         // Without a stalled row there is no column.
         let t = text_at(&TopScreen::new(two(), t0()), 160);
@@ -823,7 +820,7 @@ mod tests {
         let t = text_at(&s, 70);
         let status = t.lines().rev().nth(1).unwrap();
         assert!(
-            status.starts_with("personal-46: waiting on model/API, no local activity"),
+            status.starts_with("notes-46: waiting on model/API, no local activity"),
             "{t}"
         );
         // Wide enough again: not repeated in the status line.

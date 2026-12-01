@@ -4,7 +4,7 @@ Date: 2026-12-01 · Status: approved · Builds on: [agent-gc top](2026-12-01-age
 
 ## Why
 
-The user runs several Claude Code sessions on a Claude Team subscription. Two things hurt:
+The user runs several Claude Code sessions on a team subscription. Two things hurt:
 
 1. **Limits.** Dollars are notional on a subscription; what runs out is the plan's 5-hour and 7-day limits. Nothing shows which session is eating them.
 2. **Stalls.** A session sits in `busy`, the token counter is frozen, there is no output, and it is unclear what is happening in the background.
@@ -15,7 +15,7 @@ Data from the user's machine (two installs, 14 days, 632 transcripts, ~9,200 too
 - Usage is dominated by context re-reads: ~5.6 billion cache-read tokens vs ~115 million cache-write and ~33 million output tokens. Every turn of a 700k-context session re-reads 700k tokens, so a bloated session is both worse and more expensive.
 - Claude Code passes the plan limits to its status line command: `rate_limits.five_hour.used_percentage`, `rate_limits.five_hour.resets_at` (Unix seconds), the same for `seven_day`. Hooks do not receive them. Neither install has a status line configured today.
 - Claude Code does not write API retries into transcripts; only final API errors appear (6 in 14 days).
-- The two installs (`~/.claude`, `~/.claude-personal`) are signed in to **different accounts in different organizations**, so they have separate plan limits.
+- The two installs (`~/.claude`, `~/.claude-work`) are signed in to **different accounts in different organizations**, so they have separate plan limits.
 
 ## Goals
 
@@ -100,9 +100,9 @@ Display:
 
 ```
 SESSION / AGENT          CTX            5h     STATE   AGO   WAITING ON
-emcd-18     ~/EMCD       713k ######## ~12%   busy    4m    subagent a95598f5 (general-purpose): last write 10s ago
-personal-46 ~/Personal   415k ######   ~8%    busy    8m    Bash: cargo test --workspace (8m) · child cargo 0% CPU, may be waiting for input
-personal-42 ~/Personal   601k ######## ~21%   busy    6m    waiting on model/API, no local activity (6m)
+blog-18     ~/blog       713k ######## ~12%   busy    4m    subagent a95598f5 (general-purpose): last write 10s ago
+notes-46    ~/Personal   415k ######   ~8%    busy    8m    Bash: cargo test --workspace (8m) · child cargo 0% CPU, may be waiting for input
+notes-42    ~/Personal   601k ######## ~21%   busy    6m    waiting on model/API, no local activity (6m)
 ```
 
 On narrow terminals `WAITING ON` replaces `MODEL` and `CMP` first; below that width the diagnosis moves to the status line when the row is selected.

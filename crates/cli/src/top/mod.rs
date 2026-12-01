@@ -614,7 +614,7 @@ pub(crate) mod fixtures {
                 "idle",
                 vec![agent("ac9ed17e", "Fix bug", false)],
             ),
-            session("personal-46", 12, 180_000, "busy", vec![]),
+            session("notes-46", 12, 180_000, "busy", vec![]),
         ]
     }
 

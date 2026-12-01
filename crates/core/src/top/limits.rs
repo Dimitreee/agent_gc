@@ -579,7 +579,7 @@ mod tests {
         let h = tempfile::tempdir().unwrap();
         let home = h.path();
         let d1 = home.join(".claude");
-        let d2 = home.join(".claude-personal");
+        let d2 = home.join(".claude-work");
         fs::create_dir_all(&d1).unwrap();
         fs::create_dir_all(&d2).unwrap();
         put_cfg(&home.join(".claude.json"), UUID_A);
@@ -593,7 +593,7 @@ mod tests {
         let h = tempfile::tempdir().unwrap();
         let home = h.path();
         let d1 = home.join(".claude");
-        let d2 = home.join(".claude-personal");
+        let d2 = home.join(".claude-work");
         fs::create_dir_all(&d2).unwrap();
         put_cfg(&home.join(".claude.json"), UUID_A);
         put_cfg(&d2.join(".claude.json"), UUID_B);
@@ -606,7 +606,7 @@ mod tests {
         let h = tempfile::tempdir().unwrap();
         let home = h.path();
         let d1 = home.join(".claude");
-        let d2 = home.join(".claude-personal");
+        let d2 = home.join(".claude-work");
         fs::create_dir_all(&d2).unwrap();
         fs::write(home.join(".claude.json"), "not json").unwrap();
         let g = group_by_account(&[inst("a", d1.clone()), inst("b", d2)], home);

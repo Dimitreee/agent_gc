@@ -600,10 +600,10 @@ mod tests {
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
         s.on_key(key(KeyCode::End));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(1));
-        assert_eq!(s.sending_names(), "blog-18, personal-46");
+        assert_eq!(s.sending_names(), "blog-18, notes-46");
         // A's result does not end B's send
         s.send_done(&k0(), "sent to blog-18".into());
-        assert_eq!(s.sending_names(), "personal-46");
+        assert_eq!(s.sending_names(), "notes-46");
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::None);
         s.on_key(key(KeyCode::Home));
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::StartInput(0));
@@ -626,7 +626,7 @@ mod tests {
         s.send_submitted(&k0());
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
         assert!(
-            s.status.contains("being typed into personal-46"),
+            s.status.contains("being typed into notes-46"),
             "{}",
             s.status
         );
@@ -795,7 +795,7 @@ mod tests {
         assert!(text(&s).contains("blog-18"));
         s.update(only_second, t0() + Duration::seconds(71));
         assert!(!text(&s).contains("blog-18"), "{}", text(&s));
-        assert!(text(&s).contains("personal-46"));
+        assert!(text(&s).contains("notes-46"));
     }
 
     #[test]
