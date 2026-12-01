@@ -11,8 +11,9 @@ use screen::key_of;
 pub use screen::{TopAction, TopScreen};
 use tail::read_tail;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration as StdDuration, Instant};
 
@@ -21,10 +22,12 @@ use agent_gc_core::claude::sources::{configured_hook_commands, configured_mcp_se
 use agent_gc_core::engine::Engine;
 use agent_gc_core::procs::{ProcInfo, ProcSampler, ProcessTable, SystemProcesses};
 use agent_gc_core::top::cc_settings::{stash_key, vim_mode};
-use agent_gc_core::top::limits::AccountLimits;
+use agent_gc_core::top::limits::{group_by_account, AccountLimits};
 use agent_gc_core::top::send::{send, Live, SendError, SendOutcome, Waits};
 use agent_gc_core::top::sessions::read_sessions;
-use agent_gc_core::top::snapshot::{SessionRow, Thresholds, Top, TopInputs};
+use agent_gc_core::top::snapshot::{
+    live_paths, ClosedScan, ClosedWeights, SessionRow, Thresholds, Top, TopInputs,
+};
 use agent_gc_core::top::terminal::{
     ps_stat, Key, SystemTerminals, TermError, TerminalBackend, Where,
 };
@@ -105,24 +108,22 @@ pub fn sources(engine: &Engine) -> Sources {
     }
 }
 
-fn snapshot(
-    top: &mut Top,
-    src: &Sources,
-    procs: &[ProcInfo],
-) -> (Vec<SessionRow>, Vec<AccountLimits>) {
-    let ttys = agent_gc_core::top::tty::ttys();
-    let inputs = TopInputs {
+fn inputs<'a>(
+    src: &'a Sources,
+    procs: &'a [ProcInfo],
+    ttys: &'a std::collections::HashMap<u32, String>,
+) -> TopInputs<'a> {
+    TopInputs {
         installs: &src.installs,
         procs,
-        ttys: &ttys,
+        ttys,
         th: src.th,
         data_dir: &src.data_dir,
         home: &src.home,
         stall_after: src.stall_after,
         hook_cmds: &src.hook_cmds,
         mcp_cmds: &src.mcp_cmds,
-    };
-    top.snapshot_with_limits(&inputs, Utc::now())
+    }
 }
 
 /// `agent-gc top --json`: one snapshot with compaction counts filled in, as
@@ -131,10 +132,13 @@ fn snapshot(
 pub fn json(engine: &Engine) -> anyhow::Result<()> {
     let src = sources(engine);
     let procs = ProcSampler::new().sample();
+    let ttys = agent_gc_core::top::tty::ttys();
     let mut top = Top::new();
-    snapshot(&mut top, &src, &procs);
+    // The first pass only starts the compaction counts; the closed
+    // transcripts are scanned once, in the second.
+    top.snapshot_rows(&inputs(&src, &procs, &ttys), Utc::now());
     top.finish_counts();
-    let (sessions, limits) = snapshot(&mut top, &src, &procs);
+    let (sessions, limits) = top.snapshot_with_limits(&inputs(&src, &procs, &ttys), Utc::now());
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -143,6 +147,93 @@ pub fn json(engine: &Engine) -> anyhow::Result<()> {
         }))?
     );
     Ok(())
+}
+
+/// Closed transcripts are scanned at most this often.
+const CLOSED_EVERY: StdDuration = StdDuration::from_secs(30);
+
+/// Runs `ClosedScan` on its own thread: at most one scan in flight, at most
+/// one started per `CLOSED_EVERY`, the last result kept.
+struct LimitsWorker {
+    tx: Sender<HashSet<PathBuf>>,
+    rx: Receiver<ClosedWeights>,
+    in_flight: bool,
+    started: Option<Instant>,
+    latest: Option<ClosedWeights>,
+}
+
+impl LimitsWorker {
+    fn spawn(mut scan: impl FnMut(HashSet<PathBuf>) -> ClosedWeights + Send + 'static) -> Self {
+        let (tx, req) = channel::<HashSet<PathBuf>>();
+        let (res, rx) = channel();
+        std::thread::spawn(move || {
+            for live in req {
+                if res.send(scan(live)).is_err() {
+                    break;
+                }
+            }
+        });
+        LimitsWorker {
+            tx,
+            rx,
+            in_flight: false,
+            started: None,
+            latest: None,
+        }
+    }
+
+    /// Takes a finished scan, if any; true when a new result arrived.
+    fn receive(&mut self) -> bool {
+        let mut got = false;
+        while let Ok(r) = self.rx.try_recv() {
+            self.latest = Some(r);
+            self.in_flight = false;
+            got = true;
+        }
+        got
+    }
+
+    /// Takes a finished scan and starts the next one when none is running
+    /// and the last started `CLOSED_EVERY` or more before `now`. `live` (the
+    /// live transcripts, not read by the scan) is built only then.
+    fn poll(&mut self, live: impl FnOnce() -> HashSet<PathBuf>, now: Instant) {
+        self.receive();
+        let due = self
+            .started
+            .is_none_or(|t| now.saturating_duration_since(t) >= CLOSED_EVERY);
+        if !self.in_flight && due && self.tx.send(live()).is_ok() {
+            self.in_flight = true;
+            self.started = Some(now);
+        }
+    }
+}
+
+/// Header limits and shares for a frame from the worker's latest result:
+/// `(limits, loading)`. Before the first result, one placeholder per
+/// account and no shares.
+fn frame_limits(
+    top: &Top,
+    rows: &mut [SessionRow],
+    worker: &LimitsWorker,
+    groups: &[Vec<String>],
+    now: agent_gc_core::chrono::DateTime<Utc>,
+) -> (Vec<AccountLimits>, bool) {
+    match &worker.latest {
+        Some(scan) => (top.apply_limits(rows, scan, now), false),
+        None => (
+            groups
+                .iter()
+                .map(|g| AccountLimits {
+                    installs: g.clone(),
+                    five_hour: None,
+                    seven_day: None,
+                    fresh: false,
+                    other: None,
+                })
+                .collect(),
+            true,
+        ),
+    }
 }
 
 /// How often a running send re-lists processes to see the session is alive.
@@ -290,9 +381,26 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     let mut sampler = ProcSampler::new();
     let mut procs = sampler.sample();
     let mut sampled = Instant::now();
-    let (rows, limits) = snapshot(&mut top, &src, &procs);
-    let mut screen = TopScreen::new(rows, Utc::now());
+    // Accounts are read once; snapshots and closed transcripts are read on
+    // a worker so no frame waits for them.
+    let groups = group_by_account(&installs, &src.home);
+    let mut worker = {
+        let (installs, groups, data_dir) = (installs.clone(), groups.clone(), src.data_dir.clone());
+        let mut scan = ClosedScan::default();
+        LimitsWorker::spawn(move |live| scan.scan(&installs, &groups, &data_dir, &live, Utc::now()))
+    };
+    let frame = |top: &mut Top, worker: &mut LimitsWorker, procs: &[ProcInfo]| {
+        let ttys = agent_gc_core::top::tty::ttys();
+        let now = Utc::now();
+        let mut rows = top.snapshot_rows(&inputs(&src, procs, &ttys), now);
+        worker.poll(|| live_paths(&rows), Instant::now());
+        let (limits, loading) = frame_limits(top, &mut rows, worker, &groups, now);
+        (rows, limits, loading, now)
+    };
+    let (rows, limits, loading, now) = frame(&mut top, &mut worker, &procs);
+    let mut screen = TopScreen::new(rows, now);
     screen.limits = limits;
+    screen.limits_loading = loading;
     screen.labels = installs
         .iter()
         .map(|i| (i.id.clone(), i.label.clone()))
@@ -372,16 +480,21 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                 screen.focus_done(msg);
             }
             changed |= watcher.as_ref().is_some_and(FsWatcher::changed);
+            // A finished limits scan is shown on the next frame.
+            let scanned = worker.receive();
             let age = last.elapsed();
-            if age >= StdDuration::from_secs(2) || (changed && age >= StdDuration::from_millis(500))
+            if scanned
+                || age >= StdDuration::from_secs(2)
+                || (changed && age >= StdDuration::from_millis(500))
             {
                 if sampled.elapsed() >= SAMPLE_EVERY {
                     procs = sampler.sample();
                     sampled = Instant::now();
                 }
-                let (rows, limits) = snapshot(&mut top, &src, &procs);
-                screen.update(rows, Utc::now());
+                let (rows, limits, loading, now) = frame(&mut top, &mut worker, &procs);
+                screen.update(rows, now);
                 screen.limits = limits;
+                screen.limits_loading = loading;
                 last = Instant::now();
                 changed = false;
             }
@@ -567,6 +680,84 @@ mod tests {
         fn send(&self, _w: &Where, _k: &[Key]) -> Result<(), TermError> {
             unreachable!("focus never types")
         }
+    }
+
+    /// Blocks until the worker's scan finishes (test helper).
+    fn wait_result(w: &mut LimitsWorker) {
+        let deadline = Instant::now() + StdDuration::from_secs(5);
+        while !w.receive() {
+            assert!(Instant::now() < deadline, "no scan result");
+            std::thread::sleep(StdDuration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn closed_scan_throttled_to_30s() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let mut w = LimitsWorker::spawn(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            ClosedWeights::default()
+        });
+        let t = Instant::now();
+        w.poll(HashSet::new, t);
+        wait_result(&mut w);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(w.latest.is_some());
+        // Refreshes within 30 s reuse the last result.
+        w.poll(HashSet::new, t + StdDuration::from_secs(2));
+        w.poll(HashSet::new, t + StdDuration::from_secs(29));
+        assert!(!w.in_flight);
+        std::thread::sleep(StdDuration::from_millis(50));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        w.poll(HashSet::new, t + StdDuration::from_secs(31));
+        wait_result(&mut w);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn first_frame_draws_before_limits_ready() {
+        use agent_gc_core::top::snapshot::AccountScan;
+        let (go_tx, go_rx) = channel::<()>();
+        let mut w = LimitsWorker::spawn(move |_| {
+            // A slow scan: waits until the test lets it finish.
+            let _ = go_rx.recv();
+            ClosedWeights {
+                accounts: vec![AccountScan {
+                    installs: vec!["claude:~/.claude".into()],
+                    snapshot: None,
+                    closed: vec![(PathBuf::from("/x/closed.jsonl"), 100.0)],
+                }],
+            }
+        });
+        let groups = vec![vec!["claude:~/.claude".to_string()]];
+        let top = Top::new();
+        let mut rows = two();
+        w.poll(HashSet::new, Instant::now());
+        assert!(w.in_flight);
+        let (limits, loading) = frame_limits(&top, &mut rows, &w, &groups, t0());
+        assert!(loading);
+        assert!(rows.iter().all(|r| r.share_5h.is_none()));
+        let mut s = TopScreen::new(rows, t0());
+        s.limits = limits;
+        s.limits_loading = loading;
+        let t = text(&s);
+        assert!(t.contains("~/.claude  limits: loading"), "{t}");
+        assert!(!t.contains("%u"), "{t}");
+        // The result arrives: the next frame has the header and the split.
+        go_tx.send(()).unwrap();
+        wait_result(&mut w);
+        let mut rows = two();
+        let (limits, loading) = frame_limits(&top, &mut rows, &w, &groups, t0());
+        assert!(!loading);
+        assert_eq!(limits[0].installs, groups[0]);
+        assert!(!limits[0].fresh);
+        assert_eq!(
+            limits[0].other,
+            Some(agent_gc_core::top::limits::Share::Relative(100.0))
+        );
     }
 
     #[test]

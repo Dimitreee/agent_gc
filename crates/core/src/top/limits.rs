@@ -119,9 +119,10 @@ pub fn split(
     if total <= 0.0 {
         return (Vec::new(), None);
     }
+    // `+ 0.0` turns the -0.0 of an empty weight sum into 0.0.
     let share = |w: f64| match used_pct {
-        Some(used) => Share::Estimated(used * w / total),
-        None => Share::Relative(100.0 * w / total),
+        Some(used) => Share::Estimated(used * w / total + 0.0),
+        None => Share::Relative(100.0 * w / total + 0.0),
     };
     let rows = weights
         .iter()
@@ -233,6 +234,20 @@ mod tests {
         assert_eq!(rows[0].1, Share::Relative(75.0));
         let (rows, other) = split(Some(40.0), &[pair("a", 0.0)], 0.0);
         assert!(rows.is_empty() && other.is_none());
+    }
+
+    #[test]
+    fn split_never_returns_negative_zero() {
+        // An idle session's empty weight sum is -0.0.
+        let empty: f64 = std::iter::empty::<f64>().sum();
+        for used in [Some(40.0), None] {
+            let (rows, other) = split(used, &[pair("idle", empty), pair("b", 100.0)], empty);
+            let x = match &rows[0].1 {
+                Share::Estimated(x) | Share::Relative(x) => *x,
+            };
+            assert!(x == 0.0 && x.is_sign_positive(), "{x:?}");
+            assert!(other.is_none());
+        }
     }
 
     #[test]

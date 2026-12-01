@@ -172,10 +172,8 @@ pub struct Top {
     counting: HashSet<CountKey>,
     tx: Sender<(CountKey, u32)>,
     rx: Receiver<(CountKey, u32)>,
-    /// Readers of closed transcripts, by path and the mtime they were read at.
-    closed: HashMap<PathBuf, (SystemTime, TranscriptReader)>,
-    /// Readers opened for closed transcripts (a changed file is refreshed, not reopened).
-    closed_opens: usize,
+    /// Closed-transcript readers for `snapshot_with_limits`.
+    closed_scan: ClosedScan,
     /// Quiet-child timers for the stall diagnosis.
     idle: IdleTracker,
 }
@@ -188,8 +186,7 @@ impl Top {
             counting: HashSet::new(),
             tx,
             rx,
-            closed: HashMap::new(),
-            closed_opens: 0,
+            closed_scan: ClosedScan::default(),
             idle: IdleTracker::default(),
         }
     }
@@ -301,66 +298,33 @@ impl Top {
     }
 
     /// `snapshot` plus each row's share of its account's five-hour window and
-    /// one `AccountLimits` per account.
+    /// one `AccountLimits` per account, all in one go (for one-shot output).
+    /// The live screen runs the parts separately: `snapshot_rows` every
+    /// frame, `ClosedScan::scan` on a worker, `apply_limits` to combine.
     pub fn snapshot_with_limits(
         &mut self,
         i: &TopInputs,
         now: DateTime<Utc>,
     ) -> (Vec<SessionRow>, Vec<AccountLimits>) {
-        let procs: Vec<Proc> = i.procs.iter().map(|p| p.proc.clone()).collect();
-        let mut rows = self.snapshot(i.installs, &procs, i.ttys, i.th, now);
+        let mut rows = self.snapshot_rows(i, now);
         let claude: Vec<Installation> = i
             .installs
             .iter()
             .filter(|x| x.agent == AgentKind::Claude)
             .cloned()
             .collect();
-        let mut live: HashSet<PathBuf> = HashSet::new();
-        for r in &rows {
-            live.extend(r.transcript.clone());
-            live.extend(r.agents.iter().flat_map(agent_paths));
-        }
-        let mut seen_closed: HashSet<PathBuf> = HashSet::new();
-        let mut accounts = Vec::new();
-        for group in group_by_account(&claude, i.home) {
-            let snaps: Vec<Snapshot> = group
-                .iter()
-                .filter_map(|id| read_snapshot(&snapshot_path(i.data_dir, id)))
-                .collect();
-            let snap = best_snapshot(snaps, now);
-            let fresh = snap.as_ref().is_some_and(|s| is_fresh(s, now));
-            let start = window_start(snap.as_ref(), now);
-            let used = snap
-                .as_ref()
-                .filter(|_| fresh)
-                .and_then(|s| s.five_hour.as_ref())
-                .map(|w| w.used_percentage);
-            let idx: Vec<usize> = (0..rows.len())
-                .filter(|&n| group.contains(&rows[n].install_id))
-                .collect();
-            let weights: Vec<(String, f64)> = idx
-                .iter()
-                .map(|&n| (n.to_string(), self.row_weight(&rows[n], start)))
-                .collect();
-            let mut other = 0.0;
-            for inst in claude.iter().filter(|x| group.contains(&x.id)) {
-                other += self.closed_weight(&inst.config_dir, start, &live, &mut seen_closed);
-            }
-            let (shares, other_share) = split(used, &weights, other);
-            for (key, share) in shares {
-                if let Ok(n) = key.parse::<usize>() {
-                    rows[n].share_5h = Some(share);
-                }
-            }
-            accounts.push(AccountLimits {
-                installs: group,
-                five_hour: snap.as_ref().and_then(|s| s.five_hour.clone()),
-                seven_day: snap.as_ref().and_then(|s| s.seven_day.clone()),
-                fresh,
-                other: other_share,
-            });
-        }
-        self.closed.retain(|p, _| seen_closed.contains(p));
+        let groups = group_by_account(&claude, i.home);
+        let scan = self
+            .closed_scan
+            .scan(&claude, &groups, i.data_dir, &live_paths(&rows), now);
+        let accounts = self.apply_limits(&mut rows, &scan, now);
+        (rows, accounts)
+    }
+
+    /// The fast part of a frame: rows with their stall diagnosis, no shares.
+    pub fn snapshot_rows(&mut self, i: &TopInputs, now: DateTime<Utc>) -> Vec<SessionRow> {
+        let procs: Vec<Proc> = i.procs.iter().map(|p| p.proc.clone()).collect();
+        let mut rows = self.snapshot(i.installs, &procs, i.ttys, i.th, now);
         let kids: Vec<Vec<&ProcInfo>> = rows
             .iter()
             .map(|r| match r.pid {
@@ -388,7 +352,56 @@ impl Top {
         for (r, s) in rows.iter_mut().zip(stalls) {
             r.stall = s;
         }
-        (rows, accounts)
+        rows
+    }
+
+    /// Fills each row's `share_5h` from the live readers' weights plus the
+    /// scanned closed transcripts (those that are live now are skipped), and
+    /// returns one `AccountLimits` per scanned account.
+    pub fn apply_limits(
+        &self,
+        rows: &mut [SessionRow],
+        scan: &ClosedWeights,
+        now: DateTime<Utc>,
+    ) -> Vec<AccountLimits> {
+        let live = live_paths(rows);
+        let mut accounts = Vec::new();
+        for acc in &scan.accounts {
+            let snap = acc.snapshot.as_ref();
+            let fresh = snap.is_some_and(|s| is_fresh(s, now));
+            let start = window_start(snap, now);
+            let used = snap
+                .filter(|_| fresh)
+                .and_then(|s| s.five_hour.as_ref())
+                .map(|w| w.used_percentage);
+            let idx: Vec<usize> = (0..rows.len())
+                .filter(|&n| acc.installs.contains(&rows[n].install_id))
+                .collect();
+            let weights: Vec<(String, f64)> = idx
+                .iter()
+                .map(|&n| (n.to_string(), self.row_weight(&rows[n], start)))
+                .collect();
+            let other: f64 = acc
+                .closed
+                .iter()
+                .filter(|(p, _)| !live.contains(p))
+                .map(|(_, w)| w)
+                .sum();
+            let (shares, other_share) = split(used, &weights, other);
+            for (key, share) in shares {
+                if let Ok(n) = key.parse::<usize>() {
+                    rows[n].share_5h = Some(share);
+                }
+            }
+            accounts.push(AccountLimits {
+                installs: acc.installs.clone(),
+                five_hour: snap.and_then(|s| s.five_hour.clone()),
+                seven_day: snap.and_then(|s| s.seven_day.clone()),
+                fresh,
+                other: other_share,
+            });
+        }
+        accounts
     }
 
     fn path_weight(&self, path: &Path, start: DateTime<Utc>) -> f64 {
@@ -409,43 +422,6 @@ impl Top {
             .flat_map(agent_paths)
             .map(|p| self.path_weight(&p, start))
             .sum::<f64>()
-    }
-
-    /// Weight since `start` of transcripts under `config_dir/projects` that
-    /// belong to no live row and were modified in the window. Readers are
-    /// cached by path and mtime.
-    fn closed_weight(
-        &mut self,
-        config_dir: &Path,
-        start: DateTime<Utc>,
-        live: &HashSet<PathBuf>,
-        seen: &mut HashSet<PathBuf>,
-    ) -> f64 {
-        let since = SystemTime::from(start);
-        let mut total = 0.0;
-        for (path, mtime) in recent_transcripts(config_dir, since) {
-            if live.contains(&path) {
-                continue;
-            }
-            match self.closed.get_mut(&path) {
-                Some((m, r)) => {
-                    if *m != mtime {
-                        r.refresh();
-                        *m = mtime;
-                    }
-                }
-                None => {
-                    self.closed_opens += 1;
-                    let reader = TranscriptReader::open(path.clone());
-                    self.closed.insert(path.clone(), (mtime, reader));
-                }
-            }
-            if let Some((_, r)) = self.closed.get(&path) {
-                total += r.weight_since(start);
-            }
-            seen.insert(path);
-        }
-        total
     }
 
     pub fn snapshot(
@@ -536,6 +512,110 @@ impl Top {
         }
         self.readers.retain(|p, _| keep.contains(p));
         rows
+    }
+}
+
+/// Transcripts (sessions and subagents) of all live rows.
+pub fn live_paths(rows: &[SessionRow]) -> HashSet<PathBuf> {
+    let mut live = HashSet::new();
+    for r in rows {
+        live.extend(r.transcript.clone());
+        live.extend(r.agents.iter().flat_map(agent_paths));
+    }
+    live
+}
+
+/// One account's slow inputs for the five-hour split: its limits snapshot
+/// and the weight of each transcript that was closed when scanned.
+#[derive(Clone, Debug, Default)]
+pub struct AccountScan {
+    pub installs: Vec<String>,
+    pub snapshot: Option<Snapshot>,
+    pub closed: Vec<(PathBuf, f64)>,
+}
+
+/// Result of one `ClosedScan::scan`, one entry per account.
+#[derive(Clone, Debug, Default)]
+pub struct ClosedWeights {
+    pub accounts: Vec<AccountScan>,
+}
+
+/// Reads the limits snapshots and the closed transcripts touched in the
+/// window. It walks `projects/` and may open many files, so the live screen
+/// runs it on a worker thread. Readers are cached by path and mtime.
+#[derive(Default)]
+pub struct ClosedScan {
+    closed: HashMap<PathBuf, (SystemTime, TranscriptReader)>,
+    /// Readers opened (a changed file is refreshed, not reopened).
+    opens: usize,
+}
+
+impl ClosedScan {
+    /// `groups` are install ids per account (`group_by_account`); `live`
+    /// transcripts are not read.
+    pub fn scan(
+        &mut self,
+        installs: &[Installation],
+        groups: &[Vec<String>],
+        data_dir: &Path,
+        live: &HashSet<PathBuf>,
+        now: DateTime<Utc>,
+    ) -> ClosedWeights {
+        let mut seen = HashSet::new();
+        let mut accounts = Vec::new();
+        for group in groups {
+            let snaps: Vec<Snapshot> = group
+                .iter()
+                .filter_map(|id| read_snapshot(&snapshot_path(data_dir, id)))
+                .collect();
+            let snapshot = best_snapshot(snaps, now);
+            let start = window_start(snapshot.as_ref(), now);
+            let mut closed = Vec::new();
+            for inst in installs.iter().filter(|x| group.contains(&x.id)) {
+                self.closed_weights(&inst.config_dir, start, live, &mut seen, &mut closed);
+            }
+            accounts.push(AccountScan {
+                installs: group.clone(),
+                snapshot,
+                closed,
+            });
+        }
+        self.closed.retain(|p, _| seen.contains(p));
+        ClosedWeights { accounts }
+    }
+
+    /// Weight since `start` of each transcript under `config_dir/projects`
+    /// that is not live and was modified in the window.
+    fn closed_weights(
+        &mut self,
+        config_dir: &Path,
+        start: DateTime<Utc>,
+        live: &HashSet<PathBuf>,
+        seen: &mut HashSet<PathBuf>,
+        out: &mut Vec<(PathBuf, f64)>,
+    ) {
+        let since = SystemTime::from(start);
+        for (path, mtime) in recent_transcripts(config_dir, since) {
+            if live.contains(&path) || !seen.insert(path.clone()) {
+                continue;
+            }
+            match self.closed.get_mut(&path) {
+                Some((m, r)) => {
+                    if *m != mtime {
+                        r.refresh();
+                        *m = mtime;
+                    }
+                }
+                None => {
+                    self.opens += 1;
+                    let reader = TranscriptReader::open(path.clone());
+                    self.closed.insert(path.clone(), (mtime, reader));
+                }
+            }
+            if let Some((_, r)) = self.closed.get(&path) {
+                out.push((path, r.weight_since(start)));
+            }
+        }
     }
 }
 
@@ -1089,16 +1169,16 @@ mod tests {
         };
         let first = run(&mut top);
         assert_eq!(first[0].other, Some(Share::Relative(100.0)));
-        assert_eq!(top.closed_opens, 1);
+        assert_eq!(top.closed_scan.opens, 1);
         let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
         std::io::Write::write_all(&mut f, (use_msg(t, "c2", 300) + "\n").as_bytes()).unwrap();
         f.set_modified(SystemTime::now() + StdDuration::from_secs(5))
             .unwrap();
         drop(f);
         run(&mut top);
-        let (_, r) = &top.closed[&p];
+        let (_, r) = &top.closed_scan.closed[&p];
         assert_eq!(r.weight_since(t), 400.0);
-        assert_eq!(top.closed_opens, 1);
+        assert_eq!(top.closed_scan.opens, 1);
     }
 
     #[test]

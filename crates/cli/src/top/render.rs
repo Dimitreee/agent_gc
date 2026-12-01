@@ -180,9 +180,18 @@ impl Cols {
 
 /// `~12%` for an estimate of the plan window, `31%u` for a share of usage.
 fn share_text(s: Option<&Share>) -> String {
+    // Whole percent; anything that rounds to zero (or -0.0) prints as 0.
+    let pct = |x: f64| {
+        let r = x.round();
+        if r == 0.0 {
+            0.0
+        } else {
+            r
+        }
+    };
     match s {
-        Some(Share::Estimated(x)) => format!("~{x:.0}%"),
-        Some(Share::Relative(x)) => format!("{x:.0}%u"),
+        Some(Share::Estimated(x)) => format!("~{:.0}%", pct(*x)),
+        Some(Share::Relative(x)) => format!("{:.0}%u", pct(*x)),
         None => "—".into(),
     }
 }
@@ -209,6 +218,9 @@ fn install_label<'a>(s: &'a TopScreen, id: &'a str) -> &'a str {
 fn limits_line(s: &TopScreen, a: &AccountLimits) -> String {
     let labels: Vec<&str> = a.installs.iter().map(|i| install_label(s, i)).collect();
     let labels = labels.join(", ");
+    if s.limits_loading {
+        return format!("{labels}  limits: loading");
+    }
     if !a.fresh {
         return format!(
             "{labels}  limits unknown: run agent-gc limits on · %u = share of usage, last 5h"
@@ -692,6 +704,18 @@ mod tests {
         // A subagent line has no share of its own.
         let agent = t.lines().find(|l| l.contains("ac9ed17e")).unwrap();
         assert!(!agent.contains('%'), "{agent}");
+    }
+
+    #[test]
+    fn idle_row_share_has_no_negative_zero() {
+        let mut rows = two();
+        rows[0].share_5h = Some(Share::Relative(-0.0));
+        rows[1].share_5h = Some(Share::Estimated(-0.0));
+        let t = text(&TopScreen::new(rows, t0()));
+        assert!(!t.contains("-0"), "{t}");
+        let line = |n: &str| t.lines().find(|l| l.contains(n)).unwrap().to_string();
+        assert!(line("emcd-18").contains(" 0%u"), "{t}");
+        assert!(line("personal-46").contains(" ~0%"), "{t}");
     }
 
     #[test]

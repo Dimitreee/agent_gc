@@ -150,6 +150,8 @@ pub struct TopScreen {
     pub show_service: bool,
     /// Plan limits per account, for the header.
     pub limits: Vec<AccountLimits>,
+    /// The limits worker has not delivered yet: header says `limits: loading`.
+    pub limits_loading: bool,
     /// Install labels by install id.
     pub labels: HashMap<String, String>,
     pub(super) folded: HashSet<String>,
@@ -172,6 +174,7 @@ impl TopScreen {
             tail: None,
             show_service: false,
             limits: Vec::new(),
+            limits_loading: false,
             labels: HashMap::new(),
             folded: HashSet::new(),
             open_done: HashSet::new(),
