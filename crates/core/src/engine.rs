@@ -105,18 +105,22 @@ pub struct Engine {
     pub trasher: Box<dyn Trasher + Send + Sync>,
 }
 
+/// Where Agent GC keeps its own data: `AGENT_GC_DATA_DIR`, else the platform
+/// data directory. Pure lookup, creates nothing.
+pub fn data_dir_for(env: &HashMap<String, String>) -> Option<PathBuf> {
+    match env.get("AGENT_GC_DATA_DIR") {
+        Some(d) => Some(PathBuf::from(d)),
+        None => dirs::data_dir().map(|d| d.join("agent-gc")),
+    }
+}
+
 impl Engine {
     /// The real machine: $HOME, process environment, system processes and trash.
     /// `AGENT_GC_DATA_DIR` overrides where Agent GC keeps its own data.
     pub fn system() -> Result<Engine> {
         let home = dirs::home_dir().context("no home directory")?;
         let env: HashMap<String, String> = std::env::vars().collect();
-        let data = match env.get("AGENT_GC_DATA_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => dirs::data_dir()
-                .context("no data directory")?
-                .join("agent-gc"),
-        };
+        let data = data_dir_for(&env).context("no data directory")?;
         Ok(Engine {
             home,
             env,

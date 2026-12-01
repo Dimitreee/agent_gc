@@ -162,16 +162,34 @@ pub fn classify_osascript_error(stderr: &str) -> TermError {
 /// Runs `cmd` (stdin closed, output captured), killing it once `limit` has
 /// passed: then `TermError::Other("timed out")`.
 pub fn output_within(cmd: Command, limit: Duration) -> Result<Output, TermError> {
-    output_within_stdin(cmd, limit, None)
+    run_limited(cmd, limit, None, false)
 }
 
 /// Like [`output_within`], but feeds `stdin` to the child (written on its own
-/// thread, so a child that never reads cannot block the limit).
+/// thread, so a child that never reads cannot block the limit) and runs it in
+/// its own process group, which is killed whole at the limit so that
+/// grandchildren do not outlive it. Pipes held open by a descendant after the
+/// child exited do not extend the limit: what was read so far is returned.
 pub fn output_within_stdin(
+    cmd: Command,
+    limit: Duration,
+    stdin: &[u8],
+) -> Result<Output, TermError> {
+    run_limited(cmd, limit, Some(stdin), true)
+}
+
+type Buf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
+
+fn run_limited(
     mut cmd: Command,
     limit: Duration,
     stdin: Option<&[u8]>,
+    group: bool,
 ) -> Result<Output, TermError> {
+    use std::os::unix::process::CommandExt;
+    if group {
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -182,6 +200,14 @@ pub fn output_within_stdin(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| TermError::Other(e.to_string()))?;
+    let pgid = child.id() as libc::pid_t;
+    let kill_all = |child: &mut std::process::Child| {
+        if group {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    };
     if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
         let bytes = bytes.to_vec();
         std::thread::spawn(move || {
@@ -189,15 +215,27 @@ pub fn output_within_stdin(
             let _ = pipe.write_all(&bytes);
         });
     }
-    // Drain the pipes on their own threads so a chatty child cannot block.
-    let drain = |p: Option<Box<dyn Read + Send>>| {
+    // Drain the pipes on their own threads so a chatty child cannot block;
+    // they fill shared buffers and signal EOF, and are never joined.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let drain = |p: Option<Box<dyn Read + Send>>| -> Buf {
+        let buf: Buf = Default::default();
+        let (b, tx) = (buf.clone(), tx.clone());
         std::thread::spawn(move || {
-            let mut v = Vec::new();
             if let Some(mut p) = p {
-                let _ = p.read_to_end(&mut v);
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = p.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if let Ok(mut v) = b.lock() {
+                        v.extend_from_slice(&chunk[..n]);
+                    }
+                }
             }
-            v
-        })
+            let _ = tx.send(());
+        });
+        buf
     };
     let out = drain(
         child
@@ -211,23 +249,41 @@ pub fn output_within_stdin(
             .take()
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
+    drop(tx);
     let deadline = Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_all(&mut child);
                 return Err(TermError::Other("timed out".into()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => return Err(TermError::Other(e.to_string())),
         }
     };
+    let mut eofs = 0;
+    while eofs < 2 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if rx.recv_timeout(remaining).is_err() {
+            break;
+        }
+        eofs += 1;
+    }
+    if eofs < 2 {
+        // A descendant still holds a pipe open.
+        if group {
+            unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        if !status.success() {
+            return Err(TermError::Other("timed out".into()));
+        }
+    }
+    let take = |b: &Buf| b.lock().map(|v| v.clone()).unwrap_or_default();
     Ok(Output {
         status,
-        stdout: out.join().unwrap_or_default(),
-        stderr: err.join().unwrap_or_default(),
+        stdout: take(&out),
+        stderr: take(&err),
     })
 }
 
@@ -453,5 +509,35 @@ mod tests {
             assert!(s.starts_with(g), "{s}");
             assert!(s.contains("return \"notfound\""));
         }
+    }
+
+    #[test]
+    fn background_child_holding_stdout_does_not_block() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo hi; sleep 10 &"]);
+        let t = Instant::now();
+        let o = output_within_stdin(cmd, Duration::from_millis(500), b"").unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hi");
+    }
+
+    #[test]
+    fn timeout_kills_the_whole_process_group() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 30 & echo $! > {}; sleep 30", pidfile.display()),
+        ]);
+        assert!(output_within_stdin(cmd, Duration::from_millis(300), b"").is_err());
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // Dead (or a zombie reparented and reaped): kill(pid, 0) fails.
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
     }
 }

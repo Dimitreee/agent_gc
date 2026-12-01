@@ -219,3 +219,22 @@ fn top_json_lists_a_fixture_session() {
     assert_eq!(v[0]["stats"]["ctx_tokens"], 1234);
     assert_eq!(v[0]["stats"]["compactions"], 0);
 }
+
+#[test]
+fn statusline_without_install_prints_empty_line_and_writes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let out = assert_cmd::Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("AGENT_GC_DATA_DIR", d.path())
+        .args(["statusline"])
+        .write_stdin(
+            r#"{"rate_limits":{"five_hour":{"used_percentage":5,"resets_at":4000000000}}}"#,
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(out, b"\n");
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+}

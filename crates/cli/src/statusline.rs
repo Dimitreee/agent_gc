@@ -9,7 +9,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use agent_gc_core::chrono::{DateTime, Utc};
-use agent_gc_core::engine::Engine;
+use agent_gc_core::config_edit::write_atomic;
+use agent_gc_core::engine::data_dir_for;
+use agent_gc_core::store::Settings;
 use agent_gc_core::top::limits::{parse_status_input, snapshot_path, write_snapshot, Snapshot};
 use agent_gc_core::top::terminal::output_within_stdin;
 
@@ -21,7 +23,7 @@ const WRAPPED_LIMIT: Duration = Duration::from_secs(5);
 pub fn run_wrapped(command: &str, stdin: &[u8], limit: Duration) -> Option<String> {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
-    let out = output_within_stdin(cmd, limit, Some(stdin)).ok()?;
+    let out = output_within_stdin(cmd, limit, stdin).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -30,8 +32,15 @@ pub fn run_wrapped(command: &str, stdin: &[u8], limit: Duration) -> Option<Strin
     (!line.is_empty()).then(|| line.to_string())
 }
 
+/// Floored, so a limit is never shown as reached before it is.
 fn pct(w: f64) -> String {
-    format!("{w:.0}%")
+    format!("{}%", w.floor() as i64)
+}
+
+fn read_cached(cache: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(cache).ok()?;
+    let line = text.lines().next()?.trim();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 pub fn render(
@@ -42,28 +51,26 @@ pub fn render(
     now: DateTime<Utc>,
     run: &dyn Fn(&str, &[u8]) -> Option<String>,
 ) -> String {
-    if input.len() as u64 > MAX_INPUT {
-        return String::new();
-    }
     let path = snapshot_path(data_dir, install_id);
+    let cache = path.with_extension("wrapped.txt");
+    // Truncated input is never handed to the wrapped command.
+    let oversized = input.len() as u64 > MAX_INPUT;
     let mut parts: Vec<String> = Vec::new();
     if let Some(command) = wrapped {
-        let cache = path.with_extension("wrapped.txt");
-        match run(command, input) {
+        let fresh = if oversized { None } else { run(command, input) };
+        match fresh {
             Some(w) => {
-                let _ = std::fs::create_dir_all(data_dir.join("limits"));
-                let _ = std::fs::write(&cache, &w);
+                if read_cached(&cache).as_deref() != Some(w.as_str()) {
+                    let _ = std::fs::create_dir_all(data_dir.join("limits"));
+                    let _ = write_atomic(&cache, w.as_bytes());
+                }
                 parts.push(w);
             }
-            None => {
-                if let Ok(old) = std::fs::read_to_string(&cache) {
-                    let old = old.lines().next().unwrap_or("").trim();
-                    if !old.is_empty() {
-                        parts.push(old.to_string());
-                    }
-                }
-            }
+            None => parts.extend(read_cached(&cache)),
         }
+    }
+    if oversized {
+        return parts.join(" \u{b7} ");
     }
     let limits = serde_json::from_slice::<serde_json::Value>(input)
         .ok()
@@ -88,34 +95,43 @@ pub fn render(
     parts.join(" \u{b7} ")
 }
 
+/// The wrapped command for `install_id`, read-only and tolerant: anything
+/// unreadable is "none".
+fn wrapped_command(data_dir: &Path, install_id: &str) -> Option<String> {
+    let bytes = std::fs::read(data_dir.join("settings.json")).ok()?;
+    let settings: Settings = serde_json::from_slice(&bytes).ok()?;
+    settings
+        .wrapped_status_line
+        .get(install_id)?
+        .get("command")?
+        .as_str()
+        .map(str::to_string)
+}
+
 pub fn main(install_id: &str) {
-    let mut input = Vec::new();
-    let _ = std::io::stdin()
-        .lock()
-        .take(MAX_INPUT + 1)
-        .read_to_end(&mut input);
-    let line = Engine::system()
-        .ok()
-        .map(|engine| {
-            let wrapped = engine
-                .store
-                .settings()
-                .wrapped_status_line
-                .get(install_id)
-                .and_then(|v| v.get("command"))
-                .and_then(|c| c.as_str())
-                .map(str::to_string);
-            render(
-                &input,
-                wrapped.as_deref(),
-                engine.store.root(),
-                install_id,
-                Utc::now(),
-                &|c, i| run_wrapped(c, i, WRAPPED_LIMIT),
-            )
-        })
-        .unwrap_or_default();
-    println!("{line}");
+    use std::io::Write as _;
+    let line = if install_id.is_empty() {
+        String::new()
+    } else {
+        let mut input = Vec::new();
+        let _ = std::io::stdin()
+            .lock()
+            .take(MAX_INPUT + 1)
+            .read_to_end(&mut input);
+        let env: std::collections::HashMap<String, String> = std::env::vars().collect();
+        // Not Engine/Store::open: that creates and renames files on every refresh.
+        let data_dir = data_dir_for(&env).unwrap_or_default();
+        let wrapped = wrapped_command(&data_dir, install_id);
+        render(
+            &input,
+            wrapped.as_deref(),
+            &data_dir,
+            install_id,
+            Utc::now(),
+            &|c, i| run_wrapped(c, i, WRAPPED_LIMIT),
+        )
+    };
+    let _ = writeln!(std::io::stdout().lock(), "{line}");
 }
 
 #[cfg(test)]
@@ -169,6 +185,60 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let big = vec![b' '; 2 * 1_048_576];
         assert_eq!(r(&big, None, d.path(), &none), "");
+        // Wrapped command is not run on it; the cached line is printed.
+        let ok = |_: &str, _: &[u8]| Some("main ok".to_string());
+        r(&input(1.0, 2.0), Some("x"), d.path(), &ok);
+        let boom = |_: &str, _: &[u8]| -> Option<String> { panic!("must not run") };
+        assert_eq!(r(&big, Some("x"), d.path(), &boom), "main ok");
+    }
+
+    #[test]
+    fn percentages_floor() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            r(&input(99.6, 42.5), None, d.path(), &none),
+            "5h 99% \u{b7} 7d 42%"
+        );
+    }
+
+    #[test]
+    fn cache_not_rewritten_when_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let ok = |_: &str, _: &[u8]| Some("main ok".to_string());
+        r(b"{}", Some("x"), d.path(), &ok);
+        let cache = snapshot_path(d.path(), "inst").with_extension("wrapped.txt");
+        let m1 = std::fs::metadata(&cache).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        r(b"{}", Some("x"), d.path(), &ok);
+        assert_eq!(m1, std::fs::metadata(&cache).unwrap().modified().unwrap());
+    }
+
+    #[test]
+    fn unreadable_data_dir_still_prints_wrapped_or_empty() {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        let bad = f.path().join("sub"); // parent is a file
+        let ok = |_: &str, _: &[u8]| Some("main ok".to_string());
+        assert_eq!(
+            r(&input(42.0, 18.0), Some("x"), &bad, &ok),
+            "main ok \u{b7} 5h 42% \u{b7} 7d 18%"
+        );
+        assert_eq!(r(b"nope", None, &bad, &none), "");
+        assert_eq!(wrapped_command(&bad, "inst"), None);
+    }
+
+    #[test]
+    fn wrapped_command_read_from_settings() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"wrapped_status_line":{"inst":{"command":"echo hi"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped_command(d.path(), "inst").as_deref(),
+            Some("echo hi")
+        );
+        assert_eq!(wrapped_command(d.path(), "other"), None);
     }
 
     #[test]
