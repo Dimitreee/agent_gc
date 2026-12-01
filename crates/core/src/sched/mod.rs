@@ -1,5 +1,6 @@
 //! Scheduler: shared model for the hooks that warn or stop runaway agents.
 
+pub mod decide;
 pub mod fp;
 pub mod journal;
 pub mod lag;
@@ -72,6 +73,11 @@ impl Default for SchedSettings {
         }
     }
 }
+
+/// Permission modes in which a `PreToolUse` deny does not stop the call.
+/// Verified on Claude Code 2.1.326: deny works in `default`, `acceptEdits`,
+/// `bypassPermissions` and `auto`, so the list is empty.
+pub const DENY_INEFFECTIVE_MODES: &[&str] = &[];
 
 pub fn sched_dir(store_root: &Path) -> PathBuf {
     store_root.join("sched")

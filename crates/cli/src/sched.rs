@@ -1,13 +1,15 @@
-//! `agent-gc sched`: the status line wrapper.
+//! `agent-gc sched`: the status line wrapper and the tool-call hooks.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use agent_gc_core::chrono::Utc;
+use agent_gc_core::config_edit::write_atomic;
 use agent_gc_core::engine::data_dir;
-use agent_gc_core::sched::{sched_dir, window};
+use agent_gc_core::sched::{decide, journal, lag, sched_dir, usage, window};
 use agent_gc_core::store::Store;
 use serde_json::Value;
 
@@ -46,6 +48,106 @@ pub fn run_statusline(args: &[String]) {
         }
     }
     let _ = stdout.flush();
+}
+
+/// `agent-gc sched --hook pre|post|prompt`. Exits 0 and prints nothing on
+/// any error or panic: a broken scheduler must never block a session.
+pub fn run_hook(kind: &str) {
+    std::panic::set_hook(Box::new(|_| {}));
+    let out = std::panic::catch_unwind(|| hook_body(kind).ok().flatten())
+        .ok()
+        .flatten();
+    if let Some(line) = out {
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "{line}");
+        let _ = stdout.flush();
+    }
+}
+
+/// A session or agent id usable as a single path component.
+fn safe_name(s: &str) -> Option<&str> {
+    let ok = !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\', '\0']);
+    ok.then_some(s)
+}
+
+fn hook_body(kind: &str) -> anyhow::Result<Option<String>> {
+    let mut raw = Vec::new();
+    std::io::stdin().read_to_end(&mut raw)?;
+    let input: Value = serde_json::from_slice(&raw)?;
+    let env: HashMap<String, String> = std::env::vars().collect();
+    let root = data_dir(&env)?;
+    if !root.join("settings.json").is_file() {
+        return Ok(None); // never configured, so never enabled
+    }
+    let store = Store::open(root.clone())?;
+    let settings = store.settings().sched;
+    if !settings.enabled {
+        return Ok(None);
+    }
+    let dir = sched_dir(&root);
+    let session = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .and_then(safe_name)
+        .ok_or_else(|| anyhow::anyhow!("no session_id"))?;
+    let agent = journal::agent_key(&input);
+    let agent = safe_name(&agent).ok_or_else(|| anyhow::anyhow!("bad agent_id"))?;
+    let jpath = journal::journal_path(&dir, session, agent);
+    let spath = decide::state_path(&dir, session, agent);
+    match kind {
+        "post" => {
+            if let Some(rec) = journal::record_from_post(&input, Utc::now()) {
+                journal::append(&jpath, &rec)?;
+            }
+            Ok(None)
+        }
+        "prompt" => {
+            if agent == "main" {
+                std::fs::create_dir_all(dir.join(session))?;
+                write_atomic(&jpath, b"")?;
+                let mut st = decide::load_state(&spath);
+                decide::on_prompt(&mut st);
+                write_atomic(&spath, &serde_json::to_vec(&st)?)?;
+            }
+            Ok(None)
+        }
+        "pre" => {
+            let now = Utc::now();
+            let mut st = decide::load_state(&spath);
+            let call = lag::call_from_pre(&input);
+            let journal = journal::tail(&jpath, 50);
+            let transcript = input
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .map(Path::new);
+            let is_subagent = agent != "main";
+            let tokens = match transcript {
+                None => None,
+                Some(t) if !is_subagent => usage::main_context(t, &mut st.cursor),
+                Some(t) => usage::subagent_transcript(t, session, agent).map(|p| {
+                    usage::subagent_new_tokens(&p, &mut st.cursor, &mut st.sub_tokens);
+                    st.sub_tokens
+                }),
+            };
+            let win = window::current(&dir, now);
+            let mode = input.get("permission_mode").and_then(Value::as_str);
+            let out = decide::decide(
+                &mut st,
+                &call,
+                &journal,
+                tokens,
+                win.as_ref(),
+                is_subagent,
+                mode,
+                &settings,
+            );
+            std::fs::create_dir_all(dir.join(session))?;
+            // A lost state write must not swallow a deny already decided.
+            let _ = serde_json::to_vec(&st).map(|b| write_atomic(&spath, &b));
+            Ok(decide::output_json("PreToolUse", &out))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn prev_command(prev: &Option<&Value>) -> Option<String> {

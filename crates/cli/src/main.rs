@@ -49,6 +49,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         sched::run_statusline(&args);
         return Ok(());
     }
+    if args.first().map(String::as_str) == Some("sched") && has("--hook") {
+        let kind = args
+            .iter()
+            .position(|a| a == "--hook")
+            .and_then(|i| args.get(i + 1))
+            .map_or("", String::as_str);
+        sched::run_hook(kind);
+        return Ok(());
+    }
     let engine = Engine::system()?;
     match args.first().map(String::as_str) {
         None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&engine),

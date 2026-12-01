@@ -1,0 +1,561 @@
+//! What the `pre` hook tells the agent: nothing, a note, or a deny.
+
+use std::path::{Path, PathBuf};
+
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::journal::Record;
+use super::lag::{self, Call};
+use super::usage::Cursor;
+use super::window::Window;
+use super::{SchedSettings, Status, Verdict, DENY_INEFFECTIVE_MODES};
+
+/// Per-agent state, `<sched_dir>/<session>/<agent>.state.json`.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AgentState {
+    pub status: Status,
+    pub reason: String,
+    pub last_note: Option<String>,
+    pub cursor: Cursor,
+    pub sub_tokens: u64,
+    pub resumed_calls: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Output {
+    Silent,
+    Note(String),
+    Deny(String),
+}
+
+pub fn state_path(dir: &Path, session: &str, agent: &str) -> PathBuf {
+    dir.join(session).join(format!("{agent}.state.json"))
+}
+
+/// The saved state; missing or unreadable is the default.
+pub fn load_state(path: &Path) -> AgentState {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Tools a stopped agent may still use to gather its report.
+const READ_ONLY: [&str; 4] = ["Read", "Grep", "Glob", "LS"];
+
+fn rank(s: Status) -> u8 {
+    match s {
+        Status::Stopped => 2,
+        Status::Warned => 1,
+        _ => 0,
+    }
+}
+
+/// The instruction sentence that follows a reason (spec, «Тексты»).
+fn instruction(status: Status, reason: &str) -> &'static str {
+    if reason.starts_with("subagent quota of") {
+        "Return what you have found to the parent."
+    } else if reason.starts_with("subagent used") {
+        "Wrap up and report."
+    } else if reason.starts_with("context is") {
+        "Suggest /compact or a fresh session to the user."
+    } else if reason.contains("of the 5-hour subscription window used") {
+        "Avoid starting new research."
+    } else if status == Status::Stopped {
+        "Stop and tell the user what you are trying to do and what blocks you."
+    } else {
+        "Check whether you are stuck before repeating it."
+    }
+}
+
+fn text(st: &AgentState) -> String {
+    format!(
+        "agent-gc: {} — {}. {}",
+        st.status.as_str(),
+        st.reason,
+        instruction(st.status, &st.reason)
+    )
+}
+
+fn quota(ctx_tokens: Option<u64>, is_subagent: bool, s: &SchedSettings) -> Option<Verdict> {
+    let tokens = ctx_tokens?;
+    let k = tokens / 1000;
+    if is_subagent {
+        let hard = s.subagent_hard_tokens / 1000;
+        if tokens >= s.subagent_hard_tokens {
+            Some(Verdict {
+                status: Status::Stopped,
+                reason: format!("subagent quota of {hard}k tokens used"),
+            })
+        } else if tokens >= s.subagent_soft_tokens {
+            Some(Verdict {
+                status: Status::Warned,
+                reason: format!("subagent used {k}k of its {hard}k quota"),
+            })
+        } else {
+            None
+        }
+    } else {
+        // The main session is never stopped for its size: only warned.
+        (tokens >= s.session_warn_tokens).then(|| Verdict {
+            status: Status::Warned,
+            reason: format!("context is {k}k tokens"),
+        })
+    }
+}
+
+fn window_verdict(window: Option<&Window>, s: &SchedSettings) -> Option<Verdict> {
+    let w = window?;
+    // NaN never warns.
+    if w.five_hour_pct.is_nan() || w.five_hour_pct < f64::from(s.window_warn_pct) {
+        return None;
+    }
+    let pct = w.five_hour_pct.floor() as u64;
+    let resets = w
+        .resets_at
+        .map(|r| format!(" (resets {})", r.with_timezone(&Local).format("%H:%M")))
+        .unwrap_or_default();
+    Some(Verdict {
+        status: Status::Warned,
+        reason: format!("{pct}% of the 5-hour subscription window used{resets}"),
+    })
+}
+
+/// Decide for one incoming tool call and update `st`.
+///
+/// `ctx_tokens`: for the main session its current context size; for a
+/// subagent the tokens it has used so far (`None` when its transcript was not
+/// found — the quota is then skipped).
+#[allow(clippy::too_many_arguments)]
+pub fn decide(
+    st: &mut AgentState,
+    call: &Call,
+    journal: &[Record],
+    ctx_tokens: Option<u64>,
+    window: Option<&Window>,
+    is_subagent: bool,
+    mode: Option<&str>,
+    s: &SchedSettings,
+) -> Output {
+    decide_in(
+        st,
+        call,
+        journal,
+        ctx_tokens,
+        window,
+        is_subagent,
+        mode,
+        s,
+        DENY_INEFFECTIVE_MODES,
+    )
+}
+
+/// [`decide`] with the list of modes where a deny has no effect.
+#[allow(clippy::too_many_arguments)]
+fn decide_in(
+    st: &mut AgentState,
+    call: &Call,
+    journal: &[Record],
+    ctx_tokens: Option<u64>,
+    window: Option<&Window>,
+    is_subagent: bool,
+    mode: Option<&str>,
+    s: &SchedSettings,
+    ineffective: &[&str],
+) -> Output {
+    let deny_ineffective = mode.filter(|m| ineffective.contains(m));
+
+    if st.status == Status::Stopped {
+        if READ_ONLY.contains(&call.tool.as_str()) {
+            return Output::Silent;
+        }
+        return match deny_ineffective {
+            Some(_) => note_once(st),
+            None => Output::Deny(text(st)),
+        };
+    }
+
+    let mut best: Option<Verdict> = None;
+    for v in [
+        lag::detect(journal, call, s),
+        quota(ctx_tokens, is_subagent, s),
+        window_verdict(window, s),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if best
+            .as_ref()
+            .is_none_or(|b| rank(v.status) > rank(b.status))
+        {
+            best = Some(v);
+        }
+    }
+
+    let Some(v) = best else {
+        if st.status == Status::Resumed && st.resumed_calls > 0 {
+            st.resumed_calls -= 1;
+        } else {
+            st.status = Status::Running;
+            st.reason.clear();
+            st.last_note = None;
+            st.resumed_calls = 0;
+        }
+        return Output::Silent;
+    };
+
+    st.status = v.status;
+    st.reason = v.reason;
+    st.resumed_calls = 0;
+    match (v.status, deny_ineffective) {
+        (Status::Stopped, None) => {
+            if READ_ONLY.contains(&call.tool.as_str()) {
+                Output::Silent
+            } else {
+                Output::Deny(text(st))
+            }
+        }
+        (Status::Stopped, Some(m)) => {
+            st.reason = format!("{} (stop unavailable in {m})", st.reason);
+            note_once(st)
+        }
+        _ => note_once(st),
+    }
+}
+
+/// A note with the current text, unless it was the last one sent.
+fn note_once(st: &mut AgentState) -> Output {
+    let t = text(st);
+    if st.last_note.as_deref() == Some(t.as_str()) {
+        return Output::Silent;
+    }
+    st.last_note = Some(t.clone());
+    Output::Note(t)
+}
+
+/// The hook's stdout for an output; `None` means print nothing. Never emits
+/// an "allow": a silent hook leaves the normal permission flow untouched.
+pub fn output_json(event: &str, o: &Output) -> Option<String> {
+    let v = match o {
+        Output::Silent => return None,
+        Output::Note(t) => json!({"hookSpecificOutput":{
+            "hookEventName": event,
+            "additionalContext": t,
+        }}),
+        Output::Deny(t) => json!({"hookSpecificOutput":{
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": t,
+        }}),
+    };
+    Some(v.to_string())
+}
+
+/// A new user message in the main session: the stop is lifted. The caller
+/// also empties the main session journal, which resets the detector.
+pub fn on_prompt(st: &mut AgentState) {
+    st.status = Status::Resumed;
+    st.reason.clear();
+    st.resumed_calls = 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sched::fp::fp;
+    use crate::sched::lag::call_from_pre;
+    use chrono::Utc;
+    use serde_json::json;
+
+    fn s() -> SchedSettings {
+        SchedSettings {
+            enabled: true,
+            ..SchedSettings::default()
+        }
+    }
+
+    fn bash(cmd: &str) -> Call {
+        call_from_pre(&json!({"tool_name":"Bash","tool_input":{"command":cmd}}))
+    }
+
+    fn tool(name: &str) -> Call {
+        call_from_pre(&json!({"tool_name":name,"tool_input":{"file_path":"/x"}}))
+    }
+
+    fn errs(n: usize) -> Vec<Record> {
+        (0..n)
+            .map(|i| Record {
+                ts: Utc::now(),
+                tool: "Bash".into(),
+                cmd_fp: fp(&format!("c{i}")),
+                res_fp: 9,
+                err: true,
+                err_fp: Some(9),
+                edit: None,
+            })
+            .collect()
+    }
+
+    fn main_call(st: &mut AgentState, c: &Call, j: &[Record], ctx: Option<u64>) -> Output {
+        decide(st, c, j, ctx, None, false, Some("default"), &s())
+    }
+
+    const STOP4: &str = "agent-gc: stopped — same error 4 times in a row. Stop and tell the user what you are trying to do and what blocks you.";
+
+    #[test]
+    fn stopped_denies_writes_allows_reads() {
+        let mut st = AgentState::default();
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &errs(4), None),
+            Output::Deny(STOP4.into())
+        );
+        assert_eq!(st.status, Status::Stopped);
+        // Still stopped with a clean journal: same deny again.
+        assert_eq!(
+            main_call(&mut st, &bash("y"), &[], None),
+            Output::Deny(STOP4.into())
+        );
+        for t in ["Read", "Grep", "Glob", "LS"] {
+            assert_eq!(main_call(&mut st, &tool(t), &[], None), Output::Silent);
+        }
+        assert_eq!(
+            main_call(&mut st, &tool("Edit"), &[], None),
+            Output::Deny(STOP4.into())
+        );
+        // Subagents get the same read-only exception.
+        let mut sub = st.clone();
+        let r = decide(&mut sub, &tool("Grep"), &[], None, None, true, None, &s());
+        assert_eq!(r, Output::Silent);
+    }
+
+    #[test]
+    fn warn_note_not_repeated() {
+        let mut st = AgentState::default();
+        let w = "agent-gc: warned — same error 3 times in a row. Check whether you are stuck before repeating it.";
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &errs(3), None),
+            Output::Note(w.into())
+        );
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &errs(3), None),
+            Output::Silent
+        );
+        assert_eq!(st.status, Status::Warned);
+        // Back to running clears the memory: the same warning is new again.
+        assert_eq!(main_call(&mut st, &bash("x"), &[], None), Output::Silent);
+        assert_eq!(st.status, Status::Running);
+        assert_eq!(st.last_note, None);
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &errs(3), None),
+            Output::Note(w.into())
+        );
+    }
+
+    #[test]
+    fn subagent_hard_quota_stops() {
+        let mut st = AgentState::default();
+        let r = decide(
+            &mut st,
+            &bash("x"),
+            &[],
+            Some(240_000),
+            None,
+            true,
+            None,
+            &s(),
+        );
+        assert_eq!(
+            r,
+            Output::Deny(
+                "agent-gc: stopped — subagent quota of 240k tokens used. Return what you have found to the parent.".into()
+            )
+        );
+        let mut st = AgentState::default();
+        let r = decide(
+            &mut st,
+            &bash("x"),
+            &[],
+            Some(160_999),
+            None,
+            true,
+            None,
+            &s(),
+        );
+        assert_eq!(
+            r,
+            Output::Note(
+                "agent-gc: warned — subagent used 160k of its 240k quota. Wrap up and report."
+                    .into()
+            )
+        );
+        // Unknown subagent usage: quota skipped.
+        let mut st = AgentState::default();
+        let r = decide(&mut st, &bash("x"), &[], None, None, true, None, &s());
+        assert_eq!(r, Output::Silent);
+    }
+
+    #[test]
+    fn main_session_never_stopped_by_tokens() {
+        let mut st = AgentState::default();
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &[], Some(900_500)),
+            Output::Note(
+                "agent-gc: warned — context is 900k tokens. Suggest /compact or a fresh session to the user.".into()
+            )
+        );
+        assert_eq!(st.status, Status::Warned);
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &[], Some(299_999)),
+            Output::Silent
+        );
+        assert_eq!(st.status, Status::Running);
+    }
+
+    #[test]
+    fn window_warns_with_local_reset_time() {
+        let now = Utc::now();
+        let resets = now + chrono::Duration::hours(2);
+        let w = Window {
+            five_hour_pct: 81.7,
+            resets_at: Some(resets),
+            captured_at: now,
+            seven_day_pct: None,
+        };
+        let hhmm = resets.with_timezone(&chrono::Local).format("%H:%M");
+        let mut st = AgentState::default();
+        let r = decide(&mut st, &bash("x"), &[], None, Some(&w), false, None, &s());
+        assert_eq!(
+            r,
+            Output::Note(format!(
+                "agent-gc: warned — 81% of the 5-hour subscription window used (resets {hhmm}). Avoid starting new research."
+            ))
+        );
+        let w2 = Window {
+            resets_at: None,
+            five_hour_pct: 80.0,
+            ..w.clone()
+        };
+        let mut st = AgentState::default();
+        let r = decide(&mut st, &bash("x"), &[], None, Some(&w2), false, None, &s());
+        assert_eq!(
+            r,
+            Output::Note(
+                "agent-gc: warned — 80% of the 5-hour subscription window used. Avoid starting new research.".into()
+            )
+        );
+        let w3 = Window {
+            five_hour_pct: 79.9,
+            ..w
+        };
+        let mut st = AgentState::default();
+        let r = decide(&mut st, &bash("x"), &[], None, Some(&w3), false, None, &s());
+        assert_eq!(r, Output::Silent);
+    }
+
+    #[test]
+    fn ineffective_mode_turns_stop_into_note() {
+        let mut st = AgentState::default();
+        let r = decide_in(
+            &mut st,
+            &bash("x"),
+            &errs(4),
+            None,
+            None,
+            false,
+            Some("weird"),
+            &s(),
+            &["weird"],
+        );
+        let t = "agent-gc: stopped — same error 4 times in a row (stop unavailable in weird). Stop and tell the user what you are trying to do and what blocks you.";
+        assert_eq!(r, Output::Note(t.into()));
+        assert_eq!(st.status, Status::Stopped);
+        // Not repeated, never a deny in that mode.
+        let r = decide_in(
+            &mut st,
+            &bash("x"),
+            &[],
+            None,
+            None,
+            false,
+            Some("weird"),
+            &s(),
+            &["weird"],
+        );
+        assert_eq!(r, Output::Silent);
+        // Production list is empty: every verified mode denies.
+        assert!(crate::sched::DENY_INEFFECTIVE_MODES.is_empty());
+        let mut st = AgentState::default();
+        let r = decide(
+            &mut st,
+            &bash("x"),
+            &errs(4),
+            None,
+            None,
+            false,
+            Some("bypassPermissions"),
+            &s(),
+        );
+        assert_eq!(r, Output::Deny(STOP4.into()));
+    }
+
+    #[test]
+    fn prompt_resumes_stopped_main_session() {
+        let mut st = AgentState::default();
+        assert!(matches!(
+            main_call(&mut st, &bash("x"), &errs(4), None),
+            Output::Deny(_)
+        ));
+        on_prompt(&mut st);
+        assert_eq!(st.status, Status::Resumed);
+        assert_eq!(main_call(&mut st, &bash("x"), &[], None), Output::Silent);
+        assert_eq!(st.status, Status::Resumed);
+        assert_eq!(main_call(&mut st, &bash("x"), &[], None), Output::Silent);
+        assert_eq!(st.status, Status::Running);
+    }
+
+    #[test]
+    fn resumed_call_still_reports_new_verdict() {
+        let mut st = AgentState::default();
+        on_prompt(&mut st);
+        assert!(matches!(
+            main_call(&mut st, &bash("x"), &errs(3), None),
+            Output::Note(_)
+        ));
+        assert_eq!(st.status, Status::Warned);
+    }
+
+    #[test]
+    fn output_json_shapes() {
+        assert_eq!(output_json("PreToolUse", &Output::Silent), None);
+        let n: serde_json::Value =
+            serde_json::from_str(&output_json("PreToolUse", &Output::Note("hi".into())).unwrap())
+                .unwrap();
+        assert_eq!(
+            n,
+            json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"hi"}})
+        );
+        let d = output_json("PreToolUse", &Output::Deny("no".into())).unwrap();
+        assert!(!d.contains("allow"));
+        let d: serde_json::Value = serde_json::from_str(&d).unwrap();
+        assert_eq!(
+            d,
+            json!({"hookSpecificOutput":{"hookEventName":"PreToolUse",
+                "permissionDecision":"deny","permissionDecisionReason":"no"}})
+        );
+    }
+
+    #[test]
+    fn state_tolerates_unknown_fields_and_garbage() {
+        let d = tempfile::tempdir().unwrap();
+        let p = state_path(d.path(), "s", "main");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, r#"{"status":"stopped","reason":"r","future":1}"#).unwrap();
+        let st = load_state(&p);
+        assert_eq!((st.status, st.reason.as_str()), (Status::Stopped, "r"));
+        std::fs::write(&p, "{garbage").unwrap();
+        assert_eq!(load_state(&p), AgentState::default());
+    }
+}

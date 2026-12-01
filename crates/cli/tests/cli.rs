@@ -240,3 +240,151 @@ fn statusline_does_not_hang_on_background_stdout_holder() {
     assert!(s == "hi\n" || s == "\n", "{s:?}");
     assert!(t.elapsed().as_secs() < 7);
 }
+
+fn hook(data: &std::path::Path, kind: &str, stdin: &str) -> std::process::Output {
+    Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("AGENT_GC_DATA_DIR", data)
+        .args(["sched", "--hook", kind])
+        .write_stdin(stdin.to_string())
+        .output()
+        .unwrap()
+}
+
+fn enable_sched(data: &std::path::Path) {
+    fs::write(data.join("settings.json"), r#"{"sched":{"enabled":true}}"#).unwrap();
+}
+
+/// A fixture main transcript; returns its path.
+fn fixture_transcript(dir: &std::path::Path) -> std::path::PathBuf {
+    let t = dir.join("proj/sess-1.jsonl");
+    fs::create_dir_all(t.parent().unwrap()).unwrap();
+    fs::write(
+        &t,
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1000,\"output_tokens\":5}}}\n",
+    )
+    .unwrap();
+    t
+}
+
+fn hook_input(transcript: &std::path::Path, event: &str, extra: serde_json::Value) -> String {
+    let mut v = serde_json::json!({
+        "session_id": "sess-1",
+        "transcript_path": transcript,
+        "cwd": "/tmp",
+        "hook_event_name": event,
+        "permission_mode": "default",
+    });
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v.to_string()
+}
+
+/// Five identical failing `cargo build` calls, each as pre + post; the
+/// stdout of every pre, in order.
+fn failing_cycles(data: &std::path::Path, transcript: &std::path::Path) -> Vec<String> {
+    let call = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"cargo build"}});
+    let mut post = call.clone();
+    post["tool_response"] = serde_json::json!({"stdout":"","stderr":"error[E0425]: cannot find value `x`","exit_code":101});
+    let mut outs = Vec::new();
+    for _ in 0..5 {
+        let pre = hook(
+            data,
+            "pre",
+            &hook_input(transcript, "PreToolUse", call.clone()),
+        );
+        assert!(pre.status.success());
+        outs.push(String::from_utf8_lossy(&pre.stdout).to_string());
+        let p = hook(
+            data,
+            "post",
+            &hook_input(transcript, "PostToolUse", post.clone()),
+        );
+        assert!(p.status.success());
+        assert!(p.stdout.is_empty());
+    }
+    outs
+}
+
+#[test]
+fn hook_stops_after_repeated_error_and_prompt_resumes() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    let outs = failing_cycles(d.path(), &t);
+    assert_eq!(outs[0], "");
+    assert_eq!(outs[1], "");
+    assert!(
+        outs[2].contains("same command 3 times in a row"),
+        "{outs:?}"
+    );
+    assert!(outs[3].contains("same error 3 times in a row"), "{outs:?}");
+    let deny: serde_json::Value = serde_json::from_str(outs[4].trim()).unwrap();
+    assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(deny["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("same error 4 times in a row"));
+    // Still stopped: a different write is denied too, a read is not.
+    let other = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"ls"}});
+    let out = hook(
+        d.path(),
+        "pre",
+        &hook_input(&t, "PreToolUse", other.clone()),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"deny\""));
+    let read = serde_json::json!({"tool_name":"Read","tool_input":{"file_path":"/a"}});
+    let out = hook(d.path(), "pre", &hook_input(&t, "PreToolUse", read));
+    assert!(out.stdout.is_empty());
+    // A user message lifts the stop.
+    let p = hook(
+        d.path(),
+        "prompt",
+        &hook_input(
+            &t,
+            "UserPromptSubmit",
+            serde_json::json!({"prompt":"try X"}),
+        ),
+    );
+    assert!(p.status.success() && p.stdout.is_empty());
+    let out = hook(d.path(), "pre", &hook_input(&t, "PreToolUse", other));
+    assert!(out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn hook_never_prints_allow() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    let outs = failing_cycles(d.path(), &t);
+    assert!(outs.iter().any(|o| !o.is_empty()));
+    for o in &outs {
+        assert!(!o.contains("allow"), "{o}");
+    }
+}
+
+#[test]
+fn hook_is_silent_on_garbage_stdin() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    for kind in ["pre", "post", "prompt", "bogus"] {
+        let out = hook(d.path(), kind, "not json");
+        assert!(out.status.success(), "{kind}");
+        assert!(out.stdout.is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn hook_is_silent_when_disabled() {
+    let d = tempfile::tempdir().unwrap();
+    let t = fixture_transcript(d.path());
+    let outs = failing_cycles(d.path(), &t);
+    assert!(outs.iter().all(String::is_empty), "{outs:?}");
+    assert!(!d.path().join("sched/sess-1").exists());
+}
