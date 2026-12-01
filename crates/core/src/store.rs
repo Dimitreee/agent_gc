@@ -18,6 +18,10 @@ use crate::config_edit::write_atomic;
 pub struct Settings {
     #[serde(default)]
     pub auto_clean_confirmed: bool,
+    /// Separate consent for switching off unused context sources; people who
+    /// confirmed automatic mode before it existed are asked again.
+    #[serde(default)]
+    pub auto_switch_off_confirmed: bool,
     #[serde(default)]
     pub language: Option<String>,
     /// Launch at login was switched on once on first run; after that it is
@@ -376,6 +380,18 @@ mod tests {
         })
         .unwrap();
         assert!(s.settings().auto_clean_confirmed);
+    }
+
+    #[test]
+    fn old_settings_file_loads_without_switch_off_consent() {
+        let (_d, s) = store();
+        std::fs::write(
+            s.root().join("settings.json"),
+            r#"{"auto_clean_confirmed": true}"#,
+        )
+        .unwrap();
+        assert!(s.settings().auto_clean_confirmed);
+        assert!(!s.settings().auto_switch_off_confirmed);
     }
 
     #[test]

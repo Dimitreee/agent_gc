@@ -76,6 +76,8 @@ pub struct Report {
     pub garbage: Vec<GarbageItem>,
     pub cleaned_today: CleanedSummary,
     pub auto_clean_confirmed: bool,
+    #[serde(default)]
+    pub auto_switch_off_confirmed: bool,
     /// What the last automatic cleaning could not do, so it is not silent.
     #[serde(default)]
     pub clean_errors: Vec<String>,
@@ -168,6 +170,7 @@ impl Engine {
             garbage: self.garbage(),
             cleaned_today: self.cleaned_today(),
             auto_clean_confirmed: self.store.settings().auto_clean_confirmed,
+            auto_switch_off_confirmed: self.store.settings().auto_switch_off_confirmed,
             clean_errors: self.store.last_clean_errors(),
             restorable: self.graveyard().list(),
         }
@@ -242,9 +245,10 @@ impl Engine {
             heaps.push(Box::new(WorktreeRecordsHeap { repo: repo.clone() }));
             heaps.push(Box::new(WorktreeHeap { repo }));
         }
+        let may_switch_off = self.store.settings().auto_switch_off_confirmed;
         for (i, inst) in installs {
             heaps.extend(self.agents[i].heaps(&inst));
-            if inst.agent == AgentKind::Claude {
+            if may_switch_off && inst.agent == AgentKind::Claude {
                 heaps.push(Box::new(ContextSourceHeap {
                     inst,
                     store_root: self.store.root().to_path_buf(),
@@ -409,8 +413,17 @@ impl Engine {
     pub fn confirm_auto_clean(&self) -> Result<CleanedSummary> {
         let mut settings = self.store.settings();
         settings.auto_clean_confirmed = true;
+        settings.auto_switch_off_confirmed = true;
         self.store.save_settings(&settings)?;
         self.clean_auto()
+    }
+
+    /// Consent to switching off unused context sources automatically, for
+    /// people who confirmed automatic mode before that existed.
+    pub fn confirm_auto_switch_off(&self) -> Result<()> {
+        let mut settings = self.store.settings();
+        settings.auto_switch_off_confirmed = true;
+        self.store.save_settings(&settings)
     }
 
     pub fn set_enabled(&self, install_id: &str, source_id: &str, on: bool) -> Result<()> {
@@ -674,6 +687,40 @@ mod tests {
             .store
             .journal_since(Utc::now() - chrono::Duration::minutes(1));
         assert!(j.iter().any(|x| x.action == "restore"));
+    }
+
+    #[test]
+    fn old_confirmation_does_not_switch_off_sources() {
+        let f = build();
+        let e = engine(f._home.path());
+        let before = {
+            age_sources(&e);
+            enabled_ids(&e)
+        };
+        e.store
+            .save_settings(&crate::store::Settings {
+                auto_clean_confirmed: true,
+                ..crate::store::Settings::default()
+            })
+            .unwrap();
+        e.collect(Generation::Old).unwrap();
+        assert_eq!(enabled_ids(&e), before, "no consent: nothing switched off");
+        assert!(e.next_due().is_some());
+        e.confirm_auto_switch_off().unwrap();
+        e.collect(Generation::Old).unwrap();
+        assert!(enabled_ids(&e).len() < before.len(), "consent given");
+    }
+
+    #[test]
+    fn confirm_auto_clean_grants_both() {
+        let f = build();
+        let e = engine(f._home.path());
+        let s = e.store.settings();
+        assert!(!s.auto_clean_confirmed && !s.auto_switch_off_confirmed);
+        e.confirm_auto_clean().unwrap();
+        let s = e.store.settings();
+        assert!(s.auto_clean_confirmed && s.auto_switch_off_confirmed);
+        assert!(e.scan().auto_switch_off_confirmed);
     }
 
     #[test]

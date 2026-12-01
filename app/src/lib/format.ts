@@ -1,5 +1,10 @@
-import type { CleanedSummary, GarbageItem, GraveyardEntry, Source } from "./api";
+import type { CleanedSummary, Report, GarbageItem, GraveyardEntry, Source } from "./api";
 import { t, type Lang } from "./i18n";
+
+/** Confirmed automatic mode before it could switch sources off: ask again. */
+export function needsSwitchOffConsent(r: Pick<Report, "auto_clean_confirmed" | "auto_switch_off_confirmed">): boolean {
+  return r.auto_clean_confirmed && !r.auto_switch_off_confirmed;
+}
 
 export function formatTokens(t: number): string {
   return t >= 1000 ? `${Math.round(t / 1000)}k` : String(t);

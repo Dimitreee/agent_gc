@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc notify on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc notify on|off";
 
 use anyhow::Context as _;
 
@@ -76,6 +76,9 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 println!();
             }
             print_garbage(&report.garbage);
+            if let Some(line) = switch_off_consent_line(&report) {
+                println!("{line}");
+            }
             Ok(())
         }
         Some("clean") => {
@@ -107,6 +110,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             for e in &summary.errors {
                 eprintln!("  skipped: {e}");
             }
+            Ok(())
+        }
+        Some("auto") if args.get(1).map(String::as_str) == Some("switch-off") => {
+            anyhow::ensure!(
+                args.get(2).map(String::as_str) == Some("on"),
+                "usage: agent-gc auto switch-off on"
+            );
+            engine.confirm_auto_switch_off()?;
+            println!("automatic mode may now switch off context sources unused for 30 days (reversibly: agent-gc restore)");
             Ok(())
         }
         Some("auto") => auto(&engine, args.get(1).map(String::as_str)),
@@ -250,6 +262,14 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
     }
 }
 
+/// Asked of people who confirmed automatic mode before it could switch
+/// context sources off.
+fn switch_off_consent_line(r: &agent_gc_core::engine::Report) -> Option<&'static str> {
+    (r.auto_clean_confirmed && !r.auto_switch_off_confirmed).then_some(
+        "Automatic mode can now also switch off unused context sources: run `agent-gc auto switch-off on` to allow.",
+    )
+}
+
 /// Confirm automatic cleaning and install the service; if the service
 /// cannot be installed, the confirmation is taken back.
 pub fn set_auto(
@@ -261,6 +281,7 @@ pub fn set_auto(
     let before = engine.store.settings();
     let mut settings = before.clone();
     settings.auto_clean_confirmed = true;
+    settings.auto_switch_off_confirmed = true;
     engine.store.save_settings(&settings)?;
     service::install(runner, setup, exe).inspect_err(|_| {
         let _ = engine.store.save_settings(&before);
@@ -490,6 +511,26 @@ mod tests {
         assert!(r.is_err());
         assert!(!engine.store.settings().auto_clean_confirmed);
         assert!(!setup.file().exists());
+    }
+
+    #[test]
+    fn scan_asks_for_switch_off_consent_only_when_missing() {
+        let mut r = agent_gc_core::engine::Report {
+            installs: vec![],
+            garbage: vec![],
+            cleaned_today: Default::default(),
+            auto_clean_confirmed: true,
+            auto_switch_off_confirmed: false,
+            clean_errors: vec![],
+            restorable: vec![],
+        };
+        let line = switch_off_consent_line(&r).unwrap();
+        assert!(line.contains("agent-gc auto switch-off on"));
+        r.auto_switch_off_confirmed = true;
+        assert!(switch_off_consent_line(&r).is_none());
+        r.auto_switch_off_confirmed = false;
+        r.auto_clean_confirmed = false;
+        assert!(switch_off_consent_line(&r).is_none());
     }
 
     #[test]

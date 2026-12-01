@@ -32,6 +32,8 @@ pub enum Action {
     Auto {
         on: bool,
     },
+    /// Allow automatic mode to switch off unused sources too.
+    AllowSwitchOff,
     /// Switch off every unused source of one installation.
     SwitchOff {
         install_id: String,
@@ -52,12 +54,14 @@ pub struct Screen {
     pub asking_auto: bool,
     /// Waiting for y/n before switching off every unused source.
     pub asking_off: bool,
+    /// Waiting for y/n on automatic switch-off, asked of people who
+    /// confirmed automatic mode before it could switch sources off.
+    pub asking_consent: bool,
 }
 
 impl Screen {
     pub fn new(report: Report) -> Screen {
         Screen {
-            report,
             install: 0,
             cursor: 0,
             asking: false,
@@ -65,6 +69,8 @@ impl Screen {
             auto: false,
             asking_auto: false,
             asking_off: false,
+            asking_consent: needs_switch_off_consent(&report),
+            report,
         }
     }
 
@@ -82,6 +88,16 @@ impl Screen {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.asking_consent {
+            self.asking_consent = false;
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Action::AllowSwitchOff,
+                _ => {
+                    self.status = "Sources are not switched off automatically".into();
+                    Action::None
+                }
+            };
+        }
         if self.asking_auto {
             self.asking_auto = false;
             return match key.code {
@@ -211,6 +227,11 @@ impl Screen {
     }
 }
 
+/// Confirmed automatic mode before it could switch sources off: ask again.
+fn needs_switch_off_consent(r: &Report) -> bool {
+    r.auto_clean_confirmed && !r.auto_switch_off_confirmed
+}
+
 pub fn draw(f: &mut Frame, s: &Screen) {
     let off = switched_off_lines(s, f.area().width.max(1) as usize);
     let off_rows = off.len() as u16;
@@ -311,7 +332,12 @@ pub fn draw(f: &mut Frame, s: &Screen) {
     let auto: Vec<_> = s.report.garbage.iter().filter(|g| g.auto).collect();
     let auto_bytes: u64 = auto.iter().map(|g| g.bytes).sum();
     let c = &s.report.cleaned_today;
-    let line1 = if s.asking_off {
+    let line1 = if s.asking_consent {
+        Line::styled(
+            "Automatic mode can now also switch off plugins, skills and MCP servers unused for 30 days (undo: u). Allow? y/n",
+            Style::new().fg(Color::Yellow),
+        )
+    } else if s.asking_off {
         let idle = s.idle();
         Line::styled(
             format!(
@@ -512,6 +538,14 @@ pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
                     screen.replace(engine.scan());
                     screen.status = msg;
                 }
+                Action::AllowSwitchOff => {
+                    let msg = match engine.confirm_auto_switch_off() {
+                        Ok(()) => "Unused sources will be switched off automatically".into(),
+                        Err(e) => format!("Could not save: {e:#}"),
+                    };
+                    screen.replace(engine.scan());
+                    screen.status = msg;
+                }
                 Action::SwitchOff {
                     install_id,
                     source_ids,
@@ -641,6 +675,7 @@ mod tests {
             }],
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: confirmed,
+            auto_switch_off_confirmed: confirmed,
             clean_errors: vec![],
             restorable: vec![],
         }
@@ -933,12 +968,33 @@ mod tests {
     }
 
     #[test]
+    fn switch_off_consent_is_asked_only_of_old_confirmations() {
+        let ask = |clean: bool, off: bool| {
+            let mut r = report(clean);
+            r.auto_switch_off_confirmed = off;
+            Screen::new(r).asking_consent
+        };
+        assert!(ask(true, false));
+        assert!(!ask(true, true));
+        assert!(!ask(false, false));
+        let mut r = report(true);
+        r.auto_switch_off_confirmed = false;
+        let mut s = Screen::new(r.clone());
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), Action::AllowSwitchOff);
+        assert!(!s.asking_consent);
+        let mut s = Screen::new(r);
+        assert_eq!(s.on_key(key(KeyCode::Char('n'))), Action::None);
+        assert!(!s.asking_consent);
+    }
+
+    #[test]
     fn empty_report_does_not_panic() {
         let mut s = Screen::new(Report {
             installs: vec![],
             garbage: vec![],
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: false,
+            auto_switch_off_confirmed: false,
             clean_errors: vec![],
             restorable: vec![],
         });

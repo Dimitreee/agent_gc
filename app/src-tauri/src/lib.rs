@@ -93,6 +93,14 @@ fn confirm_auto_clean(app: AppHandle, state: State<AppState>) -> CmdResult<Repor
 }
 
 #[tauri::command(async)]
+fn confirm_auto_switch_off(app: AppHandle, state: State<AppState>) -> CmdResult<Report> {
+    scheduler::lock(&state.engine)
+        .confirm_auto_switch_off()
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(state.rescan(&app))
+}
+
+#[tauri::command(async)]
 fn terminate_session(
     app: AppHandle,
     state: State<AppState>,
@@ -190,6 +198,7 @@ pub fn run() {
             set_enabled,
             switch_off_unused,
             confirm_auto_clean,
+            confirm_auto_switch_off,
             terminate_session,
             restore,
             journal_today

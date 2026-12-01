@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type JournalEntry, type Report } from "./lib/api";
-  import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, nothingCleaned, restorableLabel, splitRestorable } from "./lib/format";
+  import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, needsSwitchOffConsent, nothingCleaned, restorableLabel, splitRestorable } from "./lib/format";
   import { pickLanguage, t } from "./lib/i18n";
   import SourceRow from "./components/SourceRow.svelte";
 
@@ -133,6 +133,10 @@
       <footer>
         {#if report.clean_errors.length}
           <p class="error" title={report.clean_errors.join("\n")}>{t(lang, "cleanErrors", { n: report.clean_errors.length, first: report.clean_errors[0] })}</p>
+        {/if}
+        {#if needsSwitchOffConsent(report)}
+          <p class="muted small">{t(lang, "switchOffConsent")}</p>
+          <button class="primary" disabled={busy} onclick={() => run(api.confirmAutoSwitchOff)}>{t(lang, "allow")}</button>
         {/if}
         {#if !report.auto_clean_confirmed}
           <button class="link" onclick={() => (showGarbage = !showGarbage)}>{t(lang, "canClean", { bytes: formatBytes(autoBytes), n: auto.length })}</button>

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, nothingCleaned, restorableLabel, splitRestorable } from "./format";
+import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, needsSwitchOffConsent, nothingCleaned, restorableLabel, splitRestorable } from "./format";
 import type { Source } from "./api";
 import { dict, flagLabel, pickLanguage, t } from "./i18n";
 
@@ -80,6 +80,13 @@ describe("i18n", () => {
     expect(flagLabel({ type: "unused", days: 30 }, "ru")).toBe("не вызывался 30 дней");
     expect(flagLabel({ type: "loaded_while_disabled" }, "ru")).toBe("грузится, хотя выключен");
     expect(flagLabel({ type: "remote" }, "en")).toBe("remote");
+  });
+  test("switch-off consent is asked only of people who confirmed before it existed", () => {
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: true, auto_switch_off_confirmed: false })).toBe(true);
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: true })).toBe(true);
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: true, auto_switch_off_confirmed: true })).toBe(false);
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: false, auto_switch_off_confirmed: false })).toBe(false);
+    expect(dict.en.switchOffConsent).toMatch(/30 days/);
   });
   test("language from locale", () => {
     expect(pickLanguage("ru-RU")).toBe("ru");

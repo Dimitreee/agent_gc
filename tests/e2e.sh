@@ -176,7 +176,7 @@ for s in ["skill:used", "skill:idle1", "skill:idle2"]:
     keys[f"known:{inst}#{s}"] = at
 open(os.path.join(root, "first_seen.json"), "w").write(json.dumps(keys))
 PY
-echo '{"auto_clean_confirmed": true}' > "$AGENT_GC_DATA_DIR/settings.json"
+echo '{"auto_clean_confirmed": true, "auto_switch_off_confirmed": true}' > "$AGENT_GC_DATA_DIR/settings.json"
 bash -c 'exec -a claude bash -c "sleep 781 & wait"' >/dev/null 2>&1 &
 AGENT3=$!; PIDS+=("$AGENT3"); sleep 1
 # The live collector's old collection runs at start and once a day; "the next
