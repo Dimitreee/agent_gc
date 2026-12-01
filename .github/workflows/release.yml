@@ -192,12 +192,6 @@ jobs:
         if: env.TAP_TOKEN != ''
         with:
           ref: ${{ needs.version.outputs.sha }}
-      - uses: actions/checkout@v4
-        if: env.TAP_TOKEN != ''
-        with:
-          repository: Dimitreee/homebrew-tap
-          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          path: tap
       - uses: actions/download-artifact@v4
         if: env.TAP_TOKEN != ''
         with:
@@ -206,12 +200,16 @@ jobs:
       - name: Update formula and cask
         if: env.TAP_TOKEN != ''
         run: |
+          # Works for a brand-new, empty tap too: its first commit creates main.
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/Dimitreee/homebrew-tap.git" tap
+          git -C tap checkout -B main
           packaging/homebrew.sh "$VERSION" dist tap
           cd tap
           git config user.name "agent-gc release"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula Casks
+          git diff --cached --quiet && { echo "tap already up to date"; exit 0; }
           git commit -m "agent-gc $VERSION"
-          git push
+          git push origin main
       - if: env.TAP_TOKEN == ''
         run: echo "HOMEBREW_TAP_TOKEN is not set; skipping Homebrew"
