@@ -195,7 +195,7 @@ impl Graveyard {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn drop_entry(&self, id: &str) -> Result<()> {
+    pub(crate) fn drop_entry(&self, id: &str) -> Result<()> {
         remove(&self.dir(id))
     }
 

@@ -2,7 +2,7 @@
 //! servers, hooks) as a heap: a source unused for 30 days is switched off,
 //! reversibly, with a graveyard entry to bring it back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -16,7 +16,8 @@ use super::toggle;
 use crate::gc::graveyard::{Graveyard, SourceRef, TTL_SOURCE};
 use crate::gc::mark::mark_untenured;
 use crate::gc::{Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
-use crate::model::{GarbageKind, Installation, Source};
+use crate::model::{GarbageKind, Installation, Source, SourceKind};
+use crate::procs::SystemProcesses;
 use crate::store::Store;
 
 pub struct ContextSourceHeap {
@@ -55,10 +56,23 @@ impl ContextSourceHeap {
             return Hold::Live("an agent is running".into());
         }
         let settings = self.inst.config_dir.join("settings.json");
+        let mut cleanup_days = None;
         if let Ok(bytes) = fs::read(&settings) {
-            if serde_json::from_slice::<serde_json::Value>(&bytes).is_err() {
-                return Hold::Unknown("settings.json cannot be read".into());
+            match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(v) => cleanup_days = v["cleanupPeriodDays"].as_u64(),
+                Err(_) => return Hold::Unknown("settings.json cannot be read".into()),
             }
+        }
+        let projects = self.inst.config_dir.join("projects");
+        if projects.exists() && fs::read_dir(&projects).is_err() {
+            return Hold::Unknown("transcripts cannot be read".into());
+        }
+        // Claude Code deletes older transcripts: 30 days of non-use cannot
+        // be proven from fewer days of them.
+        if let Some(days) = cleanup_days.filter(|d| *d < UNUSED_DAYS as u64) {
+            return Hold::Unknown(format!(
+                "Claude Code keeps transcripts only {days} days (cleanupPeriodDays)"
+            ));
         }
         Hold::None
     }
@@ -77,6 +91,18 @@ impl ContextSourceHeap {
             .collect()
     }
 
+    /// Records that Agent GC has seen the source (on or off), for good;
+    /// true the very first time. Only then may a plugin's install time stand
+    /// in for "first seen enabled": one switched on later starts now.
+    fn note_known(&self, store: &Store, s: &Source) -> bool {
+        let known = format!("known:{}#{}", self.inst.id, s.id);
+        let never_seen = store.first_seen_at(&known).is_none();
+        if never_seen {
+            let _ = store.set_first_seen(&known, Utc::now());
+        }
+        never_seen
+    }
+
     /// When Agent GC first saw the source enabled. A plugin Agent GC has
     /// never seen is seeded with its install time; anything else (and a
     /// source switched back on) starts now.
@@ -85,14 +111,8 @@ impl ContextSourceHeap {
         store: &Store,
         s: &Source,
         installed: &HashMap<String, DateTime<Utc>>,
+        never_seen: bool,
     ) -> DateTime<Utc> {
-        // Remembered for good: a plugin switched back on starts now, not at
-        // its (old) install time.
-        let known = format!("known:{}#{}", self.inst.id, s.id);
-        let never_seen = store.first_seen_at(&known).is_none();
-        if never_seen {
-            let _ = store.set_first_seen(&known, Utc::now());
-        }
         let key = self.enabled_key(&s.id);
         if let Some(t) = store.first_seen_at(&key) {
             return t;
@@ -120,14 +140,43 @@ impl ContextSourceHeap {
         }
     }
 
-    fn intrinsic(&self, hold: &Hold, snap: &Snapshot, s: &Source) -> Intrinsic {
+    /// `held`: originals of graveyard entries, spared ones included.
+    fn intrinsic(&self, hold: &Hold, held: &HashSet<String>, s: &Source) -> Intrinsic {
         match hold {
             Hold::Live(why) => Intrinsic::Live(why.clone()),
             Hold::Unknown(why) => Intrinsic::Unknown(why.clone()),
-            Hold::None if snap.held.contains(&self.object_id(&s.id)) => {
-                Intrinsic::Live("spared".into())
-            }
+            Hold::None if held.contains(&self.object_id(&s.id)) => Intrinsic::Live("spared".into()),
             Hold::None => Intrinsic::Garbage,
+        }
+    }
+
+    /// A source Agent GC switched off that is on again (switched on outside
+    /// `agent-gc restore`) is spared like a restored one, so it is not taken
+    /// again once its entry expires. Entries younger than a minute are left
+    /// alone: reclaim records the entry just before switching off.
+    fn spare_switched_on_by_hand(&self, all: &[Source]) {
+        let g = self.graveyard();
+        let entries: Vec<_> = g
+            .list()
+            .into_iter()
+            .filter(|e| e.at < Utc::now() - chrono::Duration::minutes(1))
+            .filter_map(|e| {
+                let r = e.source.clone()?;
+                (r.install == self.inst.id).then_some((e.id, r.id))
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        let on: HashSet<&str> = all
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.as_str())
+            .collect();
+        for (entry, id) in entries {
+            if on.contains(id.as_str()) {
+                let _ = g.restore(&entry, &SystemProcesses);
+            }
         }
     }
 
@@ -139,19 +188,27 @@ impl ContextSourceHeap {
         };
         let hold = self.hold(snap);
         let installed = self.installed_at();
-        let on: Vec<Source> = sources::sources(&self.inst, &store)
-            .into_iter()
-            .filter(|s| s.enabled && s.toggleable)
-            .collect();
-        let mut out: Vec<(Source, Object)> = on
-            .into_iter()
-            .map(|s| {
-                let first = self.first_seen_enabled(&store, &s, &installed);
-                let obj = self.object(&s, first, self.intrinsic(&hold, snap, &s));
-                (s, obj)
-            })
-            .collect();
-        if matches!(hold, Hold::None) {
+        let all = sources::sources(&self.inst, &store);
+        self.spare_switched_on_by_hand(&all);
+        let mut held = self.graveyard().held();
+        held.extend(snap.held.iter().cloned());
+        let mut out = Vec::new();
+        for s in all {
+            if !s.toggleable {
+                continue;
+            }
+            let never_seen = self.note_known(&store, &s);
+            // Hooks are positional (`hook:<event>:<i>`): switching one off
+            // shifts the others, so they cannot be restored reliably.
+            if !s.enabled || s.kind == SourceKind::Hook || s.tokens == 0 {
+                continue;
+            }
+            let first = self.first_seen_enabled(&store, &s, &installed, never_seen);
+            let intrinsic = self.intrinsic(&hold, &held, &s);
+            let obj = self.object(&s, first, intrinsic);
+            out.push((s, obj));
+        }
+        if !matches!(hold, Hold::Unknown(_)) {
             let keep: Vec<String> = out.iter().map(|(s, _)| self.enabled_key(&s.id)).collect();
             let _ = store.retain_first_seen(&format!("enabled:{}#", self.inst.id), &keep);
         }
@@ -167,11 +224,7 @@ impl ContextSourceHeap {
         let Some(&budget) = store.settings().max_start_tokens.get(&self.inst.id) else {
             return;
         };
-        let Some(headline) =
-            measure::headline(&measure::measure_dir(&self.inst.config_dir), Utc::now())
-        else {
-            return;
-        };
+        let headline = measure::headline(&measure::measure_dir(&self.inst.config_dir), Utc::now());
         // Sources switched off within the headline's window may still be in
         // it: count them as already removed (errs toward taking less).
         let window = Utc::now() - chrono::Duration::days(7);
@@ -189,6 +242,13 @@ impl ContextSourceHeap {
             .iter_mut()
             .filter(|(_, o)| mark_untenured(o, &policy, snap).is_none())
             .collect();
+        let Some(headline) = headline else {
+            // Nothing to measure the budget against: take nothing.
+            for (_, o) in dead {
+                o.intrinsic = Intrinsic::Live("within budget (no measured start cost)".into());
+            }
+            return;
+        };
         dead.sort_by(|a, b| b.0.tokens.cmp(&a.0.tokens).then(a.1.id.cmp(&b.1.id)));
         for (s, o) in dead {
             if (headline as u64).saturating_sub(removed) <= budget as u64 {
@@ -237,8 +297,8 @@ impl Heap for ContextSourceHeap {
             .into_iter()
             .find(|s| s.id == source_id)
             .map_or(0, |s| s.tokens);
-        toggle::set_enabled(&self.inst, env.store, source_id, false)?;
-        env.graveyard.put_source(
+        // The way back first: never switched off without one.
+        let entry = env.graveyard.put_source(
             SourceRef {
                 install: self.inst.id.clone(),
                 id: source_id.to_string(),
@@ -247,6 +307,10 @@ impl Heap for ContextSourceHeap {
             &obj.label,
             TTL_SOURCE,
         )?;
+        if let Err(e) = toggle::set_enabled(&self.inst, env.store, source_id, false) {
+            let _ = env.graveyard.drop_entry(&entry.id);
+            return Err(e);
+        }
         Ok(Freed::held(0))
     }
 }
@@ -254,13 +318,11 @@ impl Heap for ContextSourceHeap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::claude::sources::fixture::{build, Fixture};
+    use crate::claude::sources::fixture::{build, fixture_path, Fixture};
     use crate::claude::sources::sources;
     use crate::claude::toggle::set_enabled;
-    use crate::gc::graveyard::{SourceRef, TTL_SOURCE};
     use crate::gc::testkit::*;
     use crate::gc::Intrinsic;
-    use crate::procs::SystemProcesses;
     use crate::store::Store;
     use chrono::Utc;
     use std::fs;
@@ -287,6 +349,34 @@ mod tests {
             .unwrap();
     }
 
+    /// The fixture, with an MCP server in `tiny@m` and `sp@m` so the
+    /// plugins themselves cost tokens.
+    fn fixture() -> Fixture {
+        let f = build();
+        for p in ["m/tiny/0.1", "m/sp/1.0"] {
+            let root = f.inst.config_dir.join("plugins/cache").join(p);
+            fs::write(
+                root.join(".mcp.json"),
+                serde_json::json!({"mcpServers": {"t": {"command": fixture_path("fake_mcp.sh"), "args": []}}})
+                    .to_string(),
+            )
+            .unwrap();
+        }
+        f
+    }
+
+    /// The graveyard the heap uses.
+    fn yard(f: &Fixture) -> Graveyard {
+        Graveyard::new(f.store.root().join("graveyard"))
+    }
+
+    fn settings_set(f: &Fixture, key: &str, value: serde_json::Value) {
+        let path = f.inst.config_dir.join("settings.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        v[key] = value;
+        fs::write(&path, v.to_string()).unwrap();
+    }
+
     fn dead(f: &Fixture, s: Snapshot) -> Vec<String> {
         candidates_of(heap(&f.inst, &f.store), s)
     }
@@ -302,7 +392,7 @@ mod tests {
 
     #[test]
     fn unused_source_seen_long_ago_is_dead() {
-        let f = build();
+        let f = fixture();
         seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
         seen_days_ago(&f.inst, &f.store, "skill:mine", 60);
         let d = dead(&f, snap(vec![]));
@@ -316,7 +406,7 @@ mod tests {
 
     #[test]
     fn recently_installed_unused_plugin_is_alive() {
-        let f = build();
+        let f = fixture();
         installed_days_ago(&f, "tiny@m", 60);
         installed_days_ago(&f, "sp@m", 1);
         let d = dead(&f, snap(vec![]));
@@ -326,7 +416,7 @@ mod tests {
 
     #[test]
     fn source_switched_back_on_gets_fresh_idle_period() {
-        let f = build();
+        let f = fixture();
         installed_days_ago(&f, "tiny@m", 60);
         seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
         let id = oid(&f.inst, "plugin:tiny@m");
@@ -339,7 +429,7 @@ mod tests {
 
     #[test]
     fn nothing_dies_while_an_agent_runs() {
-        let f = build();
+        let f = fixture();
         seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
         assert!(!dead(&f, snap(vec![])).is_empty());
         let mut s = snap(vec![]);
@@ -349,9 +439,9 @@ mod tests {
 
     #[test]
     fn malformed_settings_keep_everything_alive() {
-        let f = build();
-        seen_days_ago(&f.inst, &f.store, "mcp:global:dead", 60);
-        let id = oid(&f.inst, "mcp:global:dead");
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "mcp:global:fake", 60);
+        let id = oid(&f.inst, "mcp:global:fake");
         assert!(dead(&f, snap(vec![])).contains(&id));
         fs::write(f.inst.config_dir.join("settings.json"), "{oops").unwrap();
         assert!(dead(&f, snap(vec![])).is_empty());
@@ -425,31 +515,51 @@ mod tests {
             .find(|o| o.id == oid(&inst, "skill:small"))
             .unwrap();
         assert_eq!(small.intrinsic, Intrinsic::Live("within budget".into()));
+
+        // Without a measured start cost nothing is taken.
+        fs::remove_dir_all(inst.config_dir.join("projects/-w")).unwrap();
+        assert!(candidates_of(heap(&inst, &store), snap(vec![])).is_empty());
     }
 
     #[test]
     fn reclaim_switches_off_in_one_installation_only() {
-        let f = build();
-        let mut f2 = build();
-        f2.inst.id = "claude:~/.claude-y".into();
+        let f = fixture();
+        // A second installation in the same home with the same plugin key.
+        let cfg2 = f._home.path().join(".claude-y");
+        assert!(std::process::Command::new("cp")
+            .arg("-R")
+            .arg(&f.inst.config_dir)
+            .arg(&cfg2)
+            .status()
+            .unwrap()
+            .success());
+        let inst2 = Installation {
+            id: "claude:~/.claude-y".into(),
+            config_dir: cfg2.clone(),
+            label: "~/.claude-y".into(),
+            ..f.inst.clone()
+        };
         seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        seen_days_ago(&inst2, &f.store, "plugin:tiny@m", 60);
+        let before = fs::read(cfg2.join("settings.json")).unwrap();
         let s = snap(vec![]);
         let h = heap(&f.inst, &f.store);
         let id = oid(&f.inst, "plugin:tiny@m");
         let obj = h.enumerate(&s).into_iter().find(|o| o.id == id).unwrap();
         let (_, trash) = store_and_trash(f._home.path());
-        let g = graveyard(f._home.path());
+        let g = yard(&f);
         let freed = h.reclaim(&obj, &env(&f.store, &trash, &s, &g)).unwrap();
         assert!(freed.held);
-        let enabled = |inst: &Installation, store: &Store| {
-            sources(inst, store)
+        let enabled = |inst: &Installation| {
+            sources(inst, &f.store)
                 .into_iter()
                 .find(|x| x.id == "plugin:tiny@m")
                 .unwrap()
                 .enabled
         };
-        assert!(!enabled(&f.inst, &f.store));
-        assert!(enabled(&f2.inst, &f2.store));
+        assert!(!enabled(&f.inst));
+        assert!(enabled(&inst2));
+        assert_eq!(fs::read(cfg2.join("settings.json")).unwrap(), before);
         let entries = g.list();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].kind, GarbageKind::ContextSource);
@@ -457,8 +567,141 @@ mod tests {
     }
 
     #[test]
-    fn spared_source_is_never_dead() {
+    fn failed_graveyard_write_leaves_source_on() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let s = snap(vec![]);
+        let h = heap(&f.inst, &f.store);
+        let id = oid(&f.inst, "plugin:tiny@m");
+        let obj = h.enumerate(&s).into_iter().find(|o| o.id == id).unwrap();
+        let (_, trash) = store_and_trash(f._home.path());
+        let not_a_dir = f._home.path().join("yard-file");
+        fs::write(&not_a_dir, "x").unwrap();
+        let g = Graveyard::new(not_a_dir);
+        assert!(h.reclaim(&obj, &env(&f.store, &trash, &s, &g)).is_err());
+        let on = sources(&f.inst, &f.store)
+            .into_iter()
+            .find(|x| x.id == "plugin:tiny@m")
+            .unwrap()
+            .enabled;
+        assert!(on, "switched off without a way back");
+    }
+
+    #[test]
+    fn failed_switch_off_leaves_no_entry() {
+        let f = fixture();
+        let s = snap(vec![]);
+        let h = heap(&f.inst, &f.store);
+        let mut obj = h.enumerate(&s).remove(0);
+        obj.id = oid(&f.inst, "bogus:x");
+        let (_, trash) = store_and_trash(f._home.path());
+        let g = yard(&f);
+        assert!(h.reclaim(&obj, &env(&f.store, &trash, &s, &g)).is_err());
+        assert!(g.held().is_empty());
+    }
+
+    #[test]
+    fn hooks_and_free_sources_are_never_objects() {
         let f = build();
+        seen_days_ago(&f.inst, &f.store, "hook:SessionStart:0", 60);
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let objs = heap(&f.inst, &f.store).enumerate(&snap(vec![]));
+        assert!(!objs.is_empty());
+        assert!(!objs.iter().any(|o| o.id.contains("#hook:")), "{objs:?}");
+        // Without its MCP server the plugin itself costs nothing.
+        assert!(!objs.iter().any(|o| o.id == oid(&f.inst, "plugin:tiny@m")));
+    }
+
+    #[test]
+    fn unreadable_transcripts_keep_everything_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let id = oid(&f.inst, "plugin:tiny@m");
+        assert!(dead(&f, snap(vec![])).contains(&id));
+        let projects = f.inst.config_dir.join("projects");
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o000)).unwrap();
+        let objs = heap(&f.inst, &f.store).enumerate(&snap(vec![]));
+        fs::set_permissions(&projects, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!objs.is_empty());
+        assert!(objs
+            .iter()
+            .all(|o| matches!(o.intrinsic, Intrinsic::Unknown(_))));
+    }
+
+    #[test]
+    fn short_transcript_retention_keeps_everything_unknown() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let id = oid(&f.inst, "plugin:tiny@m");
+        assert!(dead(&f, snap(vec![])).contains(&id));
+        settings_set(&f, "cleanupPeriodDays", serde_json::json!(7));
+        let objs = heap(&f.inst, &f.store).enumerate(&snap(vec![]));
+        assert!(!objs.is_empty());
+        assert!(objs
+            .iter()
+            .all(|o| matches!(&o.intrinsic, Intrinsic::Unknown(why) if why.contains("7 days"))));
+    }
+
+    #[test]
+    fn plugin_first_seen_disabled_starts_fresh_when_enabled() {
+        let f = fixture();
+        installed_days_ago(&f, "tiny@m", 90);
+        set_enabled(&f.inst, &f.store, "plugin:tiny@m", false).unwrap();
+        heap(&f.inst, &f.store).enumerate(&snap(vec![]));
+        set_enabled(&f.inst, &f.store, "plugin:tiny@m", true).unwrap();
+        assert!(!dead(&f, snap(vec![])).contains(&oid(&f.inst, "plugin:tiny@m")));
+    }
+
+    #[test]
+    fn source_switched_on_by_hand_is_spared() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let id = oid(&f.inst, "plugin:tiny@m");
+        let g = yard(&f);
+        let r = SourceRef {
+            install: f.inst.id.clone(),
+            id: "plugin:tiny@m".into(),
+            tokens: 10,
+        };
+        // Switched off by Agent GC, then back on outside `agent-gc restore`
+        // (it is enabled in the fixture).
+        let e = g.put_source(r, "tiny", TTL_SOURCE).unwrap();
+        // An entry from a while ago (younger ones may be mid-reclaim).
+        let manifest = f
+            .store
+            .root()
+            .join("graveyard")
+            .join(&e.id)
+            .join("manifest.json");
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        m["at"] = serde_json::json!((Utc::now() - chrono::Duration::days(2)).to_rfc3339());
+        fs::write(&manifest, m.to_string()).unwrap();
+        heap(&f.inst, &f.store).enumerate(&snap(vec![]));
+        assert!(g.get(&e.id).unwrap().spared);
+        assert!(g.list().is_empty());
+        // Even once the snapshot no longer holds it.
+        assert!(!dead(&f, snap(vec![])).contains(&id));
+    }
+
+    #[test]
+    fn switched_back_on_while_an_agent_runs_gets_fresh_idle_period() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let id = oid(&f.inst, "plugin:tiny@m");
+        assert!(dead(&f, snap(vec![])).contains(&id));
+        set_enabled(&f.inst, &f.store, "plugin:tiny@m", false).unwrap();
+        let mut running = snap(vec![]);
+        running.agent_starts = vec![SystemTime::now()];
+        heap(&f.inst, &f.store).enumerate(&running);
+        set_enabled(&f.inst, &f.store, "plugin:tiny@m", true).unwrap();
+        assert!(!dead(&f, snap(vec![])).contains(&id));
+    }
+
+    #[test]
+    fn spared_source_is_never_dead() {
+        let f = fixture();
         seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
         let id = oid(&f.inst, "plugin:tiny@m");
         assert!(dead(&f, snap(vec![])).contains(&id));
