@@ -105,18 +105,23 @@ pub struct Engine {
     pub trasher: Box<dyn Trasher + Send + Sync>,
 }
 
+/// Where Agent GC keeps its own data: `AGENT_GC_DATA_DIR` or the platform data dir.
+pub fn data_dir(env: &HashMap<String, String>) -> Result<PathBuf> {
+    Ok(match env.get("AGENT_GC_DATA_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => dirs::data_dir()
+            .context("no data directory")?
+            .join("agent-gc"),
+    })
+}
+
 impl Engine {
     /// The real machine: $HOME, process environment, system processes and trash.
     /// `AGENT_GC_DATA_DIR` overrides where Agent GC keeps its own data.
     pub fn system() -> Result<Engine> {
         let home = dirs::home_dir().context("no home directory")?;
         let env: HashMap<String, String> = std::env::vars().collect();
-        let data = match env.get("AGENT_GC_DATA_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => dirs::data_dir()
-                .context("no data directory")?
-                .join("agent-gc"),
-        };
+        let data = data_dir(&env)?;
         Ok(Engine {
             home,
             env,
