@@ -9,7 +9,6 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Result};
 use chrono::Utc;
 
-use crate::claude::sources::read_json;
 use crate::model::{GarbageCtx, GarbageItem, GarbageKind, Installation};
 use crate::store::{JournalEntry, Store};
 
@@ -109,34 +108,6 @@ fn installed_paths(installs: &[Installation]) -> Option<HashSet<PathBuf>> {
         }
     }
     Some(keep)
-}
-
-/// Transcripts older than the installation's own `cleanupPeriodDays`, never
-/// less than a day, and never one a running session may still write.
-pub fn transcript_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {
-    let settings = read_json(&inst.config_dir.join("settings.json"));
-    let days = settings["cleanupPeriodDays"]
-        .as_u64()
-        .unwrap_or(DEFAULT_CLEANUP_PERIOD_DAYS)
-        .max(1);
-    let max_age = Duration::from_secs(days * 86400);
-    crate::claude::measure::transcripts(&inst.config_dir)
-        .into_iter()
-        .filter(|p| older_than(p, max_age, ctx.now))
-        .filter(|p| {
-            let touched = newest_mtime(p);
-            !ctx.live_agent_starts
-                .iter()
-                .any(|start| touched.is_some_and(|t| *start <= t))
-        })
-        .map(|p| {
-            let label = format!(
-                "old transcript · {}",
-                p.file_name().unwrap_or_default().to_string_lossy()
-            );
-            item(GarbageKind::Transcript, &p, label, true)
-        })
-        .collect()
 }
 
 /// Move one file item to the trash; returns bytes freed.
@@ -415,56 +386,6 @@ pub(crate) mod tests {
                 .display()
                 .to_string()]
         );
-    }
-
-    #[test]
-    fn transcript_of_a_live_session_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = root.path().join("cfg");
-        fs::create_dir_all(cfg.join("projects/p")).unwrap();
-        fs::write(cfg.join("settings.json"), r#"{"cleanupPeriodDays": 0}"#).unwrap();
-        for (name, hours) in [
-            ("today.jsonl", 2),
-            ("old.jsonl", 72),
-            ("during-live.jsonl", 30),
-        ] {
-            let f = cfg.join("projects/p").join(name);
-            fs::write(&f, "{}").unwrap();
-            set_mtime(&f, SystemTime::now() - Duration::from_secs(hours * 3600));
-        }
-        let i = inst(&cfg);
-        let mut c = ctx(root.path(), vec![i.clone()], vec![]);
-        // An agent started 40 hours ago may still be writing during-live.jsonl.
-        c.live_agent_starts = vec![SystemTime::now() - Duration::from_secs(40 * 3600)];
-        let items = transcript_garbage(&i, &c);
-        let names: Vec<_> = items
-            .iter()
-            .map(|g| {
-                Path::new(&g.id)
-                    .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .to_string()
-            })
-            .collect();
-        assert_eq!(names, ["old.jsonl"]);
-    }
-
-    #[test]
-    fn transcript_respects_cleanup_period_days() {
-        let root = tempfile::tempdir().unwrap();
-        let cfg = root.path().join("cfg");
-        fs::create_dir_all(cfg.join("projects/p")).unwrap();
-        fs::write(cfg.join("settings.json"), r#"{"cleanupPeriodDays": 10}"#).unwrap();
-        for (name, days) in [("old.jsonl", 11), ("new.jsonl", 9)] {
-            fs::write(cfg.join("projects/p").join(name), "{}").unwrap();
-            age(&cfg.join("projects/p").join(name), days);
-        }
-        let i = inst(&cfg);
-        let items = transcript_garbage(&i, &ctx(root.path(), vec![i.clone()], vec![]));
-        assert_eq!(items.len(), 1);
-        assert!(items[0].id.ends_with("old.jsonl"));
-        assert!(items[0].auto);
     }
 
     #[test]

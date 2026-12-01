@@ -3,6 +3,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::gc::Heap;
 use crate::model::{GarbageCtx, GarbageItem, Installation, Measurement, Source};
 use crate::store::Store;
 
@@ -19,4 +20,8 @@ pub trait Agent: Send + Sync {
         on: bool,
     ) -> Result<()>;
     fn garbage(&self, inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem>;
+    /// This installation's heaps.
+    fn heaps(&self, _inst: &Installation) -> Vec<Box<dyn Heap>> {
+        vec![]
+    }
 }

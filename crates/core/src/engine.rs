@@ -153,9 +153,13 @@ impl Engine {
 
     /// Every heap on this machine.
     pub fn heaps(&self) -> Vec<Box<dyn Heap + '_>> {
-        vec![Box::new(TmpHeap {
+        let mut heaps: Vec<Box<dyn Heap + '_>> = vec![Box::new(TmpHeap {
             root: self.tmp_root(),
-        })]
+        })];
+        for (i, inst) in self.installs() {
+            heaps.extend(self.agents[i].heaps(&inst));
+        }
+        heaps
     }
 
     fn collector(&self) -> Collector<'_> {
@@ -208,7 +212,8 @@ impl Engine {
         for item in self.garbage().into_iter().filter(|g| g.auto) {
             let result = match item.kind {
                 GarbageKind::TmpDir => continue,
-                GarbageKind::PluginTemp | GarbageKind::PluginVersion | GarbageKind::Transcript => {
+                GarbageKind::Transcript => continue,
+                GarbageKind::PluginTemp | GarbageKind::PluginVersion => {
                     cleanup::apply(&item, &self.store, self.trasher.as_ref())
                         .map(|b| summary.bytes += b)
                 }
