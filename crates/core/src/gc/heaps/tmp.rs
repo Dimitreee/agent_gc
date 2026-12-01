@@ -203,7 +203,9 @@ mod tests {
         let d = session(root.path(), "busy", 1);
         // A busy session: its work would keep it too, but time alone does.
         git_repo(&d.join("scratchpad/clone"));
-        fs::write(d.join("scratchpad/clone/dirty.txt"), "x").unwrap();
+        // Big enough that the size check below never depends on how much
+        // `git init` writes (hook samples vary by git build).
+        fs::write(d.join("scratchpad/clone/dirty.txt"), "x".repeat(2000)).unwrap();
         let h = heap(root.path());
         let s = snap(vec![]);
         let obj = h.enumerate(&s).remove(0);
