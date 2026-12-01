@@ -168,11 +168,12 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         let installs: Vec<Installation> = self.installs().into_iter().map(|(_, i)| i).collect();
         let table = self.procs.list();
+        let mcp = mcp_commands(&installs);
         let mut registry = self.store.registry();
-        procs::update_registry(&table, &mut registry);
+        procs::update_registry(&table, &mut registry, &mcp);
         let _ = self.store.save_registry(&registry);
         let mut s = Snapshot::empty(SystemTime::now());
-        s.mcp_commands = mcp_commands(&installs);
+        s.mcp_commands = mcp;
         s.repos = worktrees::repos_from_installs(&installs);
         s.referenced = crate::gc::snapshot::referenced(&installs);
         s.installs = installs;
@@ -190,7 +191,8 @@ impl Engine {
         let table = self.procs.list();
         let mut registry = self.store.registry();
         let before = registry.clone();
-        procs::update_registry(&table, &mut registry);
+        let installs: Vec<Installation> = self.installs().into_iter().map(|(_, i)| i).collect();
+        procs::update_registry(&table, &mut registry, &mcp_commands(&installs));
         if registry != before {
             let _ = self.store.save_registry(&registry);
         }
