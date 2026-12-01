@@ -105,9 +105,13 @@ fn ping_pong(journal: &[Record], next: &Call, s: &SchedSettings) -> Option<(Stat
         .filter_map(|r| r.edit.as_ref())
         .collect();
     let reverts = |i: usize, e: &EditRec| {
-        edits[..i]
-            .iter()
-            .any(|p| p.file == e.file && p.old_fp == e.new_fp)
+        // fp("") is the old side of every Write and the new side of every
+        // deletion, so it must never count as a revert.
+        let empty = fp("");
+        e.new_fp != empty
+            && edits[..i]
+                .iter()
+                .any(|p| p.file == e.file && p.old_fp != empty && p.old_fp == e.new_fp)
     };
     let mut per_file: Vec<(String, u32)> = Vec::new();
     let mut add = |file: &str| match per_file.iter_mut().find(|(f, _)| f == file) {
@@ -311,6 +315,20 @@ mod tests {
         );
         // Other file does not count.
         assert_eq!(detect(&j, &edit_call("/a/other.rs", "x", "y"), &s), None);
+    }
+
+    #[test]
+    fn write_then_deletions_is_not_ping_pong() {
+        let s = SchedSettings::default();
+        let j = vec![
+            edit("/a/f.rs", "", "contents"),
+            edit("/a/f.rs", "block1", ""),
+            edit("/a/f.rs", "block2", ""),
+        ];
+        assert_eq!(detect(&j, &edit_call("/a/f.rs", "block3", ""), &s), None);
+        let mut j4 = j.clone();
+        j4.push(edit("/a/f.rs", "block3", ""));
+        assert_eq!(detect(&j4, &edit_call("/a/f.rs", "block4", ""), &s), None);
     }
 
     #[test]
