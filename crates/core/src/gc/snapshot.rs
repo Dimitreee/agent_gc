@@ -1,7 +1,8 @@
 //! The roots: what is alive on the machine right now, taken once per cycle.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::gc::canonical_lenient;
@@ -61,4 +62,33 @@ impl Snapshot {
             .collect();
         self.procs = procs;
     }
+}
+
+/// Every plugin `installPath` of every installation, or `None` if any
+/// installation's `installed_plugins.json` is missing, unreadable or has an
+/// entry without one (then no plugin version is garbage).
+pub fn referenced(installs: &[Installation]) -> Option<HashSet<String>> {
+    let mut keep = HashSet::new();
+    for inst in installs {
+        let file = inst.config_dir.join("plugins/installed_plugins.json");
+        // No list and no cache: this installation has no plugins at all.
+        if !file.exists() && !inst.config_dir.join("plugins/cache").exists() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&file).ok()?).ok()?;
+        for (_, entry) in v["plugins"].as_object()? {
+            // Current format: a list of installs; older format: one object.
+            let installs: Vec<&serde_json::Value> = match entry {
+                serde_json::Value::Array(a) => a.iter().collect(),
+                obj @ serde_json::Value::Object(_) => vec![obj],
+                _ => return None,
+            };
+            for i in installs {
+                keep.insert(crate::gc::heaps::plugin::key(Path::new(
+                    i["installPath"].as_str()?,
+                )));
+            }
+        }
+    }
+    Some(keep)
 }

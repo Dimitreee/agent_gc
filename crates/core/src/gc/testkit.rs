@@ -105,3 +105,15 @@ pub fn git_repo(dir: &Path) {
             .success());
     }
 }
+
+/// Ids of objects that are dead apart from tenure (as if they had looked
+/// dead for a long time already).
+pub fn candidates_of(heap: impl Heap, s: Snapshot) -> Vec<String> {
+    let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let p = heap.policy();
+    heap.enumerate(&s)
+        .into_iter()
+        .filter(|o| crate::gc::mark(o, &p, &s, Some(long_ago)) == crate::gc::Verdict::Dead)
+        .map(|o| o.id)
+        .collect()
+}

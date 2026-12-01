@@ -15,7 +15,7 @@ use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
 use crate::gc::heaps::TmpHeap;
 use crate::gc::{Collector, Heap, Snapshot};
-use crate::model::{GarbageCtx, GarbageItem, GarbageKind, Installation, Source};
+use crate::model::{GarbageItem, GarbageKind, Installation, Source};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
 use crate::worktrees;
@@ -143,9 +143,9 @@ impl Engine {
         let mut s = Snapshot::empty(SystemTime::now());
         s.mcp_commands = mcp_commands(&installs);
         s.repos = worktrees::repos_from_installs(&installs);
+        s.referenced = crate::gc::snapshot::referenced(&installs);
         s.installs = installs;
         s.registry = registry;
-        s.referenced = None;
         s.tmp_root = self.tmp_root();
         s.set_procs(table);
         s
@@ -171,30 +171,20 @@ impl Engine {
 
     pub fn garbage(&self) -> Vec<GarbageItem> {
         let snap = self.snapshot();
-        let installs = snap.installs.clone();
-        let table = snap.procs.clone();
-        let registry = snap.registry.clone();
-        let ctx = GarbageCtx {
-            now: snap.taken_at,
-            installs: installs.clone(),
-            live_cwds: table.iter().filter_map(|p| p.cwd.clone()).collect(),
-            live_agent_starts: snap.agent_starts.clone(),
-            tmp_root: snap.tmp_root.clone(),
-        };
         let mut out = self.collector().garbage(&snap);
-        let mut legacy = Vec::new();
-        for (i, inst) in self.installs() {
-            legacy.extend(self.agents[i].garbage(&inst, &ctx));
-        }
-        out.extend(self.wait_for_unreferenced(legacy, &ctx));
-        out.extend(procs::orphans(&table, &registry, &snap.mcp_commands));
+        out.extend(procs::orphans(
+            &snap.procs,
+            &snap.registry,
+            &snap.mcp_commands,
+        ));
         out.extend(procs::idle_sessions(
-            &table,
-            |p| last_write(&installs, p.cwd.as_deref()?),
+            &snap.procs,
+            |p| last_write(&snap.installs, p.cwd.as_deref()?),
             SystemTime::now(),
         ));
+        let live_cwds: Vec<PathBuf> = snap.procs.iter().filter_map(|p| p.cwd.clone()).collect();
         for repo in &snap.repos {
-            out.extend(worktrees::worktree_garbage(repo, &ctx.live_cwds, ctx.now));
+            out.extend(worktrees::worktree_garbage(repo, &live_cwds, snap.taken_at));
         }
         out
     }
@@ -213,10 +203,7 @@ impl Engine {
             let result = match item.kind {
                 GarbageKind::TmpDir => continue,
                 GarbageKind::Transcript => continue,
-                GarbageKind::PluginTemp | GarbageKind::PluginVersion => {
-                    cleanup::apply(&item, &self.store, self.trasher.as_ref())
-                        .map(|b| summary.bytes += b)
-                }
+                GarbageKind::PluginTemp | GarbageKind::PluginVersion => continue,
                 GarbageKind::Worktree | GarbageKind::WorktreePrune => {
                     worktrees::apply(&item, &self.store, self.trasher.as_ref(), &live_cwds).map(
                         |b| {
@@ -267,32 +254,6 @@ impl Engine {
             target: id.into(),
             bytes: 0,
         })
-    }
-
-    /// A plugin version counts as garbage only 7 days after Agent GC first saw
-    /// it unreferenced, and only if no running agent is older than that moment
-    /// (it may have loaded the version before the update).
-    fn wait_for_unreferenced(&self, items: Vec<GarbageItem>, ctx: &GarbageCtx) -> Vec<GarbageItem> {
-        const PREFIX: &str = "unreferenced:";
-        let keys: Vec<String> = items
-            .iter()
-            .filter(|g| g.kind == GarbageKind::PluginVersion)
-            .map(|g| format!("{PREFIX}{}", g.id))
-            .collect();
-        let _ = self.store.retain_first_seen(PREFIX, &keys);
-        let now = Utc::now();
-        items
-            .into_iter()
-            .filter(|g| {
-                if g.kind != GarbageKind::PluginVersion {
-                    return true;
-                }
-                let first = self.store.first_seen(&format!("{PREFIX}{}", g.id));
-                let first_sys = SystemTime::from(first);
-                now - first >= chrono::Duration::days(7)
-                    && !ctx.live_agent_starts.iter().any(|s| *s <= first_sys)
-            })
-            .collect()
     }
 
     fn cleaned_today(&self) -> CleanedSummary {

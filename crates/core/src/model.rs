@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -78,18 +77,4 @@ pub struct GarbageItem {
     pub bytes: u64,
     /// Safe to clean silently once automatic cleaning is confirmed.
     pub auto: bool,
-}
-
-/// What garbage detection needs to know about the machine right now.
-#[derive(Clone, Debug)]
-pub struct GarbageCtx {
-    pub now: SystemTime,
-    pub installs: Vec<Installation>,
-    /// Working directories of live processes; nothing under them is removed.
-    pub live_cwds: Vec<PathBuf>,
-    /// Start times of running agent processes; a temp dir touched after one
-    /// of them started may belong to it.
-    pub live_agent_starts: Vec<SystemTime>,
-    /// Agent temp root, e.g. /tmp/claude-<uid>.
-    pub tmp_root: PathBuf,
 }

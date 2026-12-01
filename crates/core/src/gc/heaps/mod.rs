@@ -1,8 +1,10 @@
 //! One heap per kind of garbage.
 
+pub mod plugin;
 pub mod tmp;
 pub mod transcript;
 
+pub use plugin::{PluginTempHeap, PluginVersionHeap};
 pub use tmp::TmpHeap;
 pub use transcript::TranscriptHeap;
 

@@ -11,9 +11,9 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::agent::Agent;
-use crate::gc::heaps::TranscriptHeap;
+use crate::gc::heaps::{PluginTempHeap, PluginVersionHeap, TranscriptHeap};
 use crate::gc::Heap;
-use crate::model::{GarbageCtx, GarbageItem, Installation, Measurement, Source};
+use crate::model::{Installation, Measurement, Source};
 use crate::store::Store;
 
 pub struct ClaudeAgent;
@@ -40,11 +40,11 @@ impl Agent for ClaudeAgent {
         toggle::set_enabled(inst, store, source_id, on)
     }
     fn heaps(&self, inst: &Installation) -> Vec<Box<dyn Heap>> {
-        vec![Box::new(TranscriptHeap {
-            config_dir: inst.config_dir.clone(),
-        })]
-    }
-    fn garbage(&self, inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {
-        crate::cleanup::plugin_garbage(inst, ctx)
+        let dir = || inst.config_dir.clone();
+        vec![
+            Box::new(TranscriptHeap { config_dir: dir() }),
+            Box::new(PluginTempHeap { config_dir: dir() }),
+            Box::new(PluginVersionHeap { config_dir: dir() }),
+        ]
     }
 }
