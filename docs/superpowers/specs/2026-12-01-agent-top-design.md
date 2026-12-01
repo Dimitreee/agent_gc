@@ -48,7 +48,7 @@
 
 ## Источники данных (проверено на машине пользователя, Claude Code 2.1.326)
 
-- **`<config_dir>/sessions/<pid>.json`** — Claude Code сам ведёт файл на каждую живую сессию: `pid`, `sessionId`, `cwd`, `name` (например `emcd-18`), `status` (`busy` / `idle`, встречались только они), `statusUpdatedAt`, `procStart` (время в UTC, формат `Tue Dec  1 17:37:54 2026`), `entrypoint` (`cli` или `sdk-cli`), `version`. Это главный источник: pid → sessionId без эвристик.
+- **`<config_dir>/sessions/<pid>.json`** — Claude Code сам ведёт файл на каждую живую сессию: `pid`, `sessionId`, `cwd`, `name` (например `blog-18`), `status` (`busy` / `idle`, встречались только они), `statusUpdatedAt`, `procStart` (время в UTC, формат `Tue Dec  1 17:37:54 2026`), `entrypoint` (`cli` или `sdk-cli`), `version`. Это главный источник: pid → sessionId без эвристик.
   - Формат внутренний и недокументированный: парсим терпимо (неизвестные поля игнорируем, неизвестный `status` показываем как есть).
   - Файл может пережить процесс: строку показываем, только если pid жив и время старта процесса совпадает с `procStart`.
   - `entrypoint: sdk-cli` — служебные сессии (например наблюдатели claude-mem). По умолчанию скрыты, клавиша `h` показывает их.
@@ -84,12 +84,12 @@
 ```
 agent-gc top · 4 сессии · 3 агента                         h служебные  q выход
 SESSION / AGENT                        CTX   +10m  STATE  CMP  MODEL     AGO
-▼ emcd-18      ~/EMCD                  712k ███████ +40k  idle    1   opus-5-5  3m
-    └ ac9ed17e general-purpose  Geo gap 130k ██     —     done    0   opus-5-5  1h
+▼ blog-18      ~/blog                  712k ███████ +40k  idle    1   opus-5-5  3m
+    └ ac9ed17e general-purpose  Fix bug 130k ██     —     done    0   opus-5-5  1h
 ▼ personal-46  ~/Personal              180k ██▊     +22k  busy    0   opus-5-5  0s
     ├ a95598f5 general-purpose  Task 6   88k █▍     +9k   running 0   sonnet    5s
     └ 4c1e…    code-reviewer    Task 5   41k ▋      —     done    0   opus-5-5  12m
-▶ emcd-7b      ~/EMCD                   23k ▍       —     idle    0   opus-5-5  2h
+▶ blog-7b      ~/blog                   23k ▍       —     idle    0   opus-5-5  2h
 ─────────────────────────────────────────────────────────────────────────────────
 enter перейти · s написать · c /compact · ←/→ свернуть/развернуть
 ```
@@ -104,7 +104,7 @@ enter перейти · s написать · c /compact · ←/→ сверну
   - перейти: `select-window` + `select-pane` (+ `switch-client`, если `top` запущен внутри tmux);
   - написать: `send-keys -l <текст>` и затем `Enter`.
 - **iTerm2** (основной путь: все живые сессии пользователя сейчас в iTerm2, tmux не запущен): AppleScript (`osascript`) — перебрать сессии всех окон, найти по `tty`, `select` для перехода, `write text` для отправки. При первом вызове macOS спросит разрешение на Automation для терминала, в котором запущен `top`; это нормально (решение автора дизайна). Если доступ запрещён (ошибка osascript -1743), показываем одну строку: как включить в «Системные настройки → Конфиденциальность → Автоматизация», и переходим на запасной вариант «tty + папка».
-- **Остальное** (Ghostty, Terminal.app, IDE): перейти и написать нельзя; показываем «сессия в tty ttys011, папка ~/EMCD» (копирование `cd`-строки в буфер — второй этап, см. ниже).
+- **Остальное** (Ghostty, Terminal.app, IDE): перейти и написать нельзя; показываем «сессия в tty ttys011, папка ~/blog» (копирование `cd`-строки в буфер — второй этап, см. ниже).
 
 `s` открывает однострочный ввод внизу экрана; отправка — `enter`, отмена — `esc`. Перед отправкой ещё раз читаем `status`: если сессия успела стать `busy`, не отправляем.
 
