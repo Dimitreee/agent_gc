@@ -233,9 +233,15 @@ mod tests {
             ("npx --yes @a/srv", "node /opt/homebrew/bin/npx -y @a/srv"),
             ("npx -y @a/srv", "npm exec -- @a/srv"),
             ("/usr/local/bin/npx -y @a/srv", "npm x @a/srv"),
-            ("uvx mcp-server-git --repo .", "uv tool run mcp-server-git --repo ."),
+            (
+                "uvx mcp-server-git --repo .",
+                "uv tool run mcp-server-git --repo .",
+            ),
             ("uvx mcp-server-git", "uv tool uvx mcp-server-git"),
-            ("uvx --from git+https://x/y srv", "/Users/me/.local/bin/uv tool uvx --from git+https://x/y srv"),
+            (
+                "uvx --from git+https://x/y srv",
+                "/Users/me/.local/bin/uv tool uvx --from git+https://x/y srv",
+            ),
         ];
         for (config, process) in same {
             assert!(same_command(config, process), "{config} ≠ {process}");
