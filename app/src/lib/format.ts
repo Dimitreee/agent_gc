@@ -1,4 +1,4 @@
-import type { Source } from "./api";
+import type { GraveyardEntry, Source } from "./api";
 
 export function formatTokens(t: number): string {
   return t >= 1000 ? `${Math.round(t / 1000)}k` : String(t);
@@ -28,4 +28,11 @@ export function firstOf<T>(items: T[], n: number): { shown: T[]; rest: number } 
 /** Switched on, switchable and unused: what "switch off unused" takes. */
 export function idleSources(sources: Source[]): Source[] {
   return sources.filter((s) => s.enabled && s.toggleable && s.flags.some((f) => f.type === "unused"));
+}
+
+/** A switched-off context source reads "meshy · 16k"; anything else keeps its label. */
+export function restorableLabel(e: GraveyardEntry): string {
+  if (!e.source) return e.label;
+  const i = e.label.lastIndexOf(" · ");
+  return `${i >= 0 ? e.label.slice(0, i) : e.label} · ${formatTokens(e.source.tokens)}`;
 }

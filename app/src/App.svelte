@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type JournalEntry, type Report } from "./lib/api";
-  import { firstOf, formatBytes, formatTokens, formatUntil, idleSources } from "./lib/format";
+  import { firstOf, formatBytes, formatTokens, formatUntil, idleSources, restorableLabel } from "./lib/format";
   import { pickLanguage, t } from "./lib/i18n";
   import SourceRow from "./components/SourceRow.svelte";
 
@@ -145,11 +145,16 @@
         {:else}
           <span class="muted small">{t(lang, "nothingCleaned")}</span>
         {/if}
+        {#if cleaned?.sources}<p class="muted small">{t(lang, "switchedOff", { n: cleaned.sources, tokens: formatTokens(cleaned.tokens ?? 0) })}</p>{/if}
         {#if back.shown.length}
           <p class="muted small">{t(lang, "restorable")}{cleaned?.held ? ` · ${t(lang, "heldBack", { bytes: formatBytes(cleaned.held) })}` : ""}</p>
           <ul class="garbage">
             {#each back.shown as e (e.id)}
-              <li><span title={e.original}>{e.label}</span><span class="muted">{t(lang, "until", { t: formatUntil(e.expires, new Date(), lang) })}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "restore")}</button></li>
+              {#if e.source}
+                <li><span title={e.original}>{restorableLabel(e)}</span><span class="muted">{t(lang, "switchedOffRow")}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "bringBack")}</button></li>
+              {:else}
+                <li><span title={e.original}>{e.label}</span><span class="muted">{t(lang, "until", { t: formatUntil(e.expires, new Date(), lang) })}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "restore")}</button></li>
+              {/if}
             {/each}
           </ul>
           {#if back.rest}<p class="muted small">{t(lang, "andMore", { n: back.rest })}</p>{/if}

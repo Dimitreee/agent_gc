@@ -70,6 +70,9 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                         flags.join(" ")
                     );
                 }
+                if let Some(line) = switched_off_line(&report.restorable, &inst.install.id) {
+                    println!("  {line}");
+                }
                 println!();
             }
             print_garbage(&report.garbage);
@@ -305,6 +308,37 @@ fn daemon(engine: &Engine) -> anyhow::Result<()> {
             None => std::thread::sleep(std::time::Duration::from_secs(60)),
         }
     }
+}
+
+/// `switched off automatically: meshy (16k), serena (4k) · agent-gc restore <id> …`
+fn switched_off_line(
+    restorable: &[agent_gc_core::gc::graveyard::Entry],
+    install: &str,
+) -> Option<String> {
+    let mine: Vec<_> = restorable
+        .iter()
+        .filter(|e| e.source.as_ref().is_some_and(|s| s.install == install))
+        .collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = mine
+        .iter()
+        .map(|e| {
+            let src = e.source.as_ref().expect("filtered");
+            let name = e.label.rsplit_once(" · ").map_or(e.label.as_str(), |l| l.0);
+            format!("{name} ({})", tokens(src.tokens))
+        })
+        .collect();
+    let ids: Vec<String> = mine
+        .iter()
+        .map(|e| format!("agent-gc restore {}", e.id))
+        .collect();
+    Some(format!(
+        "switched off automatically: {} · {}",
+        names.join(", "),
+        ids.join(" · ")
+    ))
 }
 
 fn print_garbage(items: &[GarbageItem]) {

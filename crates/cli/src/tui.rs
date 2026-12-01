@@ -342,9 +342,18 @@ pub fn draw(f: &mut Frame, s: &Screen) {
             crate::bytes(auto_bytes),
             auto.len()
         ))
-    } else if c.bytes > 0 || c.held > 0 || c.processes > 0 || c.worktrees > 0 {
+    } else if c.bytes > 0 || c.held > 0 || c.processes > 0 || c.worktrees > 0 || c.sources > 0 {
+        let off = if c.sources > 0 {
+            format!(
+                ", switched off {} · ≈{}",
+                c.sources,
+                crate::tokens(c.tokens)
+            )
+        } else {
+            String::new()
+        };
         Line::raw(format!(
-            "Cleaned today: {}, {} processes, {} worktrees{}",
+            "Cleaned today: {}, {} processes, {} worktrees{off}{}",
             crate::bytes(c.bytes + c.held),
             c.processes,
             c.worktrees,
@@ -375,8 +384,20 @@ fn restorable(s: &Screen) -> String {
         Some(e) => format!(
             " · {} restorable, u puts back {}",
             s.report.restorable.len(),
-            e.label
+            restorable_label(e)
         ),
+    }
+}
+
+/// A context source reads "switched off · meshy · 16k"; anything else
+/// keeps its label.
+fn restorable_label(e: &agent_gc_core::gc::graveyard::Entry) -> String {
+    match &e.source {
+        Some(src) => {
+            let name = e.label.rsplit_once(" · ").map_or(e.label.as_str(), |l| l.0);
+            format!("switched off · {name} · {}", crate::tokens(src.tokens))
+        }
+        None => e.label.clone(),
     }
 }
 
@@ -747,6 +768,45 @@ mod tests {
         );
         assert!(
             screen_text(&s).contains("2 restorable"),
+            "{}",
+            screen_text(&s)
+        );
+    }
+
+    #[test]
+    fn context_source_restorable_row_reads_switched_off() {
+        let mut s = Screen::new(report(true));
+        s.report.restorable = vec![agent_gc_core::gc::graveyard::Entry {
+            id: "src1".into(),
+            kind: GarbageKind::ContextSource,
+            original: "source:claude:~/.claude-personal#meshy".into(),
+            label: "meshy · 16k tokens".into(),
+            bytes: 0,
+            at: agent_gc_core::chrono::Utc::now(),
+            expires: agent_gc_core::chrono::Utc::now(),
+            locks: vec![],
+            spared: false,
+            pid: None,
+            source: Some(agent_gc_core::gc::graveyard::SourceRef {
+                install: "claude:~/.claude-personal".into(),
+                id: "meshy".into(),
+                tokens: 16000,
+            }),
+        }];
+        assert!(
+            screen_text(&s).contains("switched off · meshy · 16k"),
+            "{}",
+            screen_text(&s)
+        );
+    }
+
+    #[test]
+    fn cleaned_today_counts_switched_off_sources() {
+        let mut s = Screen::new(report(true));
+        s.report.cleaned_today.sources = 2;
+        s.report.cleaned_today.tokens = 20000;
+        assert!(
+            screen_text(&s).contains("switched off 2 · ≈20k"),
             "{}",
             screen_text(&s)
         );

@@ -8,7 +8,7 @@ Agent GC is a small tray app for macOS and Linux that
 
 - **measures** what a session start really costs, from your agent's own transcripts;
 - **shows where it goes**: every plugin, skill, MCP server and hook, heaviest first, with notes like *duplicate*, *not connecting*, *unused 30 days*, *loaded while disabled*;
-- lets you **switch any of them off and back on**, or everything unused for 30 days at once — nothing is deleted, every config edit is backed up first;
+- lets you **switch any of them off and back on**, or everything unused for 30 days at once — nothing is deleted, every config edit is backed up first. Once you turn on automatic mode, sources unused for 30 days are switched off for you, and each one can be brought back in one step;
 - **quietly cleans up** what agents leave behind: old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees. Everything it removes stays restorable for a while (temp files a day, the rest a week; orphaned processes are paused for an hour first).
 
 Nothing leaves your machine. No telemetry, no network calls. The only processes Agent GC starts are `git` and your own configured MCP servers (to count their tools).
@@ -57,6 +57,8 @@ On first launch it only shows what it *could* clean. Nothing is removed until yo
 | Orphaned helper processes | parent agent gone, and it was the agent's child, part of a configured MCP server's process tree (`npx`/`uvx` launchers included), or runs a configured MCP command |
 | Worktrees | clean and fully merged into the default branch |
 
+Context sources (plugins, skills, MCP servers) are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Concretely: unused for 30 days (and first seen at least 30 days ago), nothing running, and hooks are excluded. The app and the TUI list what was switched off with **Bring back**, `agent-gc scan` prints it with restore ids, and a source you bring back is never taken again. An optional start-up budget (`agent-gc budget`) takes only the heaviest unused ones. A one-line notice at the next session start is opt-in (`agent-gc notify on`).
+
 It never kills an agent session (idle ones get an **End** button), never touches agent memory, and never deletes a config.
 
 ## CLI
@@ -70,6 +72,8 @@ agent-gc clean --dry-run
 agent-gc restore         # what can be put back; agent-gc restore <id>
 agent-gc auto on         # clean in the background, live: a login service (LaunchAgent / systemd)
 agent-gc auto off
+agent-gc budget claude:~/.claude 40000   # start-up budget: switch off only the heaviest unused sources until it fits; `off` removes it
+agent-gc notify on       # opt in: one line at the next session start after an automatic switch-off
 agent-gc toggle claude:~/.claude mcp:global:meshy off
 agent-gc toggle claude:~/.claude unused off    # every source not used in 30 days; each can go back on
 ```

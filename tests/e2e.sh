@@ -139,6 +139,64 @@ for i in $(seq 1 15); do grep -q "collecting live" "$ROOT/daemon2.log" && break;
 check "second daemon takes over when the first stops" 'grep -q "collecting live" "$ROOT/daemon2.log"'
 kill "$D2" 2>/dev/null
 
+echo "== automatic switch-off of unused context sources"
+# Agent GC changes nothing while any agent runs on the machine, so this part
+# needs a machine without a real one (the fake agents above are gone by now).
+REAL_AGENTS=$(ps -axo command= | awk -v r="$ROOT" 'index($0, r) == 0 { n = split($1, a, "/"); if (a[n] == "claude" || a[n] == "codex") c++ } END { print c + 0 }')
+if [ "$REAL_AGENTS" -gt 0 ]; then
+  echo "  SKIP $REAL_AGENTS real agent(s) are running: nothing is switched off while one runs"
+else
+# A second, separate home: one used skill, two unused ones (first seen 60 days
+# ago), automatic mode confirmed, an agent that exits.
+HOME_BAK=$HOME DATA_BAK=$AGENT_GC_DATA_DIR
+export HOME=$ROOT/home2 AGENT_GC_DATA_DIR=$ROOT/data2
+C=$HOME/.claude
+mkdir -p "$C/projects/-code-q" "$AGENT_GC_DATA_DIR"
+echo '{"cleanupPeriodDays": 60}' > "$C/settings.json"
+echo '{"projects": {}}' > "$HOME/.claude.json"
+for n in used idle1 idle2; do
+  mkdir -p "$C/skills/$n"
+  { printf -- '---\nname: %s\ndescription: ' "$n"; head -c 6000 /dev/zero | tr '\0' 'x'; printf '\n---\n'; } > "$C/skills/$n/SKILL.md"
+done
+echo '{"type":"assistant","sessionId":"q","timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","entrypoint":"cli","message":{"usage":{"input_tokens":9000},"content":[{"type":"tool_use","name":"Skill","input":{"skill":"used"}}]}}' > "$C/projects/-code-q/q.jsonl"
+INST=$("$BIN" scan --json | python3 -c "import json,sys; print(json.load(sys.stdin)['installs'][0]['install']['id'])")
+python3 - "$AGENT_GC_DATA_DIR" "$INST" <<'PY'
+import json, os, sys, datetime
+root, inst = sys.argv[1:]
+at = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+keys = {}
+for s in ["skill:used", "skill:idle1", "skill:idle2"]:
+    keys[f"enabled:{inst}#{s}"] = at
+    keys[f"known:{inst}#{s}"] = at
+open(os.path.join(root, "first_seen.json"), "w").write(json.dumps(keys))
+PY
+echo '{"auto_clean_confirmed": true}' > "$AGENT_GC_DATA_DIR/settings.json"
+bash -c 'exec -a claude bash -c "sleep 781 & wait"' >/dev/null 2>&1 &
+AGENT3=$!; PIDS+=("$AGENT3"); sleep 1
+# The live collector's old collection runs at start and once a day; "the next
+# day" here is a restart with the pacer cleared.
+old_pass() {
+  [ -n "$D3" ] && { kill "$D3" 2>/dev/null; wait "$D3" 2>/dev/null; }; rm -f "$AGENT_GC_DATA_DIR/pacer.json"
+  "$BIN" daemon >> "$ROOT/daemon3.log" 2>&1 & D3=$!; PIDS+=("$D3"); sleep 6
+}
+src_on() { "$BIN" scan --json | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(s['enabled'] for s in r['installs'][0]['sources'] if s['id']=='$1'))"; }
+D3=; old_pass
+check "nothing is switched off while an agent runs" '[ "$(src_on skill:idle1)" = True ] && [ "$(src_on skill:idle2)" = True ]'
+kill -9 "$AGENT3"; wait "$AGENT3" 2>/dev/null; old_pass
+check "both unused sources are switched off once no agent runs" '[ "$(src_on skill:idle1)" = False ] && [ "$(src_on skill:idle2)" = False ]'
+check "the used source stays on" '[ "$(src_on skill:used)" = True ]'
+check "scan lists the switched-off sources and restore ids" '"$BIN" scan | grep "switched off automatically" | grep idle1 | grep idle2 | grep -q "agent-gc restore"'
+check "scan --json reports them as restorable and counts them" '"$BIN" scan --json | python3 -c "import json,sys; r=json.load(sys.stdin); assert sum(1 for e in r[\"restorable\"] if e.get(\"source\"))==2; assert r[\"cleaned_today\"][\"sources\"]==2"'
+RID=$("$BIN" restore | awk '/idle1/ {print $1}' | head -1)
+"$BIN" restore "$RID" >/dev/null
+check "restore switches it back on" '[ "$(src_on skill:idle1)" = True ]'
+old_pass
+check "a restored source is not taken by the next old collection" '[ "$(src_on skill:idle1)" = True ] && [ "$(src_on skill:used)" = True ]'
+kill "$D3" 2>/dev/null; wait "$D3" 2>/dev/null
+export HOME=$HOME_BAK AGENT_GC_DATA_DIR=$DATA_BAK
+C=$HOME/.claude
+fi
+
 echo "== TUI in a terminal"
 python3 - "$BIN" > "$ROOT/tui.txt" 2>&1 <<'PY'
 import os, pty, sys, time, select

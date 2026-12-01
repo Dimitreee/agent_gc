@@ -34,6 +34,9 @@ const en = {
   offUnusedAsk: "Switch off {n} sources not used in 30 days? Each can be switched back on.",
   yes: "Switch off",
   cancel: "Cancel",
+  switchedOff: "switched off {n} · ≈{tokens}",
+  switchedOffRow: "switched off",
+  bringBack: "Bring back",
 };
 
 const ru: typeof en = {
@@ -68,6 +71,9 @@ const ru: typeof en = {
   offUnusedAsk: "Выключить {n} источников, не вызывавшихся 30 дней? Любой можно включить обратно.",
   yes: "Выключить",
   cancel: "Отмена",
+  switchedOff: "выключено {n} · ≈{tokens}",
+  switchedOffRow: "выключено",
+  bringBack: "Вернуть",
 };
 
 export const dict = { en, ru };

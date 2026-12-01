@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
-import { firstOf, formatBytes, formatTokens, formatUntil, idleSources } from "./format";
+import { firstOf, formatBytes, formatTokens, formatUntil, idleSources, restorableLabel } from "./format";
 import type { Source } from "./api";
-import { dict, flagLabel, pickLanguage } from "./i18n";
+import { dict, flagLabel, pickLanguage, t } from "./i18n";
 
 describe("format", () => {
   test("idle sources: on, switchable and unused", () => {
@@ -34,6 +34,18 @@ describe("restorable list", () => {
   test("shows the newest few and counts the rest", () => {
     expect(firstOf([1, 2, 3, 4, 5], 3)).toEqual({ shown: [1, 2, 3], rest: 2 });
     expect(firstOf([1], 3)).toEqual({ shown: [1], rest: 0 });
+  });
+});
+
+describe("automatic switch-off", () => {
+  const entry = { id: "e", kind: "ContextSource", original: "x", label: "meshy · 16k tokens", bytes: 0, at: "", expires: "", source: { install: "i", id: "meshy", tokens: 16000 } };
+  test("summary line", () => {
+    expect(t("en", "switchedOff", { n: 2, tokens: formatTokens(20000) })).toBe("switched off 2 · ≈20k");
+    expect(t("ru", "switchedOff", { n: 2, tokens: formatTokens(20000) })).toBe("выключено 2 · ≈20k");
+  });
+  test("restorable source row shows name and tokens", () => {
+    expect(restorableLabel(entry)).toBe("meshy · 16k");
+    expect(restorableLabel({ ...entry, source: undefined, label: "temp files" })).toBe("temp files");
   });
 });
 

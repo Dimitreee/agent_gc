@@ -22,8 +22,9 @@ export interface Source {
 export interface Installation { agent: string; id: string; config_dir: string; label: string }
 export interface InstallReport { install: Installation; headline: number | null; week_ago: number | null; trend: (number | null)[]; sources: Source[] }
 export interface GarbageItem { kind: string; id: string; label: string; bytes: number; auto: boolean }
-export interface CleanedSummary { bytes: number; processes: number; worktrees: number; errors: string[]; quarantined: number; held: number }
-export interface GraveyardEntry { id: string; kind: string; original: string; label: string; bytes: number; at: string; expires: string }
+export interface CleanedSummary { bytes: number; processes: number; worktrees: number; errors: string[]; quarantined: number; held: number; sources?: number; tokens?: number }
+export interface SourceRef { install: string; id: string; tokens: number }
+export interface GraveyardEntry { id: string; kind: string; original: string; label: string; bytes: number; at: string; expires: string; source?: SourceRef | null }
 export interface Report { installs: InstallReport[]; garbage: GarbageItem[]; cleaned_today: CleanedSummary; auto_clean_confirmed: boolean; clean_errors: string[]; restorable: GraveyardEntry[] }
 export interface JournalEntry { at: string; action: string; target: string; bytes: number }
 
