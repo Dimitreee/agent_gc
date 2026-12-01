@@ -2,11 +2,12 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::Result;
 use chrono::Utc;
 
-use crate::cleanup::{children, newest_mtime, size_of, TMP_IDLE};
+use crate::cleanup::{children, newest_mtime_after, size_of, TMP_IDLE};
 use crate::gc::graveyard::TTL_TEMP;
 use crate::gc::heaps::quarantine;
 use crate::gc::{Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
@@ -20,6 +21,14 @@ pub struct TmpHeap {
 
 impl TmpHeap {
     fn object(&self, session: &Path) -> Object {
+        let cutoff = SystemTime::now()
+            .checked_sub(TMP_IDLE)
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let last_touch = newest_mtime_after(session, cutoff);
+        // Used within `TMP_IDLE`: kept on time alone, so its size and git
+        // state would go unused. A busy session can hold tens of thousands
+        // of files, and this runs on every collection and every reschedule.
+        let recent = last_touch.is_some_and(|t| t > cutoff);
         Object {
             kind: GarbageKind::TmpDir,
             id: session.display().to_string(),
@@ -27,12 +36,12 @@ impl TmpHeap {
                 "temp files · {}",
                 session.file_name().unwrap_or_default().to_string_lossy()
             ),
-            bytes: size_of(session),
-            last_touch: newest_mtime(session),
+            bytes: if recent { 0 } else { size_of(session) },
+            last_touch,
             anchors: vec![Anchor::Path(session.to_path_buf())],
             // A temp dir holding git work (a dirty or unmerged worktree, a
             // local repo) is never garbage, whether or not its repo is known.
-            intrinsic: if worktrees::holds_work(session) {
+            intrinsic: if !recent && worktrees::holds_work(session) {
                 Intrinsic::Live("holds git work".into())
             } else {
                 Intrinsic::Garbage
@@ -186,6 +195,29 @@ mod tests {
             c.next_due(&snap(vec![])),
             Some((touched + TMP_IDLE, crate::gc::Generation::Young))
         );
+    }
+
+    #[test]
+    fn recent_session_is_kept_on_time_without_sizing_or_git() {
+        let root = tempfile::tempdir().unwrap();
+        let d = session(root.path(), "busy", 1);
+        // A busy session: its work would keep it too, but time alone does.
+        git_repo(&d.join("scratchpad/clone"));
+        fs::write(d.join("scratchpad/clone/dirty.txt"), "x").unwrap();
+        let h = heap(root.path());
+        let s = snap(vec![]);
+        let obj = h.enumerate(&s).remove(0);
+        assert_eq!(obj.bytes, 0, "a recent session is not walked for its size");
+        assert_eq!(obj.intrinsic, Intrinsic::Garbage, "nor asked about git");
+        assert_eq!(
+            mark(&obj, &h.policy(), &s, None),
+            Verdict::Live("recently used")
+        );
+        // Once it is old, the full facts are back: the git work keeps it.
+        age(&d, 4);
+        let obj = h.refresh(&obj, &s).unwrap();
+        assert!(obj.bytes >= 1000);
+        assert_ne!(mark(&obj, &h.policy(), &s, None), Verdict::Dead);
     }
 
     #[test]
