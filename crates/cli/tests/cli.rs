@@ -169,3 +169,53 @@ fn notice_hook_survives_a_closed_stdout() {
         .unwrap();
     assert!(status.success(), "{status:?}");
 }
+
+#[test]
+fn top_json_lists_a_fixture_session() {
+    use agent_gc_core::chrono::{TimeZone, Utc};
+    use agent_gc_core::procs::{ProcessTable, SystemProcesses};
+    let pid = std::process::id();
+    let me = SystemProcesses
+        .list()
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .unwrap();
+    let proc_start = Utc
+        .timestamp_opt(me.start_time as i64, 0)
+        .unwrap()
+        .format("%a %b %e %H:%M:%S %Y")
+        .to_string();
+    let home = tempfile::tempdir().unwrap();
+    let claude = home.path().join(".claude");
+    fs::create_dir_all(claude.join("sessions")).unwrap();
+    fs::create_dir_all(claude.join("projects/p")).unwrap();
+    let session = serde_json::json!({
+        "pid": pid, "sessionId": "sid-top", "cwd": "/work/proj", "name": "fixture-name",
+        "status": "idle", "procStart": proc_start,
+    });
+    fs::write(
+        claude.join(format!("sessions/{pid}.json")),
+        session.to_string(),
+    )
+    .unwrap();
+    let line = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":1234,"output_tokens":1}}}"#;
+    fs::write(claude.join("projects/p/sid-top.jsonl"), format!("{line}\n")).unwrap();
+    let out = Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
+        .args(["top", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["name"], "fixture-name");
+    assert_eq!(v[0]["stats"]["ctx_tokens"], 1234);
+    assert_eq!(v[0]["stats"]["compactions"], 0);
+}
