@@ -737,6 +737,7 @@ mod tests {
             locks: vec![],
             spared: false,
             pid: None,
+            source: None,
         };
         s.report.restorable = vec![entry("new"), entry("old")];
         s.status.clear();

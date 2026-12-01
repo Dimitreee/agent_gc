@@ -82,6 +82,8 @@ pub enum GarbageKind {
     Worktree,
     WorktreePrune,
     FileHistory,
+    /// A plugin, skill, MCP server or hook Agent GC switched off.
+    ContextSource,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
