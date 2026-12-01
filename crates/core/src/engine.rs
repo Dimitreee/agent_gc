@@ -80,6 +80,13 @@ pub struct Report {
 pub const TREND_WEEKS: usize = 8;
 const PACER: &str = "pacer.json";
 
+/// What [`Engine::switch_off`] did.
+#[derive(Serialize, Clone, Debug, Default, PartialEq)]
+pub struct SwitchedOff {
+    pub done: Vec<String>,
+    pub errors: Vec<String>,
+}
+
 pub struct Engine {
     pub home: PathBuf,
     pub env: HashMap<String, String>,
@@ -390,6 +397,20 @@ impl Engine {
         self.agents[i].set_enabled(&inst, &self.store, source_id, on)
     }
 
+    /// Switch off several sources of one installation, each on its own (every
+    /// config edit is backed up first). Returns the ids switched off and one
+    /// message per source that could not be.
+    pub fn switch_off(&self, install_id: &str, source_ids: &[String]) -> SwitchedOff {
+        let mut out = SwitchedOff::default();
+        for id in source_ids {
+            match self.set_enabled(install_id, id, false) {
+                Ok(()) => out.done.push(id.clone()),
+                Err(e) => out.errors.push(format!("{id}: {e:#}")),
+            }
+        }
+        out
+    }
+
     pub fn terminate_session(&self, pid: u32, start_time: u64) -> Result<()> {
         self.kill(&format!("{pid}:{start_time}"), "end session")
     }
@@ -513,6 +534,41 @@ mod tests {
         set_mtime(&d.join("out.txt"), t);
         set_mtime(&d, t);
         d
+    }
+
+    #[test]
+    fn switch_off_takes_every_unused_source_and_each_can_come_back() {
+        let f = build();
+        let e = engine(f._home.path());
+        let report = e.scan();
+        let inst = &report.installs[0];
+        let idle: Vec<String> = inst
+            .sources
+            .iter()
+            .filter(|s| s.idle())
+            .map(|s| s.id.clone())
+            .collect();
+        assert!(
+            idle.len() >= 2,
+            "fixture should have unused sources: {idle:?}"
+        );
+        let mut ids = idle.clone();
+        ids.push("nonsense".into());
+        let r = e.switch_off(&inst.install.id, &ids);
+        assert_eq!(r.done, idle);
+        assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+        let after = e.scan();
+        let after = &after.installs[0];
+        assert!(!after.sources.iter().any(|s| s.idle()));
+        for id in &idle {
+            let s = after.sources.iter().find(|s| &s.id == id).unwrap();
+            assert!(!s.enabled, "{id} still on");
+        }
+        e.set_enabled(&inst.install.id, &idle[0], true).unwrap();
+        assert!(e.scan().installs[0]
+            .sources
+            .iter()
+            .any(|s| s.id == idle[0] && s.enabled));
     }
 
     #[test]

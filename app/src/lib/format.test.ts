@@ -1,8 +1,17 @@
 import { describe, expect, test } from "vitest";
-import { firstOf, formatBytes, formatTokens, formatUntil } from "./format";
+import { firstOf, formatBytes, formatTokens, formatUntil, idleSources } from "./format";
+import type { Source } from "./api";
 import { dict, flagLabel, pickLanguage } from "./i18n";
 
 describe("format", () => {
+  test("idle sources: on, switchable and unused", () => {
+    const s = (id: string, enabled: boolean, toggleable: boolean, unused: boolean): Source => ({
+      id, kind: "Skill", name: id, tokens: 100, approx: true, enabled, toggleable,
+      flags: unused ? [{ type: "unused", days: 30 }] : [{ type: "duplicate" }],
+    });
+    const ids = idleSources([s("a", true, true, true), s("b", false, true, true), s("c", true, false, true), s("d", true, true, false)]).map((x) => x.id);
+    expect(ids).toEqual(["a"]);
+  });
   test("tokens", () => {
     expect(formatTokens(46000)).toBe("46k");
     expect(formatTokens(950)).toBe("950");

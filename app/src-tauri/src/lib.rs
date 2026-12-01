@@ -56,6 +56,34 @@ fn set_enabled(
     Ok(state.rescan(&app))
 }
 
+/// Switch off every source of one installation not used in 30 days.
+#[tauri::command(async)]
+fn switch_off_unused(
+    app: AppHandle,
+    state: State<AppState>,
+    install_id: String,
+) -> CmdResult<Report> {
+    let report = get_report(app.clone(), state.clone());
+    let ids: Vec<String> = report
+        .installs
+        .iter()
+        .find(|i| i.install.id == install_id)
+        .map(|i| {
+            i.sources
+                .iter()
+                .filter(|s| s.idle())
+                .map(|s| s.id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let done = scheduler::lock(&state.engine).switch_off(&install_id, &ids);
+    let report = state.rescan(&app);
+    match done.errors.first() {
+        None => Ok(report),
+        Some(e) => Err(format!("could not switch off {}: {e}", done.errors.len())),
+    }
+}
+
 #[tauri::command(async)]
 fn confirm_auto_clean(app: AppHandle, state: State<AppState>) -> CmdResult<Report> {
     scheduler::lock(&state.engine)
@@ -160,6 +188,7 @@ pub fn run() {
             get_report,
             rescan,
             set_enabled,
+            switch_off_unused,
             confirm_auto_clean,
             terminate_session,
             restore,

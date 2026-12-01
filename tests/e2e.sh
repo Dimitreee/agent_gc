@@ -158,7 +158,7 @@ def read(t):
             try: out += os.read(fd, 65536)
             except OSError: return
 read(4)
-for k in [b"a", b"n", b"u", b"q"]:
+for k in [b"a", b"n", b"u", b"o", b"n", b"q"]:
     os.write(fd, k); read(1)
 os.waitpid(pid, 0)
 sys.stdout.write(out.decode("utf-8", "replace"))
@@ -166,6 +166,7 @@ PY
 check "TUI shows auto state" 'grep -q "auto:off" "$ROOT/tui.txt"'
 check "TUI asks before auto mode" 'grep -q "at login too? y/n" "$ROOT/tui.txt"'
 check "TUI declines on n" 'grep -q "Auto mode stays off" "$ROOT/tui.txt"'
+check "TUI asks before switching off unused" 'grep -qE "Switch off [0-9]+ unused" "$ROOT/tui.txt" && grep -q "Nothing switched off" "$ROOT/tui.txt"'
 check "TUI quits cleanly" '! pgrep -f "$BIN$" >/dev/null'
 
 echo
