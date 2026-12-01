@@ -11,34 +11,105 @@ use agent_gc_core::top::limits::{read_snapshot, snapshot_path};
 use anyhow::Context as _;
 use serde_json::{json, Value};
 
-fn suffix(install_id: &str) -> String {
-    format!(" statusline --install {install_id}")
-}
-
-/// Is this status line command ours, for this install (whatever path the binary had)?
-fn is_ours(command: &str, install_id: &str) -> bool {
-    let Some(exe) = command.trim().strip_suffix(suffix(install_id).as_str()) else {
-        return false;
-    };
-    let exe = exe.trim_matches(|c| c == '\'' || c == '"');
-    Path::new(exe).file_name().is_some_and(|n| n == "agent-gc")
-}
-
-fn command_for(exe: &Path, install_id: &str) -> String {
-    let p = exe.display().to_string();
-    let s = suffix(install_id);
-    if p.contains(char::is_whitespace) {
-        format!("'{p}'{s}")
+/// POSIX single-quote escaping; plain strings stay readable.
+fn shell_quote(s: &str) -> String {
+    let plain = !s.is_empty()
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '~' | '+' | '-')
+        });
+    if plain {
+        s.to_string()
     } else {
-        format!("{p}{s}")
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 
-fn status_line_is_ours(v: &Value, install_id: &str) -> bool {
-    v.get("statusLine")
-        .and_then(|s| s.get("command"))
+/// Split a command line the way a POSIX shell would (quotes and backslashes
+/// only; no expansion). None when a quote is left open.
+fn tokenize(cmd: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut started = false;
+    let mut chars = cmd.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\' | '$' | '`') => cur.push(c),
+                            c => {
+                                cur.push('\\');
+                                cur.push(c);
+                            }
+                        },
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                cur.push(chars.next()?);
+            }
+            c => {
+                started = true;
+                cur.push(c);
+            }
+        }
+    }
+    if started {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// Is this status line command an agent-gc status line, for any install
+/// (whatever path the binary had)? Those are never wrapped.
+fn is_ours(command: &str) -> bool {
+    let Some(t) = tokenize(command) else {
+        return false;
+    };
+    t.len() == 4
+        && Path::new(&t[0])
+            .file_name()
+            .is_some_and(|n| n == "agent-gc")
+        && t[1] == "statusline"
+        && t[2] == "--install"
+}
+
+fn command_for(exe: &Path, install_id: &str) -> String {
+    format!(
+        "{} statusline --install {}",
+        shell_quote(&exe.display().to_string()),
+        shell_quote(install_id)
+    )
+}
+
+fn value_is_ours(v: &Value) -> bool {
+    v.get("command")
         .and_then(Value::as_str)
-        .is_some_and(|c| is_ours(c, install_id))
+        .is_some_and(is_ours)
+}
+
+fn status_line_is_ours(v: &Value) -> bool {
+    v.get("statusLine").is_some_and(value_is_ours)
 }
 
 fn read_settings(path: &Path) -> anyhow::Result<Value> {
@@ -52,6 +123,13 @@ fn read_settings(path: &Path) -> anyhow::Result<Value> {
 
 /// Install (or remove) our status line in every Claude installation.
 /// Returns how many installations were changed.
+///
+/// Ordering: ours or not is decided from the value `edit_json` hands the
+/// closure (what is really on disk at write time). The user's previous line
+/// is saved only after settings.json was written; if that save fails,
+/// settings.json is put back as the closure saw it. So the previous line is
+/// always in settings.json or in the saved entry, except for a crash in the
+/// instant between the two writes.
 pub fn set_limits(engine: &Engine, exe: &Path, on: bool) -> anyhow::Result<usize> {
     let mut changed = 0;
     for (_, inst) in engine.installs() {
@@ -63,34 +141,26 @@ pub fn set_limits(engine: &Engine, exe: &Path, on: bool) -> anyhow::Result<usize
             continue;
         }
         let command = command_for(exe, &inst.id);
-        let current = read_settings(&path)?;
-        let ours = status_line_is_ours(&current, &inst.id);
+        let mut saved_settings = engine.store.settings_strict()?;
+        let saved = saved_settings.wrapped_status_line.get(&inst.id).cloned();
         let before = std::fs::read(&path).ok();
 
-        // Save the user's whole previous value first; undo it if the edit fails.
-        let saved_before = engine.store.settings_strict()?;
-        let mut restore_on_error = None;
-        if on && !ours {
-            if let Some(prev) = current.get("statusLine") {
-                let mut s = saved_before.clone();
-                s.wrapped_status_line.insert(inst.id.clone(), prev.clone());
-                engine.store.save_settings(&s)?;
-                restore_on_error = Some(saved_before.clone());
-            }
-        }
-        let saved = saved_before.wrapped_status_line.get(&inst.id).cloned();
-        let edit = edit_json(&path, &engine.store.backups_dir(), |v| {
+        // (statusLine as the closure saw it, was it ours)
+        let seen: std::cell::RefCell<Option<(Option<Value>, bool)>> = Default::default();
+        edit_json(&path, &engine.store.backups_dir(), |v| {
             let root = v
                 .as_object_mut()
                 .context("settings.json is not an object")?;
+            let cur = root.get("statusLine").cloned();
+            let ours = cur.as_ref().is_some_and(value_is_ours);
+            *seen.borrow_mut() = Some((cur.clone(), ours));
             if on {
-                // A moved binary replaces our own entry; the saved original stays.
                 if ours
-                    && root.get("statusLine").and_then(|s| s["command"].as_str())
-                        == Some(command.as_str())
+                    && cur.as_ref().and_then(|c| c["command"].as_str()) == Some(command.as_str())
                 {
                     return Ok(());
                 }
+                // A moved binary replaces our own entry; the saved original stays.
                 root.insert(
                     "statusLine".into(),
                     json!({"type": "command", "command": command, "refreshInterval": 30}),
@@ -102,17 +172,42 @@ pub fn set_limits(engine: &Engine, exe: &Path, on: bool) -> anyhow::Result<usize
                 };
             }
             Ok(())
-        });
-        if let Err(e) = edit {
-            if let Some(old) = restore_on_error {
-                let _ = engine.store.save_settings(&old);
+        })?;
+        let (cur, ours) = seen.into_inner().unwrap_or((None, false));
+
+        let wanted = if on && !ours {
+            // Whatever the user has now (or nothing) is the line to give back.
+            cur.clone()
+        } else if !on {
+            // Restored, or replaced/removed by the user: nothing to keep.
+            None
+        } else {
+            saved.clone()
+        };
+        if wanted != saved {
+            match &wanted {
+                Some(w) => {
+                    saved_settings
+                        .wrapped_status_line
+                        .insert(inst.id.clone(), w.clone());
+                }
+                None => {
+                    saved_settings.wrapped_status_line.remove(&inst.id);
+                }
             }
-            return Err(e);
-        }
-        if !on && ours && saved.is_some() {
-            let mut s = engine.store.settings_strict()?;
-            s.wrapped_status_line.remove(&inst.id);
-            engine.store.save_settings(&s)?;
+            if let Err(e) = engine.store.save_settings(&saved_settings) {
+                // Put settings.json back as the closure saw it.
+                let _ = edit_json(&path, &engine.store.backups_dir(), |v| {
+                    if let Some(root) = v.as_object_mut() {
+                        match &cur {
+                            Some(c) => root.insert("statusLine".into(), c.clone()),
+                            None => root.remove("statusLine"),
+                        };
+                    }
+                    Ok(())
+                });
+                return Err(e);
+            }
         }
         if std::fs::read(&path).ok() != before {
             changed += 1;
@@ -138,7 +233,7 @@ pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
             continue;
         }
         let on = read_settings(&inst.config_dir.join("settings.json"))
-            .map(|v| status_line_is_ours(&v, &inst.id))
+            .map(|v| status_line_is_ours(&v))
             .unwrap_or(false);
         if !on {
             out.push(format!("{}: off", inst.label));
@@ -283,9 +378,79 @@ mod tests {
             cmd,
             format!("'/Applications/My Tools/agent-gc' statusline --install {ID}")
         );
-        assert!(is_ours(&cmd, ID));
-        assert!(!is_ours(&cmd, "claude:~/.other"));
-        assert!(!is_ours("~/bin/line.sh", ID));
+        assert!(is_ours(&cmd));
+        assert!(!is_ours("~/bin/line.sh"));
+    }
+
+    #[test]
+    fn install_id_with_spaces_round_trips() {
+        let id = "claude:~/Library/Application Support/claude";
+        let cmd = command_for(Path::new("/opt/bin/agent-gc"), id);
+        assert!(is_ours(&cmd));
+        assert_eq!(
+            tokenize(&cmd).unwrap(),
+            ["/opt/bin/agent-gc", "statusline", "--install", id]
+        );
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                &format!("printf '%s\\n' {}", cmd.replace("/opt/bin/agent-gc", "x")),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("x\nstatusline\n--install\n{id}\n")
+        );
+    }
+
+    #[test]
+    fn exe_with_quote_is_escaped() {
+        let cmd = command_for(Path::new("/o'brien dir/agent-gc"), ID);
+        assert!(cmd.starts_with("'/o'\\''brien dir/agent-gc' statusline"));
+        assert!(is_ours(&cmd));
+        assert_eq!(tokenize(&cmd).unwrap()[0], "/o'brien dir/agent-gc");
+    }
+
+    #[test]
+    fn any_agent_gc_status_line_is_ours_and_never_wrapped() {
+        let other = r#"{"statusLine":{"type":"command","command":"/x/agent-gc statusline --install claude:~/.other"}}"#;
+        let (_d, e, path) = setup(Some(other));
+        set_limits(&e, Path::new(EXE), true).unwrap();
+        assert!(e.store.settings().wrapped_status_line.is_empty());
+        assert!(json_of(&path)["statusLine"]["command"]
+            .as_str()
+            .unwrap()
+            .contains(ID));
+    }
+
+    #[test]
+    fn deleted_user_line_is_not_resurrected() {
+        let (_d, e, path) = setup(Some(USER));
+        let exe = Path::new(EXE);
+        set_limits(&e, exe, true).unwrap();
+        fs::write(&path, r#"{"x":1}"#).unwrap();
+        set_limits(&e, exe, false).unwrap();
+        assert!(e.store.settings().wrapped_status_line.is_empty());
+        set_limits(&e, exe, true).unwrap();
+        set_limits(&e, exe, false).unwrap();
+        assert_eq!(json_of(&path), json!({"x":1}));
+        assert!(e.store.settings().wrapped_status_line.is_empty());
+    }
+
+    #[test]
+    fn user_replacement_while_on_is_kept_on_off() {
+        let (_d, e, path) = setup(Some(USER));
+        let exe = Path::new(EXE);
+        set_limits(&e, exe, true).unwrap();
+        fs::write(
+            &path,
+            r#"{"statusLine":{"type":"command","command":"new.sh"}}"#,
+        )
+        .unwrap();
+        set_limits(&e, exe, false).unwrap();
+        assert_eq!(json_of(&path)["statusLine"]["command"], "new.sh");
+        assert!(e.store.settings().wrapped_status_line.is_empty());
     }
 
     #[test]
