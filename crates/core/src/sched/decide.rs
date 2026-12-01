@@ -18,7 +18,9 @@ use super::{SchedSettings, Status, Verdict, DENY_INEFFECTIVE_MODES};
 pub struct AgentState {
     pub status: Status,
     pub reason: String,
-    pub last_note: Option<String>,
+    /// What the last note was about (`{status}:{kind}[:{bucket}]`); a note
+    /// with the same key is not sent again.
+    pub last_note_key: Option<String>,
     pub cursor: Cursor,
     pub sub_tokens: u64,
     pub resumed_calls: u8,
@@ -201,7 +203,7 @@ fn decide_in(
         } else {
             st.status = Status::Running;
             st.reason.clear();
-            st.last_note = None;
+            st.last_note_key = None;
             st.resumed_calls = 0;
         }
         return Output::Silent;
@@ -226,14 +228,40 @@ fn decide_in(
     }
 }
 
-/// A note with the current text, unless it was the last one sent.
+/// The leading number of `s` (e.g. `312` in `312k tokens`).
+fn leading_number(s: &str) -> u64 {
+    let digits: String = s.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap_or(0)
+}
+
+/// What a note is about, `{status}:{kind}[:{bucket}]`: numbers that grow on
+/// every call (context size, quota use, window percent) are bucketed so the
+/// same warning is not repeated on each tool call.
+fn note_key(status: Status, reason: &str) -> String {
+    let st = status.as_str();
+    if let Some(rest) = reason.strip_prefix("context is ") {
+        // Once per 100k tokens crossed.
+        format!("{st}:context:{}", leading_number(rest) / 100)
+    } else if reason.starts_with("subagent used") {
+        format!("{st}:subagent_quota")
+    } else if reason.contains("of the 5-hour subscription window used") {
+        // Once per 10 percentage points.
+        format!("{st}:window:{}", leading_number(reason) / 10)
+    } else {
+        let mut key = format!("{st}:");
+        key.extend(reason.chars().filter(|c| !c.is_ascii_digit()));
+        key
+    }
+}
+
+/// A note with the current text, unless the last note had the same key.
 fn note_once(st: &mut AgentState) -> Output {
-    let t = text(st);
-    if st.last_note.as_deref() == Some(t.as_str()) {
+    let key = note_key(st.status, &st.reason);
+    if st.last_note_key.as_deref() == Some(key.as_str()) {
         return Output::Silent;
     }
-    st.last_note = Some(t.clone());
-    Output::Note(t)
+    st.last_note_key = Some(key);
+    Output::Note(text(st))
 }
 
 /// The hook's stdout for an output; `None` means print nothing. Never emits
@@ -259,6 +287,7 @@ pub fn output_json(event: &str, o: &Output) -> Option<String> {
 pub fn on_prompt(st: &mut AgentState) {
     st.status = Status::Resumed;
     st.reason.clear();
+    st.last_note_key = None;
     st.resumed_calls = 1;
 }
 
@@ -347,7 +376,7 @@ mod tests {
         // Back to running clears the memory: the same warning is new again.
         assert_eq!(main_call(&mut st, &bash("x"), &[], None), Output::Silent);
         assert_eq!(st.status, Status::Running);
-        assert_eq!(st.last_note, None);
+        assert_eq!(st.last_note_key, None);
         assert_eq!(
             main_call(&mut st, &bash("x"), &errs(3), None),
             Output::Note(w.into())
@@ -557,5 +586,117 @@ mod tests {
         assert_eq!((st.status, st.reason.as_str()), (Status::Stopped, "r"));
         std::fs::write(&p, "{garbage").unwrap();
         assert_eq!(load_state(&p), AgentState::default());
+    }
+
+    #[test]
+    fn main_context_note_not_repeated_within_bucket() {
+        let mut st = AgentState::default();
+        assert!(matches!(
+            main_call(&mut st, &bash("x"), &[], Some(300_500)),
+            Output::Note(_)
+        ));
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &[], Some(301_700)),
+            Output::Silent
+        );
+        assert_eq!(
+            main_call(&mut st, &bash("x"), &[], Some(400_100)),
+            Output::Note(
+                "agent-gc: warned — context is 400k tokens. Suggest /compact or a fresh session to the user.".into()
+            )
+        );
+    }
+
+    #[test]
+    fn subagent_soft_note_once() {
+        let mut st = AgentState::default();
+        let r = decide(
+            &mut st,
+            &bash("x"),
+            &[],
+            Some(170_000),
+            None,
+            true,
+            None,
+            &s(),
+        );
+        assert!(matches!(r, Output::Note(_)));
+        let r = decide(
+            &mut st,
+            &bash("x"),
+            &[],
+            Some(200_000),
+            None,
+            true,
+            None,
+            &s(),
+        );
+        assert_eq!(r, Output::Silent);
+    }
+
+    #[test]
+    fn window_and_detector_notes_keyed_not_by_number() {
+        let now = Utc::now();
+        let w = |p: f64| Window {
+            five_hour_pct: p,
+            resets_at: None,
+            captured_at: now,
+            seven_day_pct: None,
+        };
+        let mut st = AgentState::default();
+        let mut call = |p: f64| {
+            decide(
+                &mut st,
+                &bash("x"),
+                &[],
+                None,
+                Some(&w(p)),
+                false,
+                None,
+                &s(),
+            )
+        };
+        assert!(matches!(call(80.0), Output::Note(_)));
+        assert_eq!(call(85.0), Output::Silent);
+        assert!(matches!(call(90.0), Output::Note(_)));
+        // Detector: "same command 3" then "same command 4" share a key.
+        let mut st = AgentState::default();
+        let j = |n: usize| -> Vec<Record> {
+            (0..n)
+                .map(|_| Record {
+                    ts: Utc::now(),
+                    tool: "Bash".into(),
+                    cmd_fp: bash("make").cmd_fp,
+                    res_fp: 1,
+                    err: false,
+                    err_fp: None,
+                    edit: None,
+                })
+                .collect()
+        };
+        assert!(matches!(
+            main_call(&mut st, &bash("make"), &j(2), None),
+            Output::Note(_)
+        ));
+        assert_eq!(
+            main_call(&mut st, &bash("make"), &j(3), None),
+            Output::Silent
+        );
+    }
+
+    #[test]
+    fn on_prompt_clears_note_key() {
+        let mut st = AgentState::default();
+        assert!(matches!(
+            main_call(&mut st, &bash("x"), &[], Some(350_000)),
+            Output::Note(_)
+        ));
+        assert!(st.last_note_key.is_some());
+        on_prompt(&mut st);
+        assert_eq!(st.last_note_key, None);
+        assert!(matches!(
+            main_call(&mut st, &bash("x"), &[], Some(351_000)),
+            Output::Note(_)
+        ));
     }
 }
