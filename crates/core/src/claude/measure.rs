@@ -247,13 +247,21 @@ fn transcript_cwd(path: &Path) -> Option<PathBuf> {
 /// own `cwd` decides membership (by path components, so `/w/app-old` is not
 /// inside `/w/app`).
 pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
-    let prefix = encode_project_dir(repo);
+    // Claude Code shortens very long folder names and appends a hash, so only
+    // the first 180 characters are reliable; the transcript's cwd decides.
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let repo_real = canon(repo);
+    let prefixes: Vec<String> = [repo, repo_real.as_path()]
+        .iter()
+        .map(|p| encode_project_dir(p).chars().take(180).collect())
+        .collect();
     let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for project in projects.filter_map(|e| e.ok()) {
-        if !project.file_name().to_string_lossy().starts_with(&prefix) {
+        let name = project.file_name().to_string_lossy().to_string();
+        if !prefixes.iter().any(|p| name.starts_with(p.as_str())) {
             continue;
         }
         let Ok(files) = fs::read_dir(project.path()) else {
@@ -264,7 +272,7 @@ pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
         {
-            if !transcript_cwd(&path).is_some_and(|cwd| cwd.starts_with(repo)) {
+            if !transcript_cwd(&path).is_some_and(|cwd| canon(&cwd).starts_with(&repo_real)) {
                 continue;
             }
             let Ok(file) = fs::File::open(&path) else {
@@ -490,5 +498,63 @@ mod tests {
         assert_eq!(repo_headline(&ms, now), Some(102));
         let three = [m(1, 10, now), m(2, 30, now), m(3, 20, now), m(20, 999, now)];
         assert_eq!(repo_headline(&three, now), Some(20));
+    }
+
+    fn ids(ms: Vec<Measurement>) -> Vec<String> {
+        let mut v: Vec<String> = ms.into_iter().map(|m| m.session_id).collect();
+        v.sort();
+        v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_repo_matches_real_path_sessions_and_vice_versa() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(tmp.path()).unwrap().join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        let link = real.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let config = tmp.path().join("cfg");
+        let t = "2026-11-30T10:00:00Z";
+        let real_s = real.to_string_lossy().to_string();
+        let link_s = link.to_string_lossy().to_string();
+        write_session(
+            &config,
+            &encode_project_dir(&real),
+            "a.jsonl",
+            &real_s,
+            "viaReal",
+            t,
+        );
+        write_session(
+            &config,
+            &encode_project_dir(&link),
+            "b.jsonl",
+            &link_s,
+            "viaLink",
+            t,
+        );
+        assert_eq!(
+            ids(repo_measurements(&config, &link)),
+            ["viaLink", "viaReal"]
+        );
+        assert_eq!(
+            ids(repo_measurements(&config, &real)),
+            ["viaLink", "viaReal"]
+        );
+    }
+
+    #[test]
+    fn long_repo_paths_match_truncated_folder_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        let base = format!("/w/{}", "a".repeat(190));
+        let repo = format!("{base}/x");
+        let other = format!("{base}/y");
+        let folder = format!("{}-h4sh", &encode_project_dir(Path::new(&repo))[..180]);
+        let t = "2026-11-30T10:00:00Z";
+        write_session(c, &folder, "a.jsonl", &repo, "mine", t);
+        write_session(c, &folder, "b.jsonl", &other, "theirs", t);
+        assert_eq!(ids(repo_measurements(c, Path::new(&repo))), ["mine"]);
     }
 }
