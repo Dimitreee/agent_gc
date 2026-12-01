@@ -106,6 +106,24 @@ fn folder_cwds_key(config_dir: &Path) -> String {
     format!("project-cwds:{}", config_dir.display())
 }
 
+/// Does the machine source `id` load in sessions inside `repo`? An MCP
+/// server configured for one project folder (`mcp:<folder>:<name>`) loads
+/// only there: kept when the folder is the repository or inside it.
+fn loads_in(id: &str, repo: &Path) -> bool {
+    let Some(rest) = id.strip_prefix("mcp:") else {
+        return true;
+    };
+    if rest.starts_with("global:") {
+        return true;
+    }
+    let Some((folder, _)) = rest.rsplit_once(':') else {
+        return true;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let folder = Path::new(folder);
+    folder.starts_with(repo) || canon(folder).starts_with(canon(repo))
+}
+
 /// How a repo budget sizes the machine sources.
 enum Pass<'a> {
     /// Fully, reusing sources already computed (by installation id).
@@ -337,7 +355,13 @@ impl Engine {
                 };
                 let mut machine: Vec<Source> = all
                     .into_iter()
-                    .filter(|s| s.scope == Scope::Machine && s.enabled && s.id != "other")
+                    .filter(|s| {
+                        s.scope == Scope::Machine
+                            && s.enabled
+                            && s.id != "other"
+                            && s.tokens > 0
+                            && loads_in(&s.id, &repo)
+                    })
                     .collect();
                 machine.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
                 let heaviest_machine = machine
@@ -947,6 +971,63 @@ mod tests {
                 .join("y.jsonl"),
         );
         (home, repo, cfg, marker)
+    }
+
+    #[test]
+    fn project_servers_load_only_in_their_folder() {
+        let repo = Path::new("/w/app");
+        assert!(loads_in("mcp:global:x", repo));
+        assert!(loads_in("plugin:a@b", repo));
+        assert!(loads_in("instructions:CLAUDE.md", repo));
+        assert!(loads_in("mcp:/w/app:x", repo));
+        assert!(loads_in("mcp:/w/app/sub:x", repo));
+        assert!(!loads_in("mcp:/w/app-old:x", repo));
+        assert!(!loads_in("mcp:/w:x", repo));
+        assert!(!loads_in("mcp:/elsewhere:x", repo));
+    }
+
+    #[test]
+    fn heaviest_machine_skips_other_projects_servers_and_zeroes() {
+        use crate::claude::sources::fixture::fixture_path;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let cfg = home.join(".claude-a");
+        let proj = cfg
+            .join("projects")
+            .join(crate::claude::measure::encode_project_dir(&repo));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(12000)).unwrap();
+        let fake =
+            |arg: &str| serde_json::json!({"command": fixture_path("fake_mcp.sh"), "args": [arg]});
+        fs::write(
+            cfg.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {"remote": {"type": "http", "url": "https://x"}},
+                "projects": {
+                    "/elsewhere/other": {"mcpServers": {"theirs": fake("1")}},
+                    repo.join("sub").display().to_string(): {"mcpServers": {"ours": fake("2")}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let user = serde_json::json!({"type":"user","cwd":repo});
+        let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+            "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+            "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+        fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+        let r = engine(&home).repo_budget(&repo).unwrap();
+        let names: Vec<&str> = r.installs[0]
+            .heaviest_machine
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("ours")), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("theirs")), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("remote")), "{names:?}");
+        assert!(r.installs[0].heaviest_machine.iter().all(|(_, t)| *t > 0));
     }
 
     #[cfg(unix)]
