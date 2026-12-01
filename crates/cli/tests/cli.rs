@@ -169,3 +169,100 @@ fn notice_hook_survives_a_closed_stdout() {
         .unwrap();
     assert!(status.success(), "{status:?}");
 }
+
+/// A throwaway HOME holding one repo with a CLAUDE.md and one measured
+/// session (start cost 9000 tokens) under `~/.claude`.
+fn repo_fixture(budget: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let repo = root.join("app");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+    if let Some(b) = budget {
+        fs::write(repo.join(".agent-gc.toml"), b).unwrap();
+    }
+    let enc: String = repo
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let proj = root.join(".claude/projects").join(enc);
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(root.join(".claude/CLAUDE.md"), "m".repeat(12000)).unwrap();
+    let user = serde_json::json!({"type":"user","cwd":repo});
+    let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+        "sessionId":"s1","timestamp":agent_gc_core::chrono::Utc::now().to_rfc3339(),
+        "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+    fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+    (home, repo)
+}
+
+fn run_in(home: &std::path::Path, cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.join("tmp"))
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn budget_repo_prints_breakdown_and_exits_zero_when_over() {
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let out = run_in(home.path(), &repo.join("src"), &["budget", "repo"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains(&repo.display().to_string()), "{text}");
+    assert!(text.contains("5k"), "budget shown: {text}");
+    assert!(text.contains("9k"), "measured shown: {text}");
+    assert!(text.contains("repo budget: 9k of 5k"), "{text}");
+    assert!(text.contains("CLAUDE.md"), "repo sources listed: {text}");
+}
+
+#[test]
+fn budget_repo_without_a_file_still_shows_the_breakdown() {
+    let (home, repo) = repo_fixture(None);
+    let out = run_in(home.path(), &repo, &["budget", "repo"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("no budget file"), "{text}");
+    assert!(text.contains("9k"), "{text}");
+    assert!(!text.contains("repo budget:"), "{text}");
+}
+
+#[test]
+fn budget_repo_outside_git() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run_in(home.path(), home.path(), &["budget", "repo"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not inside a git repository"));
+}
+
+#[test]
+fn scan_shows_repo_budget_line_only_with_budget_file() {
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let text = String::from_utf8_lossy(&run_in(home.path(), &repo, &["scan"]).stdout).to_string();
+    assert!(text.contains("repo budget: 9k of 5k"), "{text}");
+
+    let (home, repo) = repo_fixture(None);
+    let text = String::from_utf8_lossy(&run_in(home.path(), &repo, &["scan"]).stdout).to_string();
+    assert!(!text.contains("repo budget"), "{text}");
+
+    let (home, repo) = repo_fixture(Some("[budget\nmax_start_tokens = "));
+    let text = String::from_utf8_lossy(&run_in(home.path(), &repo, &["scan"]).stdout).to_string();
+    assert!(text.contains("repo budget file unreadable: "), "{text}");
+
+    // --json output stays pure JSON even inside a budgeted repo
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let out = run_in(home.path(), &repo, &["scan", "--json"]);
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+}

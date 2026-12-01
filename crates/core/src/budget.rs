@@ -77,11 +77,13 @@ fn k(tokens: u32) -> u32 {
     ((tokens as u64 + 500) / 1000) as u32
 }
 
-/// `repo budget: 52k of 40k (repo 11k, yours 41k: meshy 16k, claude-mem 7k)`
-pub fn budget_line(b: &RepoInstallBudget, budget: u32) -> String {
+/// `repo budget: 52k of 40k (repo 11k, yours 41k: meshy 16k, claude-mem 7k)`;
+/// `None` for an installation with no measurement (nothing true to say).
+pub fn budget_line(b: &RepoInstallBudget, budget: u32) -> Option<String> {
+    let measured = b.measured?;
     let mut s = format!(
         "repo budget: {}k of {}k (repo {}k",
-        k(b.measured.unwrap_or(0)),
+        k(measured),
         k(budget),
         k(b.repo_part)
     );
@@ -97,7 +99,7 @@ pub fn budget_line(b: &RepoInstallBudget, budget: u32) -> String {
         }
     }
     s.push(')');
-    s
+    Some(s)
 }
 
 #[cfg(test)]
@@ -163,13 +165,14 @@ mod tests {
             vec![("meshy".into(), 15_600), ("claude-mem".into(), 6_500)],
         );
         assert_eq!(
-            budget_line(&b, 40_000),
-            "repo budget: 52k of 40k (repo 11k, yours 41k: meshy 16k, claude-mem 7k)"
+            budget_line(&b, 40_000).as_deref(),
+            Some("repo budget: 52k of 40k (repo 11k, yours 41k: meshy 16k, claude-mem 7k)")
         );
         let b = ib(Some(52_300), vec![]);
         assert_eq!(
-            budget_line(&b, 40_000),
-            "repo budget: 52k of 40k (repo 11k, yours 41k)"
+            budget_line(&b, 40_000).as_deref(),
+            Some("repo budget: 52k of 40k (repo 11k, yours 41k)")
         );
+        assert_eq!(budget_line(&ib(None, vec![]), 40_000), None);
     }
 }

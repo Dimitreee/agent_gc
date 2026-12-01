@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc notify on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc budget repo [path] | agent-gc notify on|off";
 
 use anyhow::Context as _;
 
@@ -75,6 +75,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 println!();
             }
+            print_repo_budget_lines(&engine);
             print_garbage(&report.garbage);
             if let Some(line) = switch_off_consent_line(&report) {
                 println!("{line}");
@@ -192,6 +193,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             engine.set_enabled(install, source, on)?;
             println!("{source} is {state} in {install}; takes effect in new sessions");
+            Ok(())
+        }
+        Some("budget") if args.get(1).map(String::as_str) == Some("repo") => {
+            anyhow::ensure!(args.len() <= 3, USAGE);
+            let path = match args.get(2) {
+                Some(p) => std::path::PathBuf::from(p),
+                None => std::env::current_dir()?,
+            };
+            print_repo_budget(&engine, &path);
             Ok(())
         }
         Some("budget") => {
@@ -398,6 +408,79 @@ fn garbage_line(g: &GarbageItem) -> String {
         format!("  {ask}switch off · {}", g.label)
     } else {
         format!("  {ask}{}  {}", bytes(g.bytes), g.label)
+    }
+}
+
+/// The scan's repo-budget lines: nothing unless the current directory is in a
+/// repository with a budget file (a missing file costs one file read).
+fn print_repo_budget_lines(engine: &Engine) {
+    use agent_gc_core::budget::{budget_line, read_budget, repo_root, BudgetFile};
+    let Some(repo) = std::env::current_dir().ok().and_then(|d| repo_root(&d)) else {
+        return;
+    };
+    match read_budget(&repo) {
+        BudgetFile::Missing => {}
+        BudgetFile::Bad(why) => println!("repo budget file unreadable: {why}"),
+        BudgetFile::Budget(limit) => {
+            if let Some(rb) = engine.repo_budget(&repo) {
+                for line in rb.installs.iter().filter_map(|i| budget_line(i, limit)) {
+                    println!("{line}");
+                }
+            }
+        }
+    }
+}
+
+/// `agent-gc budget repo [path]`: the full breakdown, with or without a file.
+fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
+    use agent_gc_core::budget::{budget_line, BudgetFile};
+    let Some(rb) = engine.repo_budget(path) else {
+        println!("not inside a git repository");
+        return;
+    };
+    println!("{}", rb.repo.display());
+    let limit = match &rb.budget {
+        BudgetFile::Budget(n) => {
+            println!("budget: {} tokens", tokens(*n));
+            Some(*n)
+        }
+        BudgetFile::Missing => {
+            println!("no budget file (.agent-gc.toml with [budget] max_start_tokens)");
+            None
+        }
+        BudgetFile::Bad(why) => {
+            println!("budget file unreadable: {why}");
+            None
+        }
+    };
+    for i in &rb.installs {
+        println!();
+        match i.measured {
+            None => println!(
+                "{} — no sessions in this repository in the last 7 days",
+                i.label
+            ),
+            Some(m) => {
+                println!("{} — {} tokens at session start", i.label, tokens(m));
+                if let Some(line) = limit.and_then(|l| budget_line(i, l)) {
+                    println!("  {line}");
+                }
+                println!("  repo part:    {}", tokens(i.repo_part));
+                if let Some(y) = i.machine_part {
+                    println!("  machine part: {}", tokens(y));
+                }
+                for (name, t) in &i.heaviest_machine {
+                    println!("    {:>6}  {name}", tokens(*t));
+                }
+            }
+        }
+    }
+    println!();
+    println!("repo sources, heaviest first:");
+    let mut sources: Vec<_> = rb.repo_sources.iter().collect();
+    sources.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
+    for s in sources {
+        println!("  ≈{:>6}  {}", tokens(s.tokens), s.name);
     }
 }
 
