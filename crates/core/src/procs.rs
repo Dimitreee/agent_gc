@@ -235,17 +235,17 @@ pub fn runs_hook(config: &str, process: &str, home: &Path) -> bool {
         [sh, flag, rest @ ..]
             if *flag == "-c"
                 && !rest.is_empty()
-                && Path::new(sh)
-                    .file_name()
-                    .is_some_and(|n| matches!(n.to_str(), Some("sh" | "bash" | "zsh" | "dash"))) =>
+                && Path::new(sh).file_name().is_some_and(|n| {
+                    matches!(n.to_str(), Some("sh" | "bash" | "zsh" | "dash"))
+                }) =>
         {
             Some(rest.join(" "))
         }
         _ => None,
     };
-    forms.iter().any(|f| {
-        same_command(f, process) || shell_arg.as_deref().is_some_and(|a| a == norm(f))
-    })
+    forms
+        .iter()
+        .any(|f| same_command(f, process) || shell_arg.as_deref().is_some_and(|a| a == norm(f)))
 }
 
 /// `family:package args` for a command run through a package launcher.

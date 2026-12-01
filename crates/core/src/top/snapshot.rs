@@ -13,7 +13,7 @@ use super::limits::{
     AccountLimits, Share, Snapshot,
 };
 use super::sessions::{read_sessions, LiveSession};
-use super::stall::{diagnose_with, IdleTracker, Stall};
+use super::stall::{diagnose_with, Configured, IdleTracker, Stall};
 use super::subagents::{parent_of, read_subagents};
 use super::transcript::{count_compactions_until, PendingTool, TranscriptReader, TranscriptStats};
 use crate::model::{AgentKind, Installation};
@@ -348,21 +348,15 @@ impl Top {
             .collect();
         let all: Vec<&ProcInfo> = kids.iter().flatten().copied().collect();
         self.idle.observe(&all, now);
+        let cfg = Configured {
+            hook_cmds: i.hook_cmds,
+            mcp_cmds: i.mcp_cmds,
+            home: i.home,
+        };
         let stalls: Vec<Option<Stall>> = rows
             .iter()
             .zip(&kids)
-            .map(|(r, k)| {
-                diagnose_with(
-                    r,
-                    k,
-                    i.hook_cmds,
-                    i.mcp_cmds,
-                    i.home,
-                    i.stall_after,
-                    now,
-                    &self.idle,
-                )
-            })
+            .map(|(r, k)| diagnose_with(r, k, &cfg, i.stall_after, now, &self.idle))
             .collect();
         for (r, s) in rows.iter_mut().zip(stalls) {
             r.stall = s;

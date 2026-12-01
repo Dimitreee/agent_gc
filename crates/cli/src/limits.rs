@@ -135,8 +135,8 @@ fn read_settings(path: &Path) -> anyhow::Result<Value> {
     }
 }
 
-type EditFn<'a> = dyn Fn(&Path, &Path, &dyn Fn(&mut Value) -> anyhow::Result<()>) -> anyhow::Result<()>
-    + 'a;
+type EditFn<'a> =
+    dyn Fn(&Path, &Path, &dyn Fn(&mut Value) -> anyhow::Result<()>) -> anyhow::Result<()> + 'a;
 
 /// Install (or remove) our status line in every Claude installation.
 /// Returns how many installations were changed.
@@ -596,7 +596,9 @@ mod tests {
         let (_d, e, path) = setup(Some(USER));
         set_limits(&e, Path::new(EXE), true, None).unwrap();
         assert_eq!(json_of(&path)["statusLine"]["padding"], 1);
-        assert!(is_ours(json_of(&path)["statusLine"]["command"].as_str().unwrap()));
+        assert!(is_ours(
+            json_of(&path)["statusLine"]["command"].as_str().unwrap()
+        ));
         // No padding without one to keep.
         let (_d, e, path) = setup(Some("{}"));
         set_limits(&e, Path::new(EXE), true, None).unwrap();
@@ -645,7 +647,9 @@ mod tests {
             })
         };
         set_limits_with(&e, Path::new(EXE), true, None, &edit).unwrap();
-        assert!(is_ours(json_of(&path)["statusLine"]["command"].as_str().unwrap()));
+        assert!(is_ours(
+            json_of(&path)["statusLine"]["command"].as_str().unwrap()
+        ));
     }
 
     #[test]

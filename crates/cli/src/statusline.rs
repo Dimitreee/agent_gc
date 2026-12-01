@@ -260,7 +260,9 @@ mod tests {
         .into_bytes()
     }
     fn in_session(sid: &str) -> Vec<u8> {
-        serde_json::json!({"session_id": sid}).to_string().into_bytes()
+        serde_json::json!({"session_id": sid})
+            .to_string()
+            .into_bytes()
     }
     fn none(_: &str, _: &[u8]) -> Wrapped {
         Wrapped::Failed
@@ -406,7 +408,10 @@ mod tests {
     fn timeout_reuses_last_good_line_of_same_session() {
         let d = tempfile::tempdir().unwrap();
         r(&in_session("s1"), Some("x"), d.path(), &ok);
-        assert_eq!(r(&in_session("s1"), Some("x"), d.path(), &timeout), "main ok");
+        assert_eq!(
+            r(&in_session("s1"), Some("x"), d.path(), &timeout),
+            "main ok"
+        );
     }
 
     #[test]
@@ -503,7 +508,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let run = |c: &str, i: &[u8]| run_wrapped(c, i, Duration::from_secs(5));
         assert_eq!(
-            r(&input(42.0, 18.0), Some("echo \"user line\"; exit 1"), d.path(), &run),
+            r(
+                &input(42.0, 18.0),
+                Some("echo \"user line\"; exit 1"),
+                d.path(),
+                &run
+            ),
             "user line \u{b7} 5h 42% \u{b7} 7d 18%"
         );
     }

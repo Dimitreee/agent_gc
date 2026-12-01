@@ -92,16 +92,21 @@ pub fn diagnose(
     threshold: Duration,
     now: DateTime<Utc>,
 ) -> Option<Stall> {
-    diagnose_with(
-        row,
-        children,
+    let cfg = Configured {
         hook_cmds,
         mcp_cmds,
         home,
-        threshold,
-        now,
-        &IdleTracker::default(),
-    )
+    };
+    diagnose_with(row, children, &cfg, threshold, now, &IdleTracker::default())
+}
+
+/// What the user configured, for recognising hook and MCP processes.
+pub struct Configured<'a> {
+    pub hook_cmds: &'a [String],
+    /// (server name, command line)
+    pub mcp_cmds: &'a [(String, String)],
+    /// For a leading `~` in hook commands.
+    pub home: &'a Path,
 }
 
 fn secs_between(later: DateTime<Utc>, earlier: DateTime<Utc>) -> u64 {
@@ -118,13 +123,16 @@ fn flatten<'a>(rows: &'a [AgentRow], out: &mut Vec<&'a AgentRow>) {
 pub fn diagnose_with(
     row: &SessionRow,
     children: &[&ProcInfo],
-    hook_cmds: &[String],
-    mcp_cmds: &[(String, String)],
-    home: &Path,
+    cfg: &Configured,
     threshold: Duration,
     now: DateTime<Utc>,
     idle: &IdleTracker,
 ) -> Option<Stall> {
+    let Configured {
+        hook_cmds,
+        mcp_cmds,
+        home,
+    } = *cfg;
     if row.status.as_deref() != Some("busy") {
         return None;
     }
@@ -177,7 +185,8 @@ pub fn diagnose_with(
         None => true,
         Some(t) => {
             t.name.starts_with(&format!("mcp__{name}__"))
-                || t.name.starts_with(&format!("mcp__{}__", mcp_tool_prefix(name)))
+                || t.name
+                    .starts_with(&format!("mcp__{}__", mcp_tool_prefix(name)))
         }
     };
     let busy = |p: &&&ProcInfo| p.cpu.is_some_and(|c| c > 1.0);
@@ -232,17 +241,17 @@ pub fn diagnose_with(
         let mut cur = Some(p);
         let mut hops = 0;
         while let Some(q) = cur {
-            if mcp_cmds.iter().any(|(_, c)| same_command(c, &q.proc.cmdline)) {
+            if mcp_cmds
+                .iter()
+                .any(|(_, c)| same_command(c, &q.proc.cmdline))
+            {
                 return true;
             }
             hops += 1;
             if hops > 64 {
                 break;
             }
-            cur = children
-                .iter()
-                .find(|x| x.proc.pid == q.proc.ppid)
-                .copied();
+            cur = children.iter().find(|x| x.proc.pid == q.proc.ppid).copied();
         }
         false
     };
@@ -372,6 +381,14 @@ mod tests {
     use std::path::PathBuf;
 
     const TH: Duration = Duration::from_secs(120);
+
+    fn none() -> Configured<'static> {
+        Configured {
+            hook_cmds: &[],
+            mcp_cmds: &[],
+            home: Path::new("/h"),
+        }
+    }
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap()
@@ -536,7 +553,11 @@ mod tests {
         let mcps = vec![("my docs".to_string(), "node /m/server.js".to_string())];
         let d = |r: &SessionRow| diagnose(r, &refs, &[], &mcps, Path::new("/h"), TH, now());
         let bash = row("busy", 300, Some(tool("Bash", "cargo test", 290)));
-        assert!(matches!(d(&bash), Some(Stall::Tool { .. })), "{:?}", d(&bash));
+        assert!(
+            matches!(d(&bash), Some(Stall::Tool { .. })),
+            "{:?}",
+            d(&bash)
+        );
         let other = row("busy", 300, Some(tool("mcp__github__search", "", 290)));
         assert!(matches!(d(&other), Some(Stall::Tool { .. })));
         let own = row("busy", 300, Some(tool("mcp__my_docs__search", "", 290)));
@@ -558,7 +579,13 @@ mod tests {
     #[test]
     fn hook_run_through_a_shell_is_recognised() {
         let r = row("busy", 300, None);
-        let kids = [child(1, "sh", "/bin/sh -c ~/bin/hook.sh --x", 100, Some(20.0))];
+        let kids = [child(
+            1,
+            "sh",
+            "/bin/sh -c ~/bin/hook.sh --x",
+            100,
+            Some(20.0),
+        )];
         let refs: Vec<&ProcInfo> = kids.iter().collect();
         let hooks = vec!["~/bin/hook.sh --x".to_string()];
         assert_eq!(
@@ -568,7 +595,13 @@ mod tests {
             })
         );
         // The script itself, with the `~` expanded by the shell.
-        let kids = [child(2, "bash", "/Users/me/bin/hook.sh --x", 100, Some(20.0))];
+        let kids = [child(
+            2,
+            "bash",
+            "/Users/me/bin/hook.sh --x",
+            100,
+            Some(20.0),
+        )];
         let refs: Vec<&ProcInfo> = kids.iter().collect();
         assert!(matches!(
             diagnose(&r, &refs, &hooks, &[], Path::new("/Users/me"), TH, now()),
@@ -674,7 +707,7 @@ mod tests {
         idle.observe(&refs, now() - Dur::seconds(61));
         idle.observe(&refs, now() - Dur::seconds(30));
         idle.observe(&refs, now());
-        let got = diagnose_with(&r, &refs, &[], &[], Path::new("/h"), TH, now(), &idle);
+        let got = diagnose_with(&r, &refs, &none(), TH, now(), &idle);
         let Some(Stall::Tool { child: Some(c), .. }) = got else {
             panic!()
         };
@@ -684,7 +717,7 @@ mod tests {
         idle.observe(&refs, now() - Dur::seconds(30));
         idle.observe(&refs, now());
         let Some(Stall::Tool { child: Some(c), .. }) =
-            diagnose_with(&r, &refs, &[], &[], Path::new("/h"), TH, now(), &idle)
+            diagnose_with(&r, &refs, &none(), TH, now(), &idle)
         else {
             panic!()
         };
@@ -710,7 +743,7 @@ mod tests {
         let mut idle = IdleTracker::default();
         let refs: Vec<&ProcInfo> = kids.iter().collect();
         idle.observe(&refs, now() - Dur::seconds(200));
-        match diagnose_with(&r, &refs, &[], &[], Path::new("/h"), TH, now(), &idle) {
+        match diagnose_with(&r, &refs, &none(), TH, now(), &idle) {
             Some(Stall::Tool { child, .. }) => assert_eq!(child, None),
             other => panic!("{other:?}"),
         }
