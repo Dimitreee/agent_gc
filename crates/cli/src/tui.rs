@@ -1,0 +1,556 @@
+//! `agent-gc` with no arguments: the token budget screen in the terminal.
+
+use agent_gc_core::engine::Report;
+use agent_gc_core::{Flag, Source};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::Frame;
+
+/// What the screen asks the engine to do after a key press.
+#[derive(Debug, PartialEq)]
+pub enum Action {
+    None,
+    Quit,
+    Rescan,
+    Toggle {
+        install_id: String,
+        source_id: String,
+        on: bool,
+    },
+    /// Clean what is safe; `confirm` is set when the user agreed to automatic cleaning.
+    Clean {
+        confirm: bool,
+    },
+}
+
+pub struct Screen {
+    pub report: Report,
+    pub install: usize,
+    pub cursor: usize,
+    /// Waiting for y/n before the first cleaning.
+    pub asking: bool,
+    pub status: String,
+}
+
+impl Screen {
+    pub fn new(report: Report) -> Screen {
+        Screen {
+            report,
+            install: 0,
+            cursor: 0,
+            asking: false,
+            status: String::new(),
+        }
+    }
+
+    pub fn sources(&self) -> &[Source] {
+        self.report
+            .installs
+            .get(self.install)
+            .map(|i| i.sources.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.asking {
+            self.asking = false;
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    Action::Clean { confirm: true }
+                }
+                _ => {
+                    self.status = "Nothing cleaned".into();
+                    Action::None
+                }
+            };
+        }
+        let last = self.sources().len().saturating_sub(1);
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => Action::Quit,
+            KeyCode::Char('r') => Action::Rescan,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.cursor = (self.cursor + 1).min(last);
+                Action::None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.cursor = self.cursor.saturating_sub(1);
+                Action::None
+            }
+            KeyCode::Home | KeyCode::Char('g') => {
+                self.cursor = 0;
+                Action::None
+            }
+            KeyCode::End | KeyCode::Char('G') => {
+                self.cursor = last;
+                Action::None
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let n = self.report.installs.len().max(1);
+                self.install = if key.code == KeyCode::Tab {
+                    (self.install + 1) % n
+                } else {
+                    (self.install + n - 1) % n
+                };
+                self.cursor = 0;
+                Action::None
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                let Some(inst) = self.report.installs.get(self.install) else {
+                    return Action::None;
+                };
+                match inst.sources.get(self.cursor) {
+                    Some(src) if src.toggleable => Action::Toggle {
+                        install_id: inst.install.id.clone(),
+                        source_id: src.id.clone(),
+                        on: !src.enabled,
+                    },
+                    _ => Action::None,
+                }
+            }
+            KeyCode::Char('c') => {
+                if self.report.auto_clean_confirmed {
+                    Action::Clean { confirm: false }
+                } else {
+                    self.asking = true;
+                    Action::None
+                }
+            }
+            _ => Action::None,
+        }
+    }
+
+    /// Keep install and cursor in range after a rescan.
+    pub fn replace(&mut self, report: Report) {
+        self.report = report;
+        self.install = self
+            .install
+            .min(self.report.installs.len().saturating_sub(1));
+        self.cursor = self.cursor.min(self.sources().len().saturating_sub(1));
+    }
+}
+
+pub fn draw(f: &mut Frame, s: &Screen) {
+    let [head, list, foot] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(3),
+        Constraint::Length(3),
+    ])
+    .areas(f.area());
+    let dim = Style::new().add_modifier(Modifier::DIM);
+
+    let mut header = vec![];
+    match s.report.installs.get(s.install) {
+        Some(i) => {
+            let mut title = vec![Span::styled(
+                format!("Claude · {}", i.install.label),
+                Style::new().add_modifier(Modifier::BOLD),
+            )];
+            if s.report.installs.len() > 1 {
+                title.push(Span::styled(
+                    format!("  ({}/{})", s.install + 1, s.report.installs.len()),
+                    dim,
+                ));
+            }
+            header.push(Line::from(title));
+            header.push(match i.headline {
+                Some(t) => Line::from(vec![
+                    Span::styled(crate::tokens(t), Style::new().add_modifier(Modifier::BOLD)),
+                    Span::raw(" tokens at session start"),
+                ]),
+                None => Line::styled("Start a Claude session to measure", dim),
+            });
+            if let Some(w) = i.week_ago {
+                header.push(Line::styled(
+                    format!("was {} a week ago", crate::tokens(w)),
+                    dim,
+                ));
+            }
+        }
+        None => header.push(Line::raw("No coding agent found")),
+    }
+    f.render_widget(Paragraph::new(header), head);
+
+    let items: Vec<ListItem> = s
+        .sources()
+        .iter()
+        .map(|src| {
+            let mark = if !src.toggleable {
+                "   "
+            } else if src.enabled {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let name = if src.id == "other" {
+                "system & other"
+            } else {
+                src.name.as_str()
+            };
+            let notes = src
+                .flags
+                .iter()
+                .map(flag_text)
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let style = if src.enabled { Style::new() } else { dim };
+            let warn = src
+                .flags
+                .iter()
+                .any(|f| !matches!(f, Flag::Unused { .. } | Flag::Remote));
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{mark} {name:<32.32} "), style),
+                Span::styled(
+                    format!("{:>6}  ", format!("≈{}", crate::tokens(src.tokens))),
+                    dim,
+                ),
+                Span::styled(
+                    notes,
+                    if warn {
+                        Style::new().fg(Color::Yellow)
+                    } else {
+                        dim
+                    },
+                ),
+            ]))
+        })
+        .collect();
+    let mut state =
+        ListState::default().with_selected((!s.sources().is_empty()).then_some(s.cursor));
+    f.render_stateful_widget(
+        List::new(items)
+            .highlight_symbol("> ")
+            .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
+        list,
+        &mut state,
+    );
+
+    let auto: Vec<_> = s.report.garbage.iter().filter(|g| g.auto).collect();
+    let auto_bytes: u64 = auto.iter().map(|g| g.bytes).sum();
+    let c = &s.report.cleaned_today;
+    let line1 = if s.asking {
+        Line::styled(
+            "Clean automatically from now on? y/n",
+            Style::new().fg(Color::Yellow),
+        )
+    } else if !s.status.is_empty() {
+        Line::raw(s.status.clone())
+    } else if !s.report.auto_clean_confirmed {
+        Line::raw(format!(
+            "Can clean {}, {} items",
+            crate::bytes(auto_bytes),
+            auto.len()
+        ))
+    } else if c.bytes > 0 || c.processes > 0 || c.worktrees > 0 {
+        Line::raw(format!(
+            "Cleaned today: {}, {} processes, {} worktrees",
+            crate::bytes(c.bytes),
+            c.processes,
+            c.worktrees
+        ))
+    } else {
+        Line::styled("Nothing to clean today", dim)
+    };
+    let help = Line::styled(
+        "↑↓ move  space on/off  tab install  c clean  r rescan  q quit",
+        dim,
+    );
+    f.render_widget(Paragraph::new(vec![Line::raw(""), line1, help]), foot);
+}
+
+/// Run the screen until the user quits. Scans happen on the calling thread;
+/// the screen says so while they run.
+pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
+    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+    let mut terminal = ratatui::init();
+    let result = (|| -> anyhow::Result<()> {
+        terminal.draw(|f| f.render_widget(Paragraph::new("Scanning…"), f.area()))?;
+        let mut screen = Screen::new(engine.scan());
+        loop {
+            terminal.draw(|f| draw(f, &screen))?;
+            let Event::Key(key) = event::read()? else {
+                continue;
+            };
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            let action = screen.on_key(key);
+            let busy = |screen: &mut Screen,
+                        msg: &str,
+                        terminal: &mut ratatui::DefaultTerminal|
+             -> anyhow::Result<()> {
+                screen.status = msg.to_string();
+                terminal.draw(|f| draw(f, screen))?;
+                Ok(())
+            };
+            match action {
+                Action::None => {}
+                Action::Quit => return Ok(()),
+                Action::Rescan => {
+                    busy(&mut screen, "Scanning…", &mut terminal)?;
+                    screen.replace(engine.scan());
+                    screen.status.clear();
+                }
+                Action::Toggle {
+                    install_id,
+                    source_id,
+                    on,
+                } => {
+                    busy(&mut screen, "Saving…", &mut terminal)?;
+                    let msg = match engine.set_enabled(&install_id, &source_id, on) {
+                        Ok(()) => format!(
+                            "{} {} — takes effect in new sessions",
+                            source_id,
+                            if on { "on" } else { "off" }
+                        ),
+                        Err(e) => format!("Could not switch {source_id}: {e:#}"),
+                    };
+                    screen.replace(engine.scan());
+                    screen.status = msg;
+                }
+                Action::Clean { confirm } => {
+                    busy(&mut screen, "Cleaning…", &mut terminal)?;
+                    let result = if confirm {
+                        engine.confirm_auto_clean()
+                    } else {
+                        engine.clean_auto()
+                    };
+                    let msg = match result {
+                        Ok(s) if s.errors.is_empty() => format!(
+                            "Cleaned {}, {} processes, {} worktrees",
+                            crate::bytes(s.bytes),
+                            s.processes,
+                            s.worktrees
+                        ),
+                        Ok(s) => format!(
+                            "Cleaned {}; skipped {}: {}",
+                            crate::bytes(s.bytes),
+                            s.errors.len(),
+                            s.errors[0]
+                        ),
+                        Err(e) => format!("Cleaning failed: {e:#}"),
+                    };
+                    screen.replace(engine.scan());
+                    screen.status = msg;
+                }
+            }
+        }
+    })();
+    ratatui::restore();
+    result
+}
+
+pub fn flag_text(f: &Flag) -> String {
+    match f {
+        Flag::Duplicate => "duplicate".into(),
+        Flag::NotConnecting => "not connecting".into(),
+        Flag::Unused { days } => format!("unused {days} days"),
+        Flag::LoadedWhileDisabled => "loaded while disabled".into(),
+        Flag::Remote => "remote".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_gc_core::engine::{CleanedSummary, InstallReport};
+    use agent_gc_core::{AgentKind, GarbageItem, GarbageKind, Installation, SourceKind};
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    fn src(id: &str, tokens: u32, enabled: bool, toggleable: bool) -> Source {
+        Source {
+            id: id.into(),
+            kind: SourceKind::Plugin,
+            name: id.into(),
+            tokens,
+            approx: true,
+            enabled,
+            toggleable,
+            flags: vec![],
+        }
+    }
+
+    fn inst(label: &str, sources: Vec<Source>) -> InstallReport {
+        InstallReport {
+            install: Installation {
+                agent: AgentKind::Claude,
+                id: format!("claude:{label}"),
+                config_dir: label.into(),
+                label: label.into(),
+            },
+            headline: Some(55000),
+            week_ago: Some(61000),
+            trend: vec![],
+            sources,
+        }
+    }
+
+    fn report(confirmed: bool) -> Report {
+        Report {
+            installs: vec![
+                inst(
+                    "~/.claude-personal",
+                    vec![
+                        src("meshy", 14000, true, true),
+                        src("ccg", 10000, false, true),
+                        src("other", 5000, true, false),
+                    ],
+                ),
+                inst("~/.claude", vec![src("serena", 3000, true, true)]),
+            ],
+            garbage: vec![GarbageItem {
+                kind: GarbageKind::TmpDir,
+                id: "/tmp/x".into(),
+                label: "x".into(),
+                bytes: 6_700_000,
+                auto: true,
+            }],
+            cleaned_today: CleanedSummary::default(),
+            auto_clean_confirmed: confirmed,
+        }
+    }
+
+    fn key(c: KeyCode) -> KeyEvent {
+        KeyEvent::new(c, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn space_toggles_the_selected_source() {
+        let mut s = Screen::new(report(true));
+        assert_eq!(
+            s.on_key(key(KeyCode::Char(' '))),
+            Action::Toggle {
+                install_id: "claude:~/.claude-personal".into(),
+                source_id: "meshy".into(),
+                on: false
+            }
+        );
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(
+            s.on_key(key(KeyCode::Char(' '))),
+            Action::Toggle {
+                install_id: "claude:~/.claude-personal".into(),
+                source_id: "ccg".into(),
+                on: true
+            }
+        );
+    }
+
+    #[test]
+    fn fixed_rows_cannot_be_toggled() {
+        let mut s = Screen::new(report(true));
+        s.on_key(key(KeyCode::End));
+        assert_eq!(s.cursor, 2);
+        assert_eq!(s.on_key(key(KeyCode::Char(' '))), Action::None);
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.cursor, 2, "cursor stays on the last row");
+        s.on_key(key(KeyCode::Up));
+        s.on_key(key(KeyCode::Char('k')));
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.cursor, 0);
+    }
+
+    #[test]
+    fn tab_switches_install_and_resets_cursor() {
+        let mut s = Screen::new(report(true));
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Tab));
+        assert_eq!((s.install, s.cursor), (1, 0));
+        assert_eq!(s.sources()[0].id, "serena");
+        s.on_key(key(KeyCode::Tab));
+        assert_eq!(s.install, 0);
+    }
+
+    #[test]
+    fn first_clean_asks_before_acting() {
+        let mut s = Screen::new(report(false));
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), Action::None);
+        assert!(s.asking);
+        assert_eq!(s.on_key(key(KeyCode::Char('n'))), Action::None);
+        assert!(!s.asking);
+        s.on_key(key(KeyCode::Char('c')));
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('y'))),
+            Action::Clean { confirm: true }
+        );
+
+        let mut s = Screen::new(report(true));
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('c'))),
+            Action::Clean { confirm: false }
+        );
+    }
+
+    #[test]
+    fn quit_and_rescan_keys() {
+        let mut s = Screen::new(report(true));
+        assert_eq!(s.on_key(key(KeyCode::Char('r'))), Action::Rescan);
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), Action::Quit);
+        assert_eq!(s.on_key(key(KeyCode::Esc)), Action::Quit);
+    }
+
+    #[test]
+    fn replace_keeps_cursor_in_range() {
+        let mut s = Screen::new(report(true));
+        s.on_key(key(KeyCode::End));
+        let mut smaller = report(true);
+        smaller.installs[0].sources.truncate(1);
+        s.replace(smaller);
+        assert_eq!(s.cursor, 0);
+    }
+
+    fn screen_text(s: &Screen) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(72, 16)).unwrap();
+        term.draw(|f| draw(f, s)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_shows_headline_rows_and_help() {
+        let text = screen_text(&Screen::new(report(false)));
+        for want in [
+            "Claude · ~/.claude-personal",
+            "55k tokens at session start",
+            "was 61k a week ago",
+            "[x] meshy",
+            "[ ] ccg",
+            "≈14k",
+            "Can clean 6.7 MB, 1 items",
+            "q quit",
+            "tab install",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in\n{text}");
+        }
+    }
+
+    #[test]
+    fn render_shows_confirmation_question() {
+        let mut s = Screen::new(report(false));
+        s.on_key(key(KeyCode::Char('c')));
+        assert!(screen_text(&s).contains("Clean automatically from now on? y/n"));
+    }
+
+    #[test]
+    fn empty_report_does_not_panic() {
+        let mut s = Screen::new(Report {
+            installs: vec![],
+            garbage: vec![],
+            cleaned_today: CleanedSummary::default(),
+            auto_clean_confirmed: false,
+        });
+        assert!(s.sources().is_empty());
+        assert_eq!(s.on_key(key(KeyCode::Char(' '))), Action::None);
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Tab));
+    }
+}

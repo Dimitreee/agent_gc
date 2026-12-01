@@ -1,11 +1,13 @@
 //! `agent-gc scan [--json]` and `agent-gc clean [--dry-run] [--yes]`.
 
+mod tui;
+
 use std::process::ExitCode;
 
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc toggle <install-id> <source-id> on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc toggle <install-id> <source-id> on|off";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -21,7 +23,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let engine = Engine::system()?;
     match args.first().map(String::as_str) {
-        Some("scan") => {
+        None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&engine),
+        None | Some("scan") => {
             let report = engine.scan();
             if has("--json") {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -118,9 +121,9 @@ fn tokens(t: u32) -> String {
 
 fn bytes(b: u64) -> String {
     match b {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{:.1} KB", b as f64 / 1024.0),
+        b if b >= 1_000_000_000 => format!("{:.1} GB", b as f64 / 1e9),
+        b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
+        b if b >= 1_000 => format!("{:.1} KB", b as f64 / 1e3),
         b => format!("{b} B"),
     }
 }
