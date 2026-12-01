@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::snapshot::{AgentRow, SessionRow};
-use crate::procs::{same_command, ProcInfo};
+use crate::procs::{runs_hook, same_command, ProcInfo};
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub enum Stall {
@@ -29,6 +30,14 @@ pub enum Stall {
         summary: String,
         secs: u64,
         child: Option<ChildInfo>,
+    },
+    /// A process under claude started after the session's last write (and
+    /// is not an MCP server): something local is still going on.
+    LocalChild {
+        name: String,
+        cpu: Option<f32>,
+        /// Since the child started.
+        secs: u64,
     },
     NoLocalActivity {
         secs: u64,
@@ -79,6 +88,7 @@ pub fn diagnose(
     children: &[&ProcInfo],
     hook_cmds: &[String],
     mcp_cmds: &[(String, String)],
+    home: &Path,
     threshold: Duration,
     now: DateTime<Utc>,
 ) -> Option<Stall> {
@@ -87,6 +97,7 @@ pub fn diagnose(
         children,
         hook_cmds,
         mcp_cmds,
+        home,
         threshold,
         now,
         &IdleTracker::default(),
@@ -109,6 +120,7 @@ pub fn diagnose_with(
     children: &[&ProcInfo],
     hook_cmds: &[String],
     mcp_cmds: &[(String, String)],
+    home: &Path,
     threshold: Duration,
     now: DateTime<Utc>,
     idle: &IdleTracker,
@@ -158,10 +170,22 @@ pub fn diagnose_with(
         });
     }
 
-    // Hook or MCP server child that is using CPU.
+    // Hook or MCP server child that is using CPU. A busy MCP server only
+    // explains the stall when no other tool is pending: an idle-looking call
+    // to that server, or nothing at all.
+    let mcp_explains = |name: &str| match pending {
+        None => true,
+        Some(t) => {
+            t.name.starts_with(&format!("mcp__{name}__"))
+                || t.name.starts_with(&format!("mcp__{}__", mcp_tool_prefix(name)))
+        }
+    };
     let busy = |p: &&&ProcInfo| p.cpu.is_some_and(|c| c > 1.0);
     for p in children.iter().filter(busy) {
-        if let Some(h) = hook_cmds.iter().find(|h| same_command(h, &p.proc.cmdline)) {
+        if let Some(h) = hook_cmds
+            .iter()
+            .find(|h| runs_hook(h, &p.proc.cmdline, home))
+        {
             let cmd: String = h.trim().chars().take(40).collect();
             return Some(Stall::HookOrMcp {
                 what: format!("hook running: {cmd}"),
@@ -169,7 +193,7 @@ pub fn diagnose_with(
         }
         if let Some((name, _)) = mcp_cmds
             .iter()
-            .find(|(_, c)| same_command(c, &p.proc.cmdline))
+            .find(|(n, c)| same_command(c, &p.proc.cmdline) && mcp_explains(n))
         {
             return Some(Stall::HookOrMcp {
                 what: format!("MCP {name} busy"),
@@ -200,7 +224,69 @@ pub fn diagnose_with(
             child,
         });
     }
+
+    // Anything started under claude since the last write (MCP servers and
+    // their launchers' children excluded) is local activity: never claim
+    // "no local activity" while it runs.
+    let in_mcp_tree = |p: &ProcInfo| {
+        let mut cur = Some(p);
+        let mut hops = 0;
+        while let Some(q) = cur {
+            if mcp_cmds.iter().any(|(_, c)| same_command(c, &q.proc.cmdline)) {
+                return true;
+            }
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            cur = children
+                .iter()
+                .find(|x| x.proc.pid == q.proc.ppid)
+                .copied();
+        }
+        false
+    };
+    let since = last.timestamp().max(0) as u64;
+    let local = children
+        .iter()
+        .filter(|p| p.proc.start_time >= since && !in_mcp_tree(p))
+        .max_by(|a, b| {
+            let key = |p: &&&ProcInfo| p.cpu.unwrap_or(-1.0);
+            key(a)
+                .total_cmp(&key(b))
+                .then(a.proc.start_time.cmp(&b.proc.start_time))
+        });
+    if let Some(p) = local {
+        let started = DateTime::from_timestamp(p.proc.start_time as i64, 0).unwrap_or(now);
+        return Some(Stall::LocalChild {
+            name: p.proc.name.clone(),
+            cpu: p.cpu,
+            secs: secs_between(now, started),
+        });
+    }
     Some(Stall::NoLocalActivity { secs: silent })
+}
+
+/// The server name as it appears in MCP tool names (`mcp__<name>__tool`):
+/// characters other than letters, digits, `_` and `-` become `_`.
+fn mcp_tool_prefix(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn write_cpu(f: &mut fmt::Formatter<'_>, cpu: Option<f32>) -> fmt::Result {
+    match cpu {
+        Some(c) if c < 1.0 => write!(f, "<1% CPU"),
+        Some(c) => write!(f, "{}% CPU", c.floor()),
+        None => write!(f, "CPU ?"),
+    }
 }
 
 /// Largest whole unit: `45s`, `8m`, `2h`.
@@ -251,16 +337,21 @@ impl fmt::Display for Stall {
                 }
                 write!(f, " ({})", short_duration(*secs))?;
                 if let Some(c) = child {
-                    match c.cpu {
-                        Some(cpu) if cpu < 1.0 => write!(f, " \u{b7} child {} <1% CPU", c.name)?,
-                        Some(cpu) => write!(f, " \u{b7} child {} {}% CPU", c.name, cpu.floor())?,
-                        None => write!(f, " \u{b7} child {} CPU ?", c.name)?,
-                    }
+                    write!(f, " \u{b7} child {} ", c.name)?;
+                    write_cpu(f, c.cpu)?;
                     if c.idle_input_suspect {
                         write!(f, ", may be waiting for input")?;
                     }
                 }
                 Ok(())
+            }
+            Stall::LocalChild { name, cpu, secs } => {
+                write!(
+                    f,
+                    "child {name} running (started after last write, {}) \u{b7} ",
+                    short_duration(*secs)
+                )?;
+                write_cpu(f, *cpu)
             }
             Stall::NoLocalActivity { secs } => write!(
                 f,
@@ -356,7 +447,7 @@ mod tests {
 
     fn diag(r: &SessionRow, kids: &[ProcInfo]) -> Option<Stall> {
         let refs: Vec<&ProcInfo> = kids.iter().collect();
-        diagnose(r, &refs, &[], &[], TH, now())
+        diagnose(r, &refs, &[], &[], Path::new("/home/me"), TH, now())
     }
 
     #[test]
@@ -411,19 +502,20 @@ mod tests {
         ];
         let refs: Vec<&ProcInfo> = kids.iter().collect();
         let hooks = vec!["sh /h/hook.sh --flag".to_string()];
-        let got = diagnose(&r, &refs, &hooks, &[], TH, now());
+        let got = diagnose(&r, &refs, &hooks, &[], Path::new("/home/me"), TH, now());
         assert_eq!(
             got,
             Some(Stall::HookOrMcp {
                 what: "hook running: sh /h/hook.sh --flag".into()
             })
         );
-        // MCP busy
+        // MCP busy, and the pending call is to that server
         let kids = [child(2, "node", "node /m/server.js", 1000, Some(30.0))];
         let refs: Vec<&ProcInfo> = kids.iter().collect();
         let mcps = vec![("docs".to_string(), "node /m/server.js".to_string())];
+        let r_mcp = row("busy", 300, Some(tool("mcp__docs__search", "", 290)));
         assert_eq!(
-            diagnose(&r, &refs, &[], &mcps, TH, now()),
+            diagnose(&r_mcp, &refs, &[], &mcps, Path::new("/home/me"), TH, now()),
             Some(Stall::HookOrMcp {
                 what: "MCP docs busy".into()
             })
@@ -432,9 +524,119 @@ mod tests {
         let kids = [child(1, "sh", "sh /h/hook.sh --flag", 100, Some(0.5))];
         let refs: Vec<&ProcInfo> = kids.iter().collect();
         assert!(matches!(
-            diagnose(&r, &refs, &hooks, &[], TH, now()),
+            diagnose(&r, &refs, &hooks, &[], Path::new("/home/me"), TH, now()),
             Some(Stall::Tool { .. })
         ));
+    }
+
+    #[test]
+    fn busy_mcp_does_not_hide_another_pending_tool() {
+        let kids = [child(2, "node", "node /m/server.js", 1000, Some(30.0))];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        let mcps = vec![("my docs".to_string(), "node /m/server.js".to_string())];
+        let d = |r: &SessionRow| diagnose(r, &refs, &[], &mcps, Path::new("/h"), TH, now());
+        let bash = row("busy", 300, Some(tool("Bash", "cargo test", 290)));
+        assert!(matches!(d(&bash), Some(Stall::Tool { .. })), "{:?}", d(&bash));
+        let other = row("busy", 300, Some(tool("mcp__github__search", "", 290)));
+        assert!(matches!(d(&other), Some(Stall::Tool { .. })));
+        let own = row("busy", 300, Some(tool("mcp__my_docs__search", "", 290)));
+        assert_eq!(
+            d(&own),
+            Some(Stall::HookOrMcp {
+                what: "MCP my docs busy".into()
+            })
+        );
+        let none = row("busy", 300, None);
+        assert_eq!(
+            d(&none),
+            Some(Stall::HookOrMcp {
+                what: "MCP my docs busy".into()
+            })
+        );
+    }
+
+    #[test]
+    fn hook_run_through_a_shell_is_recognised() {
+        let r = row("busy", 300, None);
+        let kids = [child(1, "sh", "/bin/sh -c ~/bin/hook.sh --x", 100, Some(20.0))];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        let hooks = vec!["~/bin/hook.sh --x".to_string()];
+        assert_eq!(
+            diagnose(&r, &refs, &hooks, &[], Path::new("/Users/me"), TH, now()),
+            Some(Stall::HookOrMcp {
+                what: "hook running: ~/bin/hook.sh --x".into()
+            })
+        );
+        // The script itself, with the `~` expanded by the shell.
+        let kids = [child(2, "bash", "/Users/me/bin/hook.sh --x", 100, Some(20.0))];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        assert!(matches!(
+            diagnose(&r, &refs, &hooks, &[], Path::new("/Users/me"), TH, now()),
+            Some(Stall::HookOrMcp { .. })
+        ));
+    }
+
+    #[test]
+    fn child_started_after_last_write_is_local_activity() {
+        // Silent for 300 s; a quiet hook-like child started 100 s ago.
+        let r = row("busy", 300, None);
+        let kids = [
+            child(1, "node", "node /m/server.js", 5000, Some(0.0)),
+            child(2, "sh", "/bin/sh -c ~/bin/hook.sh", 100, Some(0.5)),
+        ];
+        assert_eq!(
+            diag(&r, &kids),
+            Some(Stall::LocalChild {
+                name: "sh".into(),
+                cpu: Some(0.5),
+                secs: 100
+            })
+        );
+        assert_eq!(
+            diag(&r, &kids).unwrap().to_string(),
+            "child sh running (started after last write, 1m) \u{b7} <1% CPU"
+        );
+        // Children from before the last write: nothing local.
+        assert_eq!(
+            diag(&r, &kids[..1]),
+            Some(Stall::NoLocalActivity { secs: 300 })
+        );
+    }
+
+    #[test]
+    fn mcp_server_started_after_last_write_is_not_local_activity() {
+        let r = row("busy", 300, None);
+        let mut launcher = child(1, "npm", "npm exec @a/srv", 100, Some(0.0));
+        launcher.proc.ppid = 100;
+        let mut server = child(2, "node", "node /cache/srv/index.js", 100, Some(0.0));
+        server.proc.ppid = 1;
+        let kids = [launcher, server];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        let mcps = vec![("a".to_string(), "npx -y @a/srv".to_string())];
+        assert_eq!(
+            diagnose(&r, &refs, &[], &mcps, Path::new("/h"), TH, now()),
+            Some(Stall::NoLocalActivity { secs: 300 })
+        );
+    }
+
+    #[test]
+    fn local_child_cpu_texts() {
+        let t = |cpu| {
+            Stall::LocalChild {
+                name: "cargo".into(),
+                cpu,
+                secs: 45,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            t(Some(97.4)),
+            "child cargo running (started after last write, 45s) \u{b7} 97% CPU"
+        );
+        assert_eq!(
+            t(None),
+            "child cargo running (started after last write, 45s) \u{b7} CPU ?"
+        );
     }
 
     #[test]
@@ -472,7 +674,7 @@ mod tests {
         idle.observe(&refs, now() - Dur::seconds(61));
         idle.observe(&refs, now() - Dur::seconds(30));
         idle.observe(&refs, now());
-        let got = diagnose_with(&r, &refs, &[], &[], TH, now(), &idle);
+        let got = diagnose_with(&r, &refs, &[], &[], Path::new("/h"), TH, now(), &idle);
         let Some(Stall::Tool { child: Some(c), .. }) = got else {
             panic!()
         };
@@ -482,7 +684,7 @@ mod tests {
         idle.observe(&refs, now() - Dur::seconds(30));
         idle.observe(&refs, now());
         let Some(Stall::Tool { child: Some(c), .. }) =
-            diagnose_with(&r, &refs, &[], &[], TH, now(), &idle)
+            diagnose_with(&r, &refs, &[], &[], Path::new("/h"), TH, now(), &idle)
         else {
             panic!()
         };
@@ -508,7 +710,7 @@ mod tests {
         let mut idle = IdleTracker::default();
         let refs: Vec<&ProcInfo> = kids.iter().collect();
         idle.observe(&refs, now() - Dur::seconds(200));
-        match diagnose_with(&r, &refs, &[], &[], TH, now(), &idle) {
+        match diagnose_with(&r, &refs, &[], &[], Path::new("/h"), TH, now(), &idle) {
             Some(Stall::Tool { child, .. }) => assert_eq!(child, None),
             other => panic!("{other:?}"),
         }

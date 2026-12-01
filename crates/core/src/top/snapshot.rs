@@ -343,6 +343,7 @@ impl Top {
                     k,
                     i.hook_cmds,
                     i.mcp_cmds,
+                    i.home,
                     i.stall_after,
                     now,
                     &self.idle,

@@ -216,6 +216,38 @@ pub fn same_command(config: &str, process: &str) -> bool {
     c == p || launched(c).is_some_and(|k| launched(p) == Some(k))
 }
 
+/// A process runs a configured hook command: the same program
+/// ([`same_command`]), or a shell (`sh`, `bash`, `zsh`, `dash`) started as
+/// `<shell> -c <hook>`, which is how hooks are launched. A leading `~` in the
+/// configured text also matches its expansion to `home`.
+pub fn runs_hook(config: &str, process: &str, home: &Path) -> bool {
+    let c = config.trim();
+    if c.is_empty() {
+        return false;
+    }
+    let mut forms = vec![c.to_string()];
+    if c == "~" || c.starts_with("~/") {
+        forms.push(format!("{}{}", home.display(), &c[1..]));
+    }
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let tok: Vec<&str> = process.split_whitespace().collect();
+    let shell_arg = match tok.as_slice() {
+        [sh, flag, rest @ ..]
+            if *flag == "-c"
+                && !rest.is_empty()
+                && Path::new(sh)
+                    .file_name()
+                    .is_some_and(|n| matches!(n.to_str(), Some("sh" | "bash" | "zsh" | "dash"))) =>
+        {
+            Some(rest.join(" "))
+        }
+        _ => None,
+    };
+    forms.iter().any(|f| {
+        same_command(f, process) || shell_arg.as_deref().is_some_and(|a| a == norm(f))
+    })
+}
+
 /// `family:package args` for a command run through a package launcher.
 fn launched(cmd: &str) -> Option<String> {
     let mut tok: Vec<&str> = cmd.split_whitespace().collect();
@@ -331,6 +363,33 @@ mod tests {
             assert!(!same_command(config, process), "{config} = {process}");
         }
         assert!(same_command("node /x/server.js", "node /x/server.js"));
+    }
+
+    #[test]
+    fn hooks_match_through_a_shell() {
+        let home = Path::new("/Users/me");
+        let yes = [
+            ("~/bin/hook.sh --x", "/bin/sh -c ~/bin/hook.sh --x"),
+            ("~/bin/hook.sh --x", "bash -c ~/bin/hook.sh   --x"),
+            ("~/bin/hook.sh", "/bin/zsh -c /Users/me/bin/hook.sh"),
+            ("~/bin/hook.sh", "/Users/me/bin/hook.sh"),
+            ("python3 /h/check.py", "/bin/sh -c python3 /h/check.py"),
+            ("python3 /h/check.py", "python3 /h/check.py"),
+        ];
+        for (config, process) in yes {
+            assert!(runs_hook(config, process, home), "{config} vs {process}");
+        }
+        let no = [
+            ("~/bin/hook.sh", "/bin/sh -c ~/bin/other.sh"),
+            ("~/bin/hook.sh", "/bin/sh ~/bin/hook.sh"),
+            ("~/bin/hook.sh", "/usr/bin/python -c ~/bin/hook.sh"),
+            ("~/bin/hook.sh", "/bin/sh -c"),
+            ("", "/bin/sh -c "),
+            ("~/bin/hook.sh", "/Users/other/bin/hook.sh"),
+        ];
+        for (config, process) in no {
+            assert!(!runs_hook(config, process, home), "{config} vs {process}");
+        }
     }
 
     #[test]
