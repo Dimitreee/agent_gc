@@ -1,0 +1,147 @@
+#!/bin/bash
+# End-to-end run of agent-gc on a fake home: real binaries, real processes,
+# real git. Never touches the real ~/.claude*, launchd or the real data dir.
+# Usage (macOS): cargo build -p agent-gc && BIN=$PWD/target/debug/agent-gc tests/e2e.sh
+set -u
+BIN=${BIN:?path to agent-gc}
+ROOT=$(mktemp -d)/run
+rm -rf "$ROOT"; mkdir -p "$ROOT"
+export HOME=$ROOT/home AGENT_GC_DATA_DIR=$ROOT/data CLAUDE_CODE_TMPDIR=$ROOT/home/tmp
+unset CLAUDE_CONFIG_DIR
+mkdir -p "$HOME" "$AGENT_GC_DATA_DIR"
+PASS=0 FAIL=0
+ok() { echo "  PASS $1"; PASS=$((PASS+1)); }
+bad() { echo "  FAIL $1"; FAIL=$((FAIL+1)); }
+check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+ago() { date -v-"$1"d +%Y%m%d%H%M; }
+age() { find "$2" -exec touch -h -t "$(ago "$1")" {} +; }
+state() { ps -o stat= -p "$1" 2>/dev/null | tr -d ' '; }
+PIDS=()
+cleanup() {
+  for p in "${PIDS[@]}"; do kill -CONT "$p" 2>/dev/null; kill -9 "$p" 2>/dev/null; done
+  pkill -f "$ROOT" 2>/dev/null
+  # Anything else the test daemons suspended goes back to running.
+  for id in $("$BIN" restore 2>/dev/null | awk '/orphaned helper/ {print $1}'); do
+    "$BIN" restore "$id" >/dev/null 2>&1
+  done
+}
+trap cleanup EXIT
+
+echo "== setup"
+C=$HOME/.claude
+mkdir -p "$C/projects/-code-p" "$C/plugins/cache/temp_git_1" "$HOME/tmp/-code-p/old/scratch" "$HOME/tmp/-code-p/new"
+echo x > "$HOME/tmp/-code-p/old/scratch/out.txt"; age 60 "$HOME/tmp/-code-p/old"   # older than any real agent running here
+echo y > "$HOME/tmp/-code-p/new/out.txt"
+age 3 "$C/plugins/cache/temp_git_1"
+echo '{"plugins":{}}' > "$C/plugins/installed_plugins.json"
+echo '{}' > "$C/settings.json"
+line='{"type":"assistant","sessionId":"s","timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","entrypoint":"cli","message":{"usage":{"input_tokens":5000}}}'
+echo "$line" > "$C/projects/-code-p/s.jsonl"
+echo "$line" > "$C/projects/-code-p/old.jsonl"; age 40 "$C/projects/-code-p/old.jsonl"
+REPO=$HOME/code/repo WT=$HOME/code/wt
+mkdir -p "$REPO"; git -C "$REPO" init -q -b main; git -C "$REPO" -c user.name=t -c user.email=t@e.x commit -q --allow-empty -m a
+git -C "$REPO" worktree add -q -b wt "$WT"
+GD=$(git -C "$WT" rev-parse --absolute-git-dir)
+touch -t "$(ago 4)" "$WT" "$GD/HEAD" "$GD/logs/HEAD"
+cat > "$HOME/.claude.json" <<JSON
+{"projects": {"$REPO": {}}, "mcpServers": {"vault": {"command": "sleep", "args": ["777"]}}}
+JSON
+mkdir -p "$HOME/.claude/skills/demo"; printf -- '---\nname: demo\ndescription: d\n---\n' > "$HOME/.claude/skills/demo/SKILL.md"
+
+echo "== CLI before confirmation"
+check "scan --json parses" '"$BIN" scan --json | python3 -c "import json,sys; r=json.load(sys.stdin); assert r[\"installs\"][0][\"headline\"]==5000"'
+check "clean refuses without --yes" '! "$BIN" clean >/dev/null 2>&1'
+check "dry run lists old tmp, plugin leftover, transcript, worktree" '"$BIN" clean --dry-run | grep -q "temp files · old" && "$BIN" clean --dry-run | grep -q "interrupted plugin install" && "$BIN" clean --dry-run | grep -q "old transcript" && "$BIN" clean --dry-run | grep -q "merged worktree"'
+cp "$C/settings.json" "$ROOT/settings.before"
+"$BIN" toggle claude:~/.claude skill:demo off >/dev/null && "$BIN" toggle claude:~/.claude skill:demo on >/dev/null
+check "toggle round trip is byte-identical" 'cmp -s "$C/settings.json" "$ROOT/settings.before"'
+check "auto on refuses without agent-gc on PATH" '! PATH=/usr/bin:/bin "$BIN" auto on 2>&1 | grep -q "auto mode is on"'
+check "nothing collected before confirmation" '[ -d "$HOME/tmp/-code-p/old" ]'
+
+echo "== daemon start (catch-up)"
+# An orphan of a configured MCP server, re-parented to launchd.
+(sleep 777 >/dev/null 2>&1 &)
+sleep 0.5; ORPHAN=$(pgrep -f "^sleep 777$" | head -1); PIDS+=("$ORPHAN")
+echo '{"auto_clean_confirmed": true}' > "$AGENT_GC_DATA_DIR/settings.json"
+"$BIN" daemon >> "$ROOT/daemon1.log" 2>&1 & D1=$!; PIDS+=("$D1")
+sleep 6
+check "old tmp quarantined" '[ ! -e "$HOME/tmp/-code-p/old" ]'
+check "fresh tmp kept" '[ -e "$HOME/tmp/-code-p/new/out.txt" ]'
+check "plugin leftover quarantined" '[ ! -e "$C/plugins/cache/temp_git_1" ]'
+check "old transcript quarantined, live one kept" '[ ! -e "$C/projects/-code-p/old.jsonl" ] && [ -e "$C/projects/-code-p/s.jsonl" ]'
+check "merged idle worktree quarantined" '[ ! -e "$WT" ]'
+check "worktree record locked, not pruned" 'git -C "$REPO" worktree prune && git -C "$REPO" worktree list --porcelain | grep -q "^locked"'
+check "configured-MCP orphan suspended" '[[ "$(state "$ORPHAN")" == T* ]]'
+check "status sees the daemon as collector" '"$BIN" auto status | grep -q "another Agent GC"'
+
+echo "== live: an agent starts after the daemon, then dies"
+bash -c 'exec -a claude bash -c "sleep 778 & wait"' >/dev/null 2>&1 &
+AGENT=$!; PIDS+=("$AGENT"); sleep 1
+HELPER=$(pgrep -P "$AGENT" sleep | head -1); PIDS+=("$HELPER")
+check "fake agent is seen as claude" 'ps -o command= -p "$AGENT" | grep -q "^claude"'
+sleep 12   # one agent poll
+kill -9 "$AGENT"; T0=$(date +%s)
+for i in $(seq 1 20); do [[ "$(state "$HELPER")" == T* ]] && break; sleep 0.5; done
+T1=$(date +%s)
+check "its helper is suspended within 10 s of the exit ($((T1-T0)) s)" '[[ "$(state "$HELPER")" == T* ]]'
+
+echo "== restore"
+LIST=$("$BIN" restore)
+echo "$LIST" | sed 's/^/    /'
+HID=$(echo "$LIST" | awk '/orphaned helper · sleep 778/ {print $1}')
+"$BIN" restore "$HID" >/dev/null
+sleep 1; check "restored helper runs again" '[[ "$(state "$HELPER")" != T* ]]'
+sleep 13; check "restored helper is not taken again" '[[ "$(state "$HELPER")" != T* ]]'
+WID=$(echo "$LIST" | awk '/merged worktree/ {print $1}')
+"$BIN" restore "$WID" >/dev/null
+check "restored worktree is whole" 'git -C "$WT" status --porcelain >/dev/null 2>&1 && ! git -C "$REPO" worktree list --porcelain | grep -qE "^(locked|prunable)"'
+TID=$(echo "$LIST" | awk '/temp files · old/ {print $1}')
+mkdir -p "$HOME/tmp/-code-p/old"
+check "restore refuses an occupied path" '! "$BIN" restore "$TID" >/dev/null 2>&1'
+rmdir "$HOME/tmp/-code-p/old"; "$BIN" restore "$TID" >/dev/null
+check "restored tmp has its file" '[ "$(cat "$HOME/tmp/-code-p/old/scratch/out.txt")" = x ]'
+
+echo "== one collector"
+"$BIN" daemon >> "$ROOT/daemon2.log" 2>&1 & D2=$!; PIDS+=("$D2"); sleep 3
+check "second daemon waits" '! grep -q "collecting live" "$ROOT/daemon2.log"'
+CPU=$(ps -o %cpu= -p "$D1" | tr -d ' ' | tr , .)
+check "idle daemon CPU under 2% (${CPU}%)" 'python3 -c "import sys; sys.exit(0 if float(\"$CPU\") < 2 else 1)"'
+RSS=$(ps -o rss= -p "$D1" | tr -d ' ')
+check "daemon memory under 40 MB ($((RSS/1024)) MB)" '[ "$RSS" -lt 40960 ]'
+kill "$D1"; wait "$D1" 2>/dev/null
+for i in $(seq 1 15); do grep -q "collecting live" "$ROOT/daemon2.log" && break; sleep 5; done
+check "second daemon takes over when the first stops" 'grep -q "collecting live" "$ROOT/daemon2.log"'
+kill "$D2" 2>/dev/null
+
+echo "== TUI in a terminal"
+python3 - "$BIN" > "$ROOT/tui.txt" 2>&1 <<'PY'
+import os, pty, sys, time, select
+pid, fd = pty.fork()
+if pid == 0:
+    import fcntl, termios, struct
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+    os.environ["TERM"] = "xterm-256color"
+    os.execv(sys.argv[1], [sys.argv[1]])
+out = b""
+def read(t):
+    global out
+    end = time.time() + t
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.1)
+        if r:
+            try: out += os.read(fd, 65536)
+            except OSError: return
+read(4)
+for k in [b"a", b"n", b"u", b"q"]:
+    os.write(fd, k); read(1)
+os.waitpid(pid, 0)
+sys.stdout.write(out.decode("utf-8", "replace"))
+PY
+check "TUI shows auto state" 'grep -q "auto:off" "$ROOT/tui.txt"'
+check "TUI asks before auto mode" 'grep -q "at login too? y/n" "$ROOT/tui.txt"'
+check "TUI declines on n" 'grep -q "Auto mode stays off" "$ROOT/tui.txt"'
+check "TUI quits cleanly" '! pgrep -f "$BIN$" >/dev/null'
+
+echo
+echo "passed $PASS, failed $FAIL"
+[ "$FAIL" -eq 0 ]
