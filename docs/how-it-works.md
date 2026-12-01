@@ -264,19 +264,45 @@ Turning a source off is reversible:
 
 ## 11. Related work
 
-- **Disk and process cleanup for coding agents.** [AI Garbage Collector](https://github.com/MyhreS/AI-Garbage-Collector), [agent-sweep](https://github.com/outerarc-ai/agent-sweep) and [agent-cleanup](https://github.com/luchasarie/agent-cleanup) inventory and clean worktrees, caches and session files. [cc-reaper](https://github.com/Bigzhangbig/cc-reaper), [mcp-reaper](https://github.com/akshay-th/mcp-reaper) and [claude-gc](https://github.com/kojott/claude-gc) find and end orphaned processes. Agent GC differs in four ways:
-  - one decision function with a barrier;
-  - an agent epoch that protects what a running session may still use;
-  - restorable quarantine for processes and worktrees, not only files;
-  - event-driven collection.
-- **Context-window garbage collection.** This is a different problem: what to drop from a *running* conversation. Examples:
-  - [Self-GC](https://www.deeplearning.ai/the-batch/llms-take-out-the-agents-trash) uses an LLM planner;
-  - [Memex](https://arxiv.org/pdf/2603.04257) moves artifacts to an indexed external store;
-  - [Cozempic](https://github.com/Ruya-AI/cozempic) and [SWE-Pruner](https://arxiv.org/pdf/2601.16746) prune sessions;
-  - [AGC](https://github.com/guptasoumya26/AGC-Agentic-Garbage-Collector-) drops committed code from context.
+**Disk and process cleanup for coding agents.** We read the code and documentation of five open-source tools (December 2026):
 
-  Agent GC works one level earlier: what gets *loaded* before the conversation starts.
-- **Runtime garbage collectors.** The vocabulary and much of the structure come from tracing collectors: roots and reachability, snapshot-at-the-beginning marking with a write barrier, generational collection, Go's pacer, and G1's benefit-first ordering. The main departure is that "free" means "quarantine" here, because a mistaken free deletes a person's work, not a few bytes of heap.
+| Tool | Covers | How it decides | Background | Undo |
+|---|---|---|---|---|
+| [aigc](https://github.com/MyhreS/AI-Garbage-Collector) | worktrees, `node_modules`, build output, package caches | pins, in-use check, open-PR check, 7-day idle | hourly | none: dirty worktrees are removed with `--force` |
+| [agent-sweep](https://github.com/outerarc-ai/agent-sweep) | session data and worktrees of Claude Code, Codex, Cursor, Trae | TTL on newest file, `lsof`, never-clean list (memory, credentials) | no | trash batches with a manifest |
+| [agent-cleanup](https://github.com/luchasarie/agent-cleanup) | worktrees, branches, agent logs (incl. `file-history`, Codex sessions), caches | 14-day stale, cwd in use, re-check before apply | no | unpushed commits kept under `refs/agent-cleanup/` |
+| [mcp-reaper](https://github.com/akshay-th/mcp-reaper) | MCP server processes | name match (`mcp`, `fastmcp`, …), parent chain to launchd/init | optional timer, 15 min | none |
+| [claude-gc](https://github.com/kojott/claude-gc) | Claude and MCP processes without a TTY | name patterns, ancestry, minimum age; force-kills after 4 h | cron, 15 min | none |
+
+Agent GC differs in five ways:
+- **Identity, not names.** A process is an orphan only if Agent GC saw it as a direct child of an agent, or its command line equals a configured MCP server exactly. Name patterns such as "anything with `mcp` in its arguments" also match a user's own detached servers.
+- **One decision point with a barrier.** Every fact is re-read right before acting.
+- **The agent epoch.** A file a running session may still use is kept even when it looks old.
+- **Restorable quarantine for processes and worktrees, not only files.** A suspended process can be resumed; a worktree comes back whole because its git record is locked while it is away.
+- **Event-driven.** Helpers are suspended seconds after their agent exits, not on the next timer.
+
+Agent GC does not collect build output, `node_modules` or package caches; aigc and agent-cleanup do, and they complement it.
+
+**Context-window garbage collection** is a different problem: what to drop from a *running* conversation.
+- [Self-GC](https://arxiv.org/abs/2607.00692) (Xiaohongshu, July 2026) lets a planner model fold, mask or prune spans. It commits only at turn boundaries, so the prompt cache is not broken mid-turn. It pruned 44 % of input tokens with 85 % "no impact" on a hard set, where rule-based baselines pruned more but kept less. A fold keeps the exact payload outside the context behind a pointer.
+- [Memex(RL)](https://arxiv.org/abs/2603.04257) keeps a short indexed summary in context and the full artifacts in a store the agent can read back by index.
+- [Origins' survey](https://originshq.com/blog/context-garbage-collectors/) covers six more systems. One idea from it matters for any collector of memories: judge a *set* of deletions together, because items that are individually redundant can be jointly necessary.
+- Others prune sessions ([Cozempic](https://github.com/Ruya-AI/cozempic), [SWE-Pruner](https://arxiv.org/pdf/2601.16746)) or drop committed code from context ([AGC](https://github.com/guptasoumya26/AGC-Agentic-Garbage-Collector-)).
+
+Agent GC works one level earlier: what gets *loaded* before the conversation starts. Two lessons transfer:
+- change the start-up set only at session boundaries, never mid-session, which is what its switches do;
+- keep anything removed recoverable behind a pointer, which is what the graveyard does.
+
+**Agent memory.** The [wGrow field note](https://wgrow.com/field-notes/agent-memory-needs-garbage-collection-jobs/) argues for deterministic retention classes and keep-newer deduplication rather than LLM judgment. This is the direction we expect to take for memory files, which v1 deliberately leaves alone.
+
+**Runtime garbage collectors.** The vocabulary and much of the structure come from tracing collectors:
+- roots and reachability;
+- snapshot-at-the-beginning marking with a write barrier;
+- generational collection;
+- Go's pacer;
+- G1's benefit-first ordering.
+
+The main departure is that "free" means "quarantine" here, because a mistaken free deletes a person's work, not a few bytes of heap.
 
 ## 12. Source
 
