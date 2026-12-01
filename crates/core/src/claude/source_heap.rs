@@ -189,7 +189,11 @@ impl ContextSourceHeap {
         let hold = self.hold(snap);
         let installed = self.installed_at();
         let all = sources::sources(&self.inst, &store);
-        self.spare_switched_on_by_hand(&all);
+        // Only on a reliable read: with settings unreadable, sources Agent
+        // GC switched off may look enabled.
+        if !matches!(hold, Hold::Unknown(_)) {
+            self.spare_switched_on_by_hand(&all);
+        }
         let mut held = self.graveyard().held();
         held.extend(snap.held.iter().cloned());
         let mut out = Vec::new();
@@ -308,7 +312,12 @@ impl Heap for ContextSourceHeap {
             TTL_SOURCE,
         )?;
         if let Err(e) = toggle::set_enabled(&self.inst, env.store, source_id, false) {
-            let _ = env.graveyard.drop_entry(&entry.id);
+            if let Err(drop) = env.graveyard.drop_entry(&entry.id) {
+                return Err(e.context(format!(
+                    "and its graveyard entry {} could not be removed: {drop:#}",
+                    entry.id
+                )));
+            }
             return Err(e);
         }
         Ok(Freed::held(0))
@@ -683,6 +692,33 @@ mod tests {
         assert!(g.list().is_empty());
         // Even once the snapshot no longer holds it.
         assert!(!dead(&f, snap(vec![])).contains(&id));
+    }
+
+    #[test]
+    fn nothing_is_spared_while_settings_are_unreadable() {
+        let f = fixture();
+        let g = yard(&f);
+        let r = SourceRef {
+            install: f.inst.id.clone(),
+            id: "skill:mine".into(),
+            tokens: 10,
+        };
+        let e = g.put_source(r, "mine", TTL_SOURCE).unwrap();
+        let manifest = f
+            .store
+            .root()
+            .join("graveyard")
+            .join(&e.id)
+            .join("manifest.json");
+        let mut m: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        m["at"] = serde_json::json!((Utc::now() - chrono::Duration::days(2)).to_rfc3339());
+        fs::write(&manifest, m.to_string()).unwrap();
+        // Half-written: switched-off skills would all look enabled.
+        fs::write(f.inst.config_dir.join("settings.json"), "{oops").unwrap();
+        heap(&f.inst, &f.store).enumerate(&snap(vec![]));
+        assert!(!g.get(&e.id).unwrap().spared);
+        assert_eq!(g.list().len(), 1);
     }
 
     #[test]
