@@ -1163,3 +1163,96 @@ fn sched_statusline_works_for_config_dir_with_space() {
         original
     );
 }
+
+/// Runs `command` (an installed status line) under `sh` with `home` as HOME,
+/// counting the processes whose command line names `marker` while it runs.
+/// Returns (stdout, the most such processes seen, elapsed).
+fn run_counting(
+    command: &str,
+    home: &std::path::Path,
+    marker: &str,
+) -> (String, usize, std::time::Duration) {
+    use std::io::Write as _;
+    let start = std::time::Instant::now();
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .env("HOME", home)
+        .env_remove("AGENT_GC_IN_STATUSLINE")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"session_id":"s","rate_limits":{"five_hour":{"used_percentage":42,"resets_at":4102444800}}}"#,
+        )
+        .unwrap();
+    let mut most = 0;
+    while child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 8 {
+        let out = std::process::Command::new("pgrep")
+            .args(["-f", marker])
+            .output()
+            .unwrap();
+        most = most.max(String::from_utf8_lossy(&out.stdout).lines().count());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let out = child.wait_with_output().unwrap();
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        most,
+        start.elapsed(),
+    )
+}
+
+#[test]
+fn status_line_never_calls_itself_without_end() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("agent-gc");
+    let q = |p: &std::path::Path| format!("'{}'", p.display());
+    let ours = format!(
+        "{} statusline --install claude:~/.claude --data-dir {}",
+        q(&bin),
+        q(&data)
+    );
+    let cfg = home.path().join(".claude").display().to_string();
+    // 1. Old `sched on`, then the old `limits on`: sched's former line saved
+    //    as the user's, the user's real line still in prev_status_line.
+    let legacy = format!("{} sched --statusline --install '{cfg}'", q(&bin));
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({
+            "wrapped_status_line": {"claude:~/.claude": {"type": "command", "command": legacy}},
+            "sched": {"prev_status_line": {cfg.clone(): {"type": "command", "command": "echo mine"}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let marker = data.display().to_string();
+    let (out, most, took) = run_counting(&ours, home.path(), &marker);
+    assert_eq!(out, "mine \u{b7} 5h 42%\n");
+    assert!(most <= 3, "{most} processes");
+    assert!(took.as_secs() < 5, "{took:?}");
+    // 2. A user line that runs ours through a script no matcher can see:
+    //    the guard stops the nested run from running a wrapped command.
+    let script = home.path().join("wrap.sh");
+    fs::write(&script, format!("exec {ours}\n")).unwrap();
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({"wrapped_status_line": {"claude:~/.claude":
+            {"type": "command", "command": format!("sh {}", q(&script))}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (out, most, took) = run_counting(&ours, home.path(), &marker);
+    assert_eq!(out, "5h 42% \u{b7} 5h 42%\n");
+    assert!(most <= 4, "{most} processes");
+    assert!(took.as_secs() < 5, "{took:?}");
+}

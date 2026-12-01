@@ -78,10 +78,15 @@ pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
             out.push(format!("{}: off", inst.label));
             continue;
         }
-        let mut line = format!("{}: on", inst.label);
-        if !users.is_empty() {
-            line.push_str(&format!(" ({})", users.join(", ")));
+        if users.is_empty() {
+            out.push(format!(
+                "{}: on, no feature uses it: run agent-gc limits off to remove it",
+                inst.label
+            ));
+            continue;
         }
+        let mut line = format!("{}: on", inst.label);
+        line.push_str(&format!(" ({})", users.join(", ")));
         if wrapped.contains_key(&inst.id) {
             line.push_str(", wraps your status line");
         }
@@ -405,6 +410,23 @@ mod tests {
         assert_eq!(
             status(&e, Utc::now()),
             vec!["~/.claude: on (sched), no snapshot yet"]
+        );
+    }
+
+    #[test]
+    fn status_reports_line_left_without_users() {
+        let (_d, e, path) = setup(Some("{}"));
+        set_limits(&e, Path::new(EXE), true, None).unwrap();
+        // A crash left the line installed with nobody using it.
+        let mut s = e.store.settings();
+        s.status_line_users.clear();
+        e.store.save_settings(&s).unwrap();
+        assert!(is_ours(
+            json_of(&path)["statusLine"]["command"].as_str().unwrap()
+        ));
+        assert_eq!(
+            status(&e, Utc::now()),
+            vec!["~/.claude: on, no feature uses it: run agent-gc limits off to remove it"]
         );
     }
 

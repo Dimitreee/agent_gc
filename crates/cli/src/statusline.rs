@@ -18,6 +18,8 @@ use agent_gc_core::top::limits::{
 };
 use agent_gc_core::top::terminal::{output_within_stdin, TermError};
 
+use crate::status_line_owner::{value_is_ours, wraps_our_status_line};
+
 const MAX_INPUT: u64 = 1_048_576;
 const WRAPPED_LIMIT: Duration = Duration::from_secs(5);
 /// Per-session cached lines older than this are removed.
@@ -40,10 +42,10 @@ pub enum Wrapped {
 /// Runs the wrapped command (`sh -c`) with `stdin`, killed after `limit`.
 pub fn run_wrapped(command: &str, stdin: &[u8], limit: Duration) -> Wrapped {
     let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(command);
+    cmd.arg("-c").arg(command).env(GUARD, "1");
     match output_within_stdin(cmd, limit, stdin) {
         Ok(out) => {
-            let text = tidy(&String::from_utf8_lossy(&out.stdout));
+            let text = cap(tidy(&String::from_utf8_lossy(&out.stdout)));
             if text.is_empty() {
                 Wrapped::Empty
             } else {
@@ -61,13 +63,36 @@ fn tidy(text: &str) -> String {
     lines.join("\n").trim_matches('\n').to_string()
 }
 
+const MAX_LINES: usize = 16;
+const MAX_BYTES: usize = 16 * 1024;
+
+/// At most 16 lines and 16 KiB; a cut text ends with `…`.
+fn cap(text: String) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut cut = lines.len() > MAX_LINES;
+    let mut out = lines[..lines.len().min(MAX_LINES)].join("\n");
+    let room = MAX_BYTES - '\u{2026}'.len_utf8();
+    if out.len() > MAX_BYTES || (cut && out.len() > room) {
+        let mut i = room;
+        while !out.is_char_boundary(i) {
+            i -= 1;
+        }
+        out.truncate(i);
+        cut = true;
+    }
+    if cut {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 /// Floored, so a limit is never shown as reached before it is.
 fn pct(w: f64) -> String {
     format!("{}%", w.floor() as i64)
 }
 
 fn read_cached(cache: &Path) -> Option<String> {
-    let text = tidy(&std::fs::read_to_string(cache).ok()?);
+    let text = cap(tidy(&std::fs::read_to_string(cache).ok()?));
     (!text.is_empty()).then_some(text)
 }
 
@@ -147,6 +172,7 @@ pub fn render(
         let marker = data_dir.map(|d| timeout_marker(d, install_id));
         match run(command, input) {
             Wrapped::Line(w) => {
+                let w = cap(w);
                 if let Some(c) = &cache {
                     store_cached(c, &w);
                 }
@@ -200,14 +226,27 @@ pub fn render(
 fn wrapped_command(data_dir: &Path, install_id: &str, legacy_dir: Option<&str>) -> Option<String> {
     let bytes = std::fs::read(data_dir.join("settings.json")).ok()?;
     let settings: Settings = serde_json::from_slice(&bytes).ok()?;
-    let line = match settings.wrapped_status_line.get(install_id) {
-        Some(v) => v,
-        None => settings.sched.prev_status_line.get(legacy_dir?)?,
+    // A saved line that is (or runs) an agent-gc status line is never run:
+    // it would call this one again. The user's own line may then still be
+    // where an older `sched on` kept it.
+    let usable = |v: &serde_json::Value| -> Option<String> {
+        if v.get("type").is_some_and(|t| t != "command") || value_is_ours(v) {
+            return None;
+        }
+        let c = v.get("command")?.as_str()?;
+        (!wraps_our_status_line(c)).then(|| c.to_string())
     };
-    if line.get("type").is_some_and(|t| t != "command") {
-        return None;
-    }
-    line.get("command")?.as_str().map(str::to_string)
+    settings
+        .wrapped_status_line
+        .get(install_id)
+        .and_then(usable)
+        .or_else(|| {
+            settings
+                .sched
+                .prev_status_line
+                .get(legacy_dir?)
+                .and_then(usable)
+        })
 }
 
 /// The line for `input`, with the data folder already resolved (`None`: no
@@ -233,6 +272,40 @@ fn line_with(
 ) -> String {
     let wrapped = data_dir.and_then(|d| wrapped_command(d, install_id, legacy_dir));
     render(input, wrapped.as_deref(), data_dir, install_id, now, run)
+}
+
+/// Set in the wrapped command's environment: an agent-gc status line that
+/// finds it set is running inside another one and runs no wrapped command.
+pub const GUARD: &str = "AGENT_GC_IN_STATUSLINE";
+
+/// The line as `main` computes it, with the environment given.
+pub fn line_in_env(
+    input: &[u8],
+    install_id: &str,
+    legacy_dir: Option<&str>,
+    data_dir: Option<&Path>,
+    env: &std::collections::HashMap<String, String>,
+    now: DateTime<Utc>,
+    run: &dyn Fn(&str, &[u8]) -> Wrapped,
+) -> String {
+    // Inside another agent-gc status line: never run a wrapped command, so
+    // a line that (indirectly) wraps ours cannot call itself without end.
+    if env.get(GUARD).is_some_and(|v| !v.is_empty()) {
+        return render(input, None, data_dir, install_id, now, run);
+    }
+    let derived = legacy_dir_for(install_id, env.get("HOME").map(String::as_str));
+    let legacy = legacy_dir.or(derived.as_deref());
+    line_with(input, install_id, legacy, data_dir, now, run)
+}
+
+/// The config dir an older `sched on` keyed its saved line by, for a Claude
+/// install id (`claude:~/x` -> `$HOME/x`, `claude:/abs` -> `/abs`).
+fn legacy_dir_for(install_id: &str, home: Option<&str>) -> Option<String> {
+    let label = install_id.strip_prefix("claude:")?;
+    match label.strip_prefix("~/") {
+        Some(rest) => Some(Path::new(home?).join(rest).display().to_string()),
+        None => Some(label.to_string()),
+    }
 }
 
 /// The data folder: `--data-dir` when given (as installed by `limits on`
@@ -265,11 +338,12 @@ pub fn main_with(install_id: &str, data_dir_arg: Option<&str>, legacy_dir: Optio
         let env: std::collections::HashMap<String, String> = std::env::vars().collect();
         // Not Engine/Store::open: that creates and renames files on every refresh.
         let data_dir = resolve_data_dir(data_dir_arg, &env);
-        line_with(
+        line_in_env(
             &input,
             install_id,
             legacy_dir,
             data_dir.as_deref(),
+            &env,
             Utc::now(),
             &|c, i| run_wrapped(c, i, WRAPPED_LIMIT),
         )
@@ -567,6 +641,139 @@ mod tests {
             Wrapped::TimedOut
         );
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    fn settings_in(d: &Path, v: serde_json::Value) {
+        std::fs::write(d.join("settings.json"), v.to_string()).unwrap();
+    }
+
+    fn env_home(home: &str) -> std::collections::HashMap<String, String> {
+        [("HOME".to_string(), home.to_string())].into()
+    }
+
+    #[test]
+    fn legacy_saved_as_user_line_does_not_recurse() {
+        // Old `sched on`, then the old `limits on`: the legacy sched line was
+        // saved as the user's line; the user's real line is in `prev`.
+        let d = tempfile::tempdir().unwrap();
+        settings_in(
+            d.path(),
+            serde_json::json!({
+                "wrapped_status_line": {"claude:~/.claude": {"type": "command",
+                    "command": "/opt/bin/agent-gc sched --statusline --install '/h/.claude'"}},
+                "sched": {"prev_status_line": {"/h/.claude": {"type": "command", "command": "echo mine"}}}
+            }),
+        );
+        let ran = std::cell::RefCell::new(Vec::new());
+        let run = |c: &str, _: &[u8]| {
+            ran.borrow_mut().push(c.to_string());
+            Wrapped::Line("mine".into())
+        };
+        let out = line_in_env(
+            &input(42.0, 18.0),
+            "claude:~/.claude",
+            None,
+            Some(d.path()),
+            &env_home("/h"),
+            Utc::now(),
+            &run,
+        );
+        assert_eq!(ran.into_inner(), ["echo mine"]);
+        assert_eq!(out, "mine \u{b7} 5h 42% \u{b7} 7d 18%");
+    }
+
+    #[test]
+    fn reentry_guard_skips_wrapped() {
+        let d = tempfile::tempdir().unwrap();
+        settings_in(
+            d.path(),
+            serde_json::json!({"wrapped_status_line": {"inst": {"command": "echo hi"}}}),
+        );
+        let boom = |_: &str, _: &[u8]| -> Wrapped { panic!("must not run") };
+        let mut env = env_home("/h");
+        env.insert(GUARD.into(), "1".into());
+        assert_eq!(
+            line_in_env(
+                &input(42.0, 18.0),
+                "inst",
+                None,
+                Some(d.path()),
+                &env,
+                Utc::now(),
+                &boom
+            ),
+            "5h 42% \u{b7} 7d 18%"
+        );
+        // The wrapped command runs with the guard set.
+        assert_eq!(
+            run_wrapped(
+                "echo \"$AGENT_GC_IN_STATUSLINE\"",
+                b"",
+                Duration::from_secs(5)
+            ),
+            Wrapped::Line("1".into())
+        );
+    }
+
+    #[test]
+    fn hand_edited_line_wrapping_ours_is_not_run() {
+        let boom = |_: &str, _: &[u8]| -> Wrapped { panic!("must not run") };
+        for cmd in [
+            "/opt/bin/agent-gc statusline --install claude:~/.claude | cat",
+            "echo x; '/a b/agent-gc' statusline --install inst --data-dir /d",
+            "sh -c \"/opt/bin/agent-gc sched --statusline --install '/h/.claude'\"",
+            "/opt/bin/agent-gc sched --statusline --install '/h/.claude'",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            settings_in(
+                d.path(),
+                serde_json::json!({"wrapped_status_line": {"inst": {"command": cmd}}}),
+            );
+            assert_eq!(
+                line_in_env(
+                    &input(1.0, 2.0),
+                    "inst",
+                    None,
+                    Some(d.path()),
+                    &env_home("/h"),
+                    Utc::now(),
+                    &boom
+                ),
+                "5h 1% \u{b7} 7d 2%",
+                "{cmd}"
+            );
+        }
+        // A user line merely naming agent-gc still runs.
+        assert!(!wraps_our_status_line("agent-gc-report --statusline-ish"));
+        assert!(!wraps_our_status_line("echo agent-gc statusline"));
+    }
+
+    #[test]
+    fn long_wrapped_output_is_capped() {
+        let l = Duration::from_secs(5);
+        let Wrapped::Line(t) = run_wrapped("seq 1 40", b"", l) else {
+            panic!()
+        };
+        assert_eq!(t.lines().count(), 16);
+        assert!(t.ends_with("\n16\u{2026}"), "{t}");
+        let Wrapped::Line(t) = run_wrapped("head -c 40000 /dev/zero | tr '\\0' x", b"", l) else {
+            panic!()
+        };
+        assert!(t.len() <= 16 * 1024, "{}", t.len());
+        assert!(t.ends_with("x\u{2026}"));
+        // The cache holds the capped text.
+        let d = tempfile::tempdir().unwrap();
+        let long = |_: &str, _: &[u8]| {
+            Wrapped::Line(
+                (1..=40)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        };
+        r(&in_session("s"), Some("x"), d.path(), &long);
+        let cached = std::fs::read_to_string(cache_path(d.path(), "inst", Some("s"))).unwrap();
+        assert_eq!(cached.lines().count(), 16);
     }
 
     #[test]

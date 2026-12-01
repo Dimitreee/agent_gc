@@ -117,6 +117,96 @@ pub fn is_legacy_sched(command: &str) -> bool {
         .is_some_and(|(exe, _)| is_agent_gc_command(&format!("{exe} x"), "x"))
 }
 
+/// Words of a shell command, split into simple commands at `;`, `|`, `&`,
+/// parentheses, backquotes and newlines. Quotes are removed (no expansion).
+fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new()];
+    let mut cur = String::new();
+    let mut started = false;
+    let mut chars = cmd.chars();
+    let flush = |out: &mut Vec<Vec<String>>, cur: &mut String, started: &mut bool| {
+        if *started {
+            if let Some(last) = out.last_mut() {
+                last.push(std::mem::take(cur));
+            }
+            *started = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                started = true;
+                for c in chars.by_ref() {
+                    if c == '\'' {
+                        break;
+                    }
+                    cur.push(c);
+                }
+            }
+            '"' => {
+                started = true;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => break,
+                        '\\' => cur.extend(chars.next()),
+                        c => cur.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                cur.extend(chars.next());
+            }
+            ';' | '|' | '&' | '(' | ')' | '`' | '\n' => {
+                flush(&mut out, &mut cur, &mut started);
+                out.push(Vec::new());
+            }
+            c if c.is_whitespace() => flush(&mut out, &mut cur, &mut started),
+            c => {
+                started = true;
+                cur.push(c);
+            }
+        }
+    }
+    flush(&mut out, &mut cur, &mut started);
+    out
+}
+
+/// Does this command run an agent-gc status line (`statusline` or
+/// `sched --statusline`) anywhere in it: piped, chained, or inside a quoted
+/// `sh -c` script? Such a line must never be run by our status line.
+pub fn wraps_our_status_line(command: &str) -> bool {
+    fn check(cmd: &str, depth: u8) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        simple_commands(cmd).iter().any(|words| {
+            if words
+                .iter()
+                .any(|w| w.contains(char::is_whitespace) && check(w, depth + 1))
+            {
+                return true;
+            }
+            let mut it = words.iter().skip_while(|w| {
+                w.contains('=') || matches!(w.as_str(), "exec" | "env" | "command" | "nohup")
+            });
+            let Some(exe) = it.next() else {
+                return false;
+            };
+            if Path::new(exe).file_name().is_none_or(|n| n != "agent-gc") {
+                return false;
+            }
+            let rest: Vec<&String> = it.collect();
+            match rest.first().map(|w| w.as_str()) {
+                Some("statusline") => true,
+                Some("sched") => rest.iter().any(|w| *w == "--statusline"),
+                _ => false,
+            }
+        })
+    }
+    check(command, 0)
+}
+
 /// `--data-dir` is added only when agent-gc runs with `AGENT_GC_DATA_DIR`,
 /// so the status line writes where this agent-gc reads.
 pub fn command_for(exe: &Path, install_id: &str, data_dir: Option<&Path>) -> String {
@@ -187,16 +277,21 @@ fn migrate(engine: &Engine) -> anyhow::Result<()> {
             continue;
         }
         let key = inst.config_dir.display().to_string();
-        let prev = s
-            .sched
-            .prev_status_line
-            .remove(&key)
-            .filter(|p| !p.is_null() && !value_is_ours(p));
+        let prev = s.sched.prev_status_line.remove(&key);
+        let had_prev = prev.is_some();
+        let prev = prev.filter(|p| !p.is_null() && !value_is_ours(p));
         let user_saved = s
             .wrapped_status_line
             .get(&inst.id)
             .is_some_and(|w| !value_is_ours(w));
-        if !user_saved {
+        // With sched's former line installed, `prev` is what sched saved
+        // when it put that line there: newer than any `wrapped` entry.
+        let legacy_installed = std::fs::read(inst.config_dir.join("settings.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["statusLine"]["command"].as_str().map(is_legacy_sched))
+            .unwrap_or(false);
+        if !user_saved || (had_prev && legacy_installed) {
             match prev {
                 Some(p) => s.wrapped_status_line.insert(inst.id.clone(), p),
                 None => s.wrapped_status_line.remove(&inst.id),
@@ -554,6 +649,23 @@ mod tests {
                 assert!(e.store.settings().wrapped_status_line.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn migration_prefers_prev_when_legacy_line_installed() {
+        // The legacy line is installed, so sched saved `prev` when it put
+        // it there; an older `wrapped` entry is stale.
+        let user = json!({"type":"command","command":"~/bin/line.sh"});
+        let (_d, e, path) = legacy_setup(Some(user.clone()));
+        let mut s = e.store.settings();
+        s.wrapped_status_line
+            .insert(ID.into(), json!({"type":"command","command":"old.sh"}));
+        e.store.save_settings(&s).unwrap();
+        run(&e, Step::LimitsOn);
+        assert_eq!(e.store.settings().wrapped_status_line[ID], user);
+        run(&e, Step::LimitsOff);
+        run(&e, Step::SchedOff);
+        assert_eq!(json_of(&path), json!({"statusLine": user, "x": 1}));
     }
 
     #[test]
