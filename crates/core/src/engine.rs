@@ -14,7 +14,8 @@ use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
-use crate::gc::{Collector, Heap, Snapshot};
+use crate::gc::pacer::{self, PacerState};
+use crate::gc::{Collector, Generation, Heap, Snapshot};
 use crate::model::{GarbageItem, Installation, Source};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
@@ -55,6 +56,7 @@ pub struct Report {
 }
 
 pub const TREND_WEEKS: usize = 8;
+const PACER: &str = "pacer.json";
 
 pub struct Engine {
     pub home: PathBuf,
@@ -190,22 +192,55 @@ impl Engine {
         self.collector().garbage(&self.snapshot())
     }
 
+    /// Everything that may go without the user: old, then young garbage.
     pub fn clean_auto(&self) -> Result<CleanedSummary> {
+        let old = self.collect(Generation::Old)?;
+        let young = self.collect(Generation::Young)?;
+        let summary = CleanedSummary {
+            bytes: old.bytes + young.bytes,
+            processes: old.processes + young.processes,
+            worktrees: old.worktrees + young.worktrees,
+            quarantined: old.quarantined + young.quarantined,
+            errors: [old.errors, young.errors].concat(),
+        };
+        let _ = self.store.set_last_clean_errors(&summary.errors);
+        Ok(summary)
+    }
+
+    /// Collect one generation. An old collection also finishes graveyard
+    /// entries whose time is up.
+    pub fn collect(&self, generation: Generation) -> Result<CleanedSummary> {
         if !self.store.settings().auto_clean_confirmed {
             return Ok(CleanedSummary::default());
         }
-        let snap = self.snapshot();
         let graveyard = self.graveyard();
         let mut summary = self.collector().collect(
-            None,
-            snap,
+            Some(generation),
+            self.snapshot(),
             self.trasher.as_ref(),
             self.procs.as_ref(),
             &graveyard,
         );
-        summary.errors.extend(self.expire_graveyard());
+        if generation == Generation::Old {
+            summary.errors.extend(self.expire_graveyard());
+        }
+        let mut pacer: PacerState = self.store.read(PACER);
+        match generation {
+            Generation::Young => pacer.last_young = Some(Utc::now()),
+            Generation::Old => pacer.last_old = Some(Utc::now()),
+        }
+        self.store.write(PACER, &pacer)?;
         let _ = self.store.set_last_clean_errors(&summary.errors);
         Ok(summary)
+    }
+
+    /// The generation that is due now; nothing before automatic cleaning
+    /// is confirmed.
+    pub fn pending(&self) -> Option<Generation> {
+        if !self.store.settings().auto_clean_confirmed {
+            return None;
+        }
+        pacer::due(&self.store.read(PACER), Utc::now(), self.disk_low())
     }
 
     pub fn graveyard(&self) -> Graveyard {
@@ -486,6 +521,21 @@ mod tests {
             r.clean_errors
         );
         assert!(leftover.exists(), "kept when it cannot be quarantined");
+    }
+
+    #[test]
+    fn pending_follows_the_pacer() {
+        let f = build();
+        let e = engine(f._home.path());
+        assert_eq!(e.pending(), None, "nothing before confirmation");
+        e.confirm_auto_clean().unwrap();
+        assert_eq!(e.pending(), None, "both generations just ran");
+        let mut st: PacerState = e.store.read(PACER);
+        st.last_young = Some(Utc::now() - chrono::Duration::minutes(20));
+        e.store.write(PACER, &st).unwrap();
+        assert_eq!(e.pending(), Some(Generation::Young));
+        e.collect(Generation::Young).unwrap();
+        assert_eq!(e.pending(), None);
     }
 
     #[test]

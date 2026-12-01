@@ -75,13 +75,13 @@ impl Store {
     pub fn backups_dir(&self) -> PathBuf {
         self.root.join("backups")
     }
-    fn read<T: DeserializeOwned + Default>(&self, name: &str) -> T {
+    pub(crate) fn read<T: DeserializeOwned + Default>(&self, name: &str) -> T {
         fs::read(self.root.join(name))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
     }
-    fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+    pub(crate) fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
         write_atomic(&self.root.join(name), &serde_json::to_vec_pretty(value)?)
     }
     pub fn settings(&self) -> Settings {

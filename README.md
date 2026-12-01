@@ -9,7 +9,7 @@ Agent GC is a small tray app for macOS and Linux that
 - **measures** what a session start really costs, from your agent's own transcripts;
 - **shows where it goes**: every plugin, skill, MCP server and hook, heaviest first, with notes like *duplicate*, *not connecting*, *unused 30 days*, *loaded while disabled*;
 - lets you **switch any of them off and back on** — nothing is deleted, every config edit is backed up first;
-- **quietly cleans up** what agents leave behind: old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees. Anything outside temp goes to the Trash.
+- **quietly cleans up** what agents leave behind: old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees. Everything it removes stays restorable for a while (temp files a day, the rest a week; orphaned processes are paused for an hour first).
 
 Nothing leaves your machine. No telemetry, no network calls. The only processes Agent GC starts are `git` and your own configured MCP servers (to count their tools).
 
@@ -63,6 +63,7 @@ It never kills an agent session (idle ones get an **End** button), never touches
 agent-gc scan            # cost, top sources, cleanable items
 agent-gc scan --json
 agent-gc clean --dry-run
+agent-gc restore         # what can be put back; agent-gc restore <id>
 agent-gc toggle claude:~/.claude mcp:global:meshy off
 ```
 

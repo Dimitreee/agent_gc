@@ -8,6 +8,7 @@ pub mod collector;
 pub mod graveyard;
 pub mod heaps;
 pub mod mark;
+pub mod pacer;
 pub mod plan;
 pub mod snapshot;
 #[cfg(test)]
