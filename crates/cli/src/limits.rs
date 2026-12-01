@@ -296,6 +296,21 @@ pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
     out
 }
 
+/// The line `limits on` prints. The status line clause only when some install
+/// had a status line of its own that is now wrapped.
+fn on_message(engine: &Engine, n: usize) -> String {
+    let wrapped = engine.store.settings().wrapped_status_line;
+    let any = engine
+        .installs()
+        .iter()
+        .any(|(_, inst)| inst.agent == AgentKind::Claude && wrapped.contains_key(&inst.id));
+    let mut msg = format!("limits status line is on in {n} Claude Code installation(s)");
+    if any {
+        msg.push_str("; an existing status line is kept and still shown");
+    }
+    msg
+}
+
 /// `agent-gc limits on|off|status`.
 pub fn limits(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
     match cmd {
@@ -318,7 +333,7 @@ pub fn limits(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
             };
             let n = set_limits(engine, &exe, on, data_dir.as_deref())?;
             if on {
-                println!("limits status line is on in {n} Claude Code installation(s); an existing status line is kept and still shown");
+                println!("{}", on_message(engine, n));
             } else {
                 println!("limits status line is off ({n} installation(s) changed)");
             }
@@ -395,6 +410,20 @@ mod tests {
         set_limits(&e, exe, false, None).unwrap();
         assert_eq!(json_of(&path), serde_json::from_str::<Value>(USER).unwrap());
         assert!(e.store.settings().wrapped_status_line.is_empty());
+    }
+
+    #[test]
+    fn on_message_mentions_status_line_only_when_wrapped() {
+        let (_d, e, _path) = setup(Some(r#"{"x":1}"#));
+        let n = set_limits(&e, Path::new(EXE), true, None).unwrap();
+        let msg = on_message(&e, n);
+        assert_eq!(
+            msg,
+            "limits status line is on in 1 Claude Code installation(s)"
+        );
+        let (_d, e, _path) = setup(Some(USER));
+        let n = set_limits(&e, Path::new(EXE), true, None).unwrap();
+        assert!(on_message(&e, n).ends_with("an existing status line is kept and still shown"));
     }
 
     #[test]

@@ -238,6 +238,9 @@ fn limits_line(s: &TopScreen, a: &AccountLimits) -> String {
         })
     };
     let mut parts = Vec::new();
+    if a.five_hour.is_none() {
+        parts.push("5h not started".into());
+    }
     if let Some(w) = &a.five_hour {
         parts.push(format!(
             "5h {}% resets {}",
@@ -254,6 +257,10 @@ fn limits_line(s: &TopScreen, a: &AccountLimits) -> String {
     }
     if let Some(o) = &a.other {
         parts.push(format!("other {}", share_text(Some(o))));
+    }
+    // Rows show a share of usage when there is no five-hour percentage to split.
+    if a.five_hour.is_none() {
+        parts.push(LEGEND.into());
     }
     format!("{labels}  {}", parts.join(" · "))
 }
@@ -678,6 +685,22 @@ mod tests {
         let head = t.lines().position(|l| l.contains("~/.claude-personal"));
         let cols = t.lines().position(|l| l.contains("SESSION / AGENT"));
         assert!(head < cols, "{t}");
+    }
+
+    #[test]
+    fn header_when_five_hour_not_started() {
+        let mut s = TopScreen::new(two(), t0());
+        s.limits = limits(true);
+        s.limits[0].five_hour = None;
+        s.limits[0].other = None;
+        s.limits[0].seven_day.as_mut().unwrap().used_percentage = 22.0;
+        let t = text(&s);
+        let seven = local((t0() + Duration::days(2)).timestamp(), "%a");
+        let want = format!(
+            "~/.claude  5h not started · 7d 22% resets {seven} · %u = share of usage, last 5h"
+        );
+        assert!(t.contains(&want), "missing {want:?} in\n{t}");
+        assert!(!t.contains("limits stale"), "{t}");
     }
 
     #[test]

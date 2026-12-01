@@ -89,12 +89,11 @@ pub fn read_snapshot(path: &Path) -> Option<Snapshot> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Fresh: written within 15 minutes and the five-hour window has not reset.
+/// Fresh: written within 15 minutes and no window the snapshot carries has
+/// reset. A missing window (e.g. no five-hour block started yet) is fine.
 pub fn is_fresh(s: &Snapshot, now: DateTime<Utc>) -> bool {
-    let Some(w) = &s.five_hour else {
-        return false;
-    };
-    now - s.at <= Duration::minutes(15) && now.timestamp() < w.resets_at
+    let open = |w: &Option<Window>| w.as_ref().is_none_or(|w| now.timestamp() < w.resets_at);
+    now - s.at <= Duration::minutes(15) && open(&s.five_hour) && open(&s.seven_day)
 }
 
 /// A session's (or the closed sessions') part of the five-hour window, in
@@ -355,6 +354,30 @@ mod tests {
     fn stale_after_reset() {
         let reset = at("2026-12-01T10:05:00Z").timestamp();
         let s = snap("2026-12-01T10:00:00Z", reset);
+        assert!(is_fresh(&s, at("2026-12-01T10:04:00Z")));
+        assert!(!is_fresh(&s, at("2026-12-01T10:06:00Z")));
+    }
+
+    #[test]
+    fn fresh_without_five_hour_window() {
+        let now = at("2026-12-01T10:05:00Z");
+        let s = Snapshot {
+            at: at("2026-12-01T10:00:00Z"),
+            five_hour: None,
+            seven_day: Some(win(22.0, at("2026-12-04T10:00:00Z").timestamp())),
+        };
+        assert!(is_fresh(&s, now));
+        assert!(!is_fresh(&s, at("2026-12-01T10:16:00Z")));
+        assert_eq!(window_start(Some(&s), now), now - Duration::hours(5));
+    }
+
+    #[test]
+    fn seven_day_past_reset_is_stale() {
+        let s = Snapshot {
+            at: at("2026-12-01T10:00:00Z"),
+            five_hour: Some(win(1.0, at("2026-12-01T20:00:00Z").timestamp())),
+            seven_day: Some(win(22.0, at("2026-12-01T10:05:00Z").timestamp())),
+        };
         assert!(is_fresh(&s, at("2026-12-01T10:04:00Z")));
         assert!(!is_fresh(&s, at("2026-12-01T10:06:00Z")));
     }
