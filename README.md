@@ -17,6 +17,8 @@ Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_
 
 **How it works:** [Agent GC: a garbage collector for what coding agents leave behind](docs/how-it-works.md) — the collector's model (roots, one mark function, a barrier, generations, a pacer), the restorable quarantine, live mode, and how it is tested.
 
+**Read the write-up on dev.to:** [I wrote a garbage collector for what my coding agents leave behind](https://dev.to/dimitreee/i-wrote-a-garbage-collector-for-what-my-coding-agents-leave-behind-45ak) — the shorter, story-style version.
+
 ## Install
 
 ```sh
@@ -52,7 +54,7 @@ On first launch it only shows what it *could* clean. Nothing is removed until yo
 | Interrupted plugin installs (`temp_git_*`) | older than a day |
 | Plugin versions no install points at | untouched for 7 days |
 | Transcripts | older than your agent's own `cleanupPeriodDays` |
-| Orphaned helper processes | parent agent gone, and it was the agent's child or matches a configured MCP command exactly |
+| Orphaned helper processes | parent agent gone, and it was the agent's child, part of a configured MCP server's process tree (`npx`/`uvx` launchers included), or runs a configured MCP command |
 | Worktrees | clean and fully merged into the default branch |
 
 It never kills an agent session (idle ones get an **End** button), never touches agent memory, and never deletes a config.

@@ -123,7 +123,7 @@ The heaps and their policies:
 | Heap | Generation | min_idle | tenure | epoch | automatic | Notes |
 |---|---|---|---|---|---|---|
 | tmp | young | 3 d | – | yes | yes | only `<tmp_root>/-<project>/<session>`; `Live` if it holds git work |
-| orphaned helper | young | – | – | – | yes | re-parented to init/launchd/systemd **and** either a recorded direct child of an agent or an exact configured MCP command; never pid 0/1 or an unreadable command line |
+| orphaned helper | young | – | – | – | yes | no agent among its ancestors any more **and** either recorded while its agent lived (a direct child, or anywhere in the subtree of a configured MCP server) or itself or an ancestor runs a configured MCP command and was re-parented to init/launchd/systemd; launchers are compared by package (`npx -y X` ≡ `npm exec X`, `uvx X` ≡ `uv tool run X`); never pid 0/1 or an unreadable command line |
 | idle session | young | 24 h | – | – | **no** | shown with an *End* button, never ended automatically |
 | plugin temp | old | 1 d | – | – | yes | interrupted installs (`temp_*`) |
 | plugin version | old | 7 d | 7 d | yes | yes | anchored by `installPath` in every installation's `installed_plugins.json` |
@@ -188,7 +188,7 @@ sequenceDiagram
     participant L as live loop
     participant E as engine
     participant G as graveyard
-    Note over L: every 10 s: observe agents,<br/>record their direct children
+    Note over L: every 10 s: observe agents,<br/>record their direct children<br/>and MCP server subtrees
     K-->>L: agent pid exited
     L->>L: wait 2 s (helpers get re-parented)
     L->>E: collect(young)
@@ -258,7 +258,7 @@ Turning a source off is reversible:
 
 - **Claude Code and Codex CLI.** Cursor and Gemini CLI fit the same model as additional modules. For Codex, Agent GC measures the start cost from the first model request of each interactive rollout, lists `AGENTS.md`, skills and MCP servers (switching servers with Codex's own `enabled = false`), and recognises its MCP helpers as orphans. Codex keeps sessions without a retention setting, so they are the user's history and are not collected.
 - **Agent memory is not collected.** That includes `memory/`, claude-mem and Codex memories: deleting a memory is irreversible, and its value cannot be judged by a rule.
-- **Orphan detection is deliberately narrow.** A process is taken only if Agent GC saw it as a direct child of an agent, or its command line matches a configured MCP server exactly. Helpers that are neither are left alone.
+- **Orphan detection is deliberately narrow.** A process is taken only if Agent GC saw it under an agent (a direct child, or inside the subtree of a configured MCP server, which covers servers started through `npx` or `uvx`), or it runs a configured MCP command, or descends from one that was orphaned. Identity is pid plus start time, never a name pattern. Processes under the agent's shells (dev servers started through the Bash tool) are the user's and are never recorded. Each process is suspended and ended on its own, never through a process group. Helpers that fit none of this are left alone.
 - **Context sources are never switched off automatically.** Agent GC shows and measures them; the user decides.
 - **macOS and Linux only.**
 

@@ -77,39 +77,102 @@ pub fn is_agent(p: &Proc) -> bool {
         || p.cmdline.contains("@openai/codex")
 }
 
-/// Remember the direct children of a live agent; forget records whose process is gone.
-pub fn update_registry(t: &[Proc], reg: &mut ProcessRegistry) {
+/// Remember the helpers of a live agent; forget records whose process is gone.
+///
+/// Recorded are the agent's direct children (MCP servers, hooks) and, under a
+/// direct child that runs a configured MCP command, its whole subtree: a
+/// server started through `npx` or `uvx` is the launcher's child, the agent's
+/// grandchild. Anything under another child (a dev server started through the
+/// agent's shell) belongs to the user.
+pub fn update_registry(t: &[Proc], reg: &mut ProcessRegistry, mcp: &[String]) {
     reg.children.retain(|pid, rec| {
         t.iter()
             .any(|p| p.pid == *pid && p.start_time == rec.start_time)
     });
     for p in t.iter().filter(|p| !is_agent(p)) {
-        // Direct children only: MCP servers and hooks. Anything further down
-        // (a dev server started through the agent's shell) belongs to the user.
-        let parent_is_agent = t.iter().any(|x| x.pid == p.ppid && is_agent(x));
-        if let Some(agent) = agent_ancestor(t, p).filter(|_| parent_is_agent) {
+        let chain = ancestors(t, p);
+        let Some(at) = chain.iter().position(|a| is_agent(a)) else {
+            continue;
+        };
+        // The agent's direct child on the way down to `p`.
+        let top = if at == 0 { p } else { chain[at - 1] };
+        if at == 0 || is_mcp(top, mcp) {
             reg.children.entry(p.pid).or_insert_with(|| ProcessRecord {
                 cmdline: p.cmdline.clone(),
                 start_time: p.start_time,
-                parent_agent_pid: agent,
+                parent_agent_pid: chain[at].pid,
             });
         }
     }
 }
 
-fn agent_ancestor(t: &[Proc], p: &Proc) -> Option<u32> {
+/// Parent, grandparent, … of `p`, nearest first, up to init.
+pub(crate) fn ancestors<'a>(t: &'a [Proc], p: &Proc) -> Vec<&'a Proc> {
+    let mut out: Vec<&Proc> = Vec::new();
     let mut current = p.ppid;
-    for _ in 0..32 {
-        let parent = t.iter().find(|x| x.pid == current)?;
-        if is_agent(parent) {
-            return Some(parent.pid);
+    while out.len() < 64 && current > 0 && current != p.pid {
+        let Some(parent) = t.iter().find(|x| x.pid == current) else {
+            break;
+        };
+        if out.iter().any(|x| x.pid == parent.pid) {
+            break;
         }
-        if parent.ppid == parent.pid || parent.ppid == 0 {
-            return None;
+        out.push(parent);
+        if parent.ppid == parent.pid {
+            break;
         }
         current = parent.ppid;
     }
-    None
+    out
+}
+
+/// Whether `p` runs one of the configured MCP commands.
+pub(crate) fn is_mcp(p: &Proc, mcp: &[String]) -> bool {
+    mcp.iter().any(|c| same_command(c, &p.cmdline))
+}
+
+/// A configured command and a process command line are the same program:
+/// equal, or the same package run by a launcher whose process line differs
+/// from its config line (`npx -y X` runs as `npm exec X`, `uvx X` as
+/// `uv tool uvx X`).
+pub fn same_command(config: &str, process: &str) -> bool {
+    let (c, p) = (config.trim(), process.trim());
+    if c.is_empty() {
+        return false;
+    }
+    c == p || launched(c).is_some_and(|k| launched(p) == Some(k))
+}
+
+/// `family:package args` for a command run through a package launcher.
+fn launched(cmd: &str) -> Option<String> {
+    let mut tok: Vec<&str> = cmd.split_whitespace().collect();
+    let base = |s: &str| {
+        Path::new(s)
+            .file_name()
+            .map(|n| n.to_string_lossy().trim_end_matches(".js").to_string())
+            .unwrap_or_default()
+    };
+    // `node /path/to/npx …` before npm renames its process.
+    if tok.len() > 1 && matches!(base(tok[0]).as_str(), "node" | "nodejs") {
+        tok.remove(0);
+    }
+    let (family, skip) = match base(tok.first()?).as_str() {
+        "npx" | "npx-cli" => ("npm", 1),
+        "npm" | "npm-cli" if matches!(tok.get(1), Some(&"exec") | Some(&"x")) => ("npm", 2),
+        "uvx" => ("uv", 1),
+        "uv" if tok.get(1) == Some(&"tool")
+            && matches!(tok.get(2), Some(&"run") | Some(&"uvx")) =>
+        {
+            ("uv", 3)
+        }
+        _ => return None,
+    };
+    let rest: Vec<&str> = tok[skip..]
+        .iter()
+        .copied()
+        .skip_while(|a| matches!(*a, "-y" | "--yes" | "--"))
+        .collect();
+    (!rest.is_empty()).then(|| format!("{family}:{}", rest.join(" ")))
 }
 
 /// Re-parented to init/launchd, or to a systemd user subreaper on Linux.
@@ -161,6 +224,35 @@ pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launchers_are_normalised() {
+        let same = [
+            ("npx -y @a/srv /v", "npm exec @a/srv /v"),
+            ("npx @a/srv /v", "npm exec -y @a/srv /v"),
+            ("npx --yes @a/srv", "node /opt/homebrew/bin/npx -y @a/srv"),
+            ("npx -y @a/srv", "npm exec -- @a/srv"),
+            ("/usr/local/bin/npx -y @a/srv", "npm x @a/srv"),
+            ("uvx mcp-server-git --repo .", "uv tool run mcp-server-git --repo ."),
+            ("uvx mcp-server-git", "uv tool uvx mcp-server-git"),
+            ("uvx --from git+https://x/y srv", "/Users/me/.local/bin/uv tool uvx --from git+https://x/y srv"),
+        ];
+        for (config, process) in same {
+            assert!(same_command(config, process), "{config} ≠ {process}");
+        }
+        let different = [
+            ("npx -y @a/srv /v", "npm exec @a/srv /w"),
+            ("npx -y @a/srv", "npm install @a/srv"),
+            ("npx -y @a/srv", "@a/srv"),
+            ("uvx srv", "npx srv"),
+            ("npx", "npm exec"),
+            ("", ""),
+        ];
+        for (config, process) in different {
+            assert!(!same_command(config, process), "{config} = {process}");
+        }
+        assert!(same_command("node /x/server.js", "node /x/server.js"));
+    }
 
     #[test]
     fn signal_refuses_dangerous_targets() {
