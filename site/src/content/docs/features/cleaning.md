@@ -4,7 +4,7 @@ description: "What Agent GC removes and switches off on its own, and what it nev
 ---
 
 
-On first launch it only shows what it *could* clean. Nothing is removed or switched off until you confirm automatic cleaning once: **Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`. That one-time confirmation is what this README calls **automatic mode**; it covers both lists below. After that, every hour it removes only:
+On first launch it only shows what it *could* clean. Nothing is removed or switched off until you confirm automatic cleaning once: **Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`. That one-time confirmation is what these docs call **automatic mode**; it covers both lists below. After that, every hour it removes only:
 
 | What | When |
 |---|---|
