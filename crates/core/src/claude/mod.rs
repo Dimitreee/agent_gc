@@ -31,7 +31,9 @@ impl Agent for ClaudeAgent {
     fn set_enabled(&self, inst: &Installation, store: &Store, source_id: &str, on: bool) -> Result<()> {
         toggle::set_enabled(inst, store, source_id, on)
     }
-    fn garbage(&self, _inst: &Installation, _ctx: &GarbageCtx) -> Vec<GarbageItem> {
-        vec![]
+    fn garbage(&self, inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {
+        let mut out = crate::cleanup::plugin_garbage(inst, ctx);
+        out.extend(crate::cleanup::transcript_garbage(inst, ctx));
+        out
     }
 }
