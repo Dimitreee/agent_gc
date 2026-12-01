@@ -389,10 +389,17 @@ impl Top {
             if live.contains(&path) {
                 continue;
             }
-            let fresh_entry = self.closed.get(&path).is_none_or(|(m, _)| *m != mtime);
-            if fresh_entry {
-                let reader = TranscriptReader::open(path.clone());
-                self.closed.insert(path.clone(), (mtime, reader));
+            match self.closed.get_mut(&path) {
+                Some((m, r)) => {
+                    if *m != mtime {
+                        r.refresh();
+                        *m = mtime;
+                    }
+                }
+                None => {
+                    let reader = TranscriptReader::open(path.clone());
+                    self.closed.insert(path.clone(), (mtime, reader));
+                }
             }
             if let Some((_, r)) = self.closed.get(&path) {
                 total += r.weight_since(start);
@@ -1013,5 +1020,43 @@ mod tests {
         assert_eq!(acc.len(), 2);
         assert_eq!(share_of(&rows, "a"), Some(Share::Estimated(40.0)));
         assert_eq!(share_of(&rows, "b"), Some(Share::Estimated(10.0)));
+    }
+
+    #[test]
+    fn changed_closed_transcript_is_refreshed_not_reopened() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let t = now() - Duration::hours(1);
+        let p = write_transcript(d.path(), "closed", &[use_msg(t, "c1", 100)]);
+        let inst = install(d.path());
+        let mut top = Top::new();
+        let tt = HashMap::new();
+        let (h, m): (Vec<String>, Vec<String>) = (vec![], vec![]);
+        let run = |top: &mut Top| {
+            let inputs = TopInputs {
+                installs: std::slice::from_ref(&inst),
+                procs: &[],
+                ttys: &tt,
+                th: TH,
+                data_dir: data.path(),
+                home: d.path(),
+                stall_after: StdDuration::from_secs(120),
+                hook_cmds: &h,
+                mcp_cmds: &m,
+            };
+            top.snapshot_with_limits(&inputs, now()).1
+        };
+        let first = run(&mut top);
+        assert_eq!(first[0].other, Some(Share::Relative(100.0)));
+        let gen = top.closed[&p].1.generation();
+        let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+        std::io::Write::write_all(&mut f, (use_msg(t, "c2", 300) + "\n").as_bytes()).unwrap();
+        f.set_modified(SystemTime::now() + StdDuration::from_secs(5))
+            .unwrap();
+        drop(f);
+        run(&mut top);
+        let (_, r) = &top.closed[&p];
+        assert_eq!(r.weight_since(t), 400.0);
+        assert_eq!(r.generation(), gen);
     }
 }
