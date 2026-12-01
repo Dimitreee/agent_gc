@@ -388,3 +388,263 @@ fn hook_is_silent_when_disabled() {
     assert!(outs.iter().all(String::is_empty), "{outs:?}");
     assert!(!d.path().join("sched/sess-1").exists());
 }
+
+// ---- sched on / off / status / release ----
+
+fn agc(home: &std::path::Path) -> Command {
+    let mut c = Command::cargo_bin("agent-gc").unwrap();
+    c.env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.join("tmp"));
+    c
+}
+
+/// The bytes `edit_json` writes for a pretty-printed file.
+fn rendered(v: &serde_json::Value) -> String {
+    format!("{}\n", serde_json::to_string_pretty(v).unwrap())
+}
+
+fn foreign_settings() -> serde_json::Value {
+    serde_json::json!({
+        "theme": "dark",
+        "statusLine": {"type": "command", "command": "my-line"},
+        "hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "/bin/foreign"}]}
+        ]}
+    })
+}
+
+fn claude_home() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join(".claude");
+    fs::create_dir_all(&cfg).unwrap();
+    (home, cfg)
+}
+
+#[test]
+fn sched_on_off_restores_settings_byte_for_byte() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&foreign_settings());
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    let out = agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("restart"));
+    let on: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    for ev in ["PreToolUse", "PostToolUse", "UserPromptSubmit"] {
+        assert!(on["hooks"][ev].to_string().contains("sched --hook"), "{ev}");
+    }
+    assert!(on["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("sched --statusline --install"));
+    let out = agc(home.path()).args(["sched", "off"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn sched_on_off_other_formatting_is_json_equal() {
+    let (home, cfg) = claude_home();
+    let original = serde_json::to_string_pretty(&foreign_settings())
+        .unwrap()
+        .replace("  ", "    ");
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let back: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(back, foreign_settings());
+}
+
+#[test]
+fn sched_on_without_tty_needs_yes() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&foreign_settings());
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    let out = agc(home.path()).args(["sched", "on"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("sched on changes Claude Code settings; re-run with --yes to confirm"));
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn sched_off_removes_only_our_hooks_among_foreign_ones() {
+    let (home, cfg) = claude_home();
+    fs::write(cfg.join("settings.json"), rendered(&foreign_settings())).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let on: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    let pre = on["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "foreign + ours in the same event");
+    assert!(on["hooks"]["PreToolUse"]
+        .to_string()
+        .contains("/bin/foreign"));
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let off: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(off["hooks"], foreign_settings()["hooks"]);
+}
+
+#[test]
+fn sched_off_leaves_user_changed_statusline() {
+    let (home, cfg) = claude_home();
+    fs::write(cfg.join("settings.json"), rendered(&foreign_settings())).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    v["statusLine"] = serde_json::json!({"type": "command", "command": "changed-by-user"});
+    fs::write(cfg.join("settings.json"), rendered(&v)).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let off: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(off["statusLine"]["command"], "changed-by-user");
+    assert!(off["hooks"]["UserPromptSubmit"].is_null());
+}
+
+fn write_state(home: &std::path::Path, session: &str, agent: &str, status: &str, reason: &str) {
+    let d = home.join("data/sched").join(session);
+    fs::create_dir_all(&d).unwrap();
+    fs::write(
+        d.join(format!("{agent}.state.json")),
+        serde_json::json!({"status": status, "reason": reason, "last_note_key": "k"}).to_string(),
+    )
+    .unwrap();
+    fs::write(d.join(format!("{agent}.jsonl")), "{\"x\":1}\n").unwrap();
+}
+
+#[test]
+fn sched_release_resumes_stopped_agent() {
+    let (home, _cfg) = claude_home();
+    write_state(
+        home.path(),
+        "abcdef12-0000",
+        "main",
+        "stopped",
+        "same error 4 times in a row",
+    );
+    write_state(home.path(), "ffff0000-1111", "main", "stopped", "other");
+    let out = agc(home.path())
+        .args(["sched", "release", "abc"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let d = home.path().join("data/sched/abcdef12-0000");
+    let st: serde_json::Value =
+        serde_json::from_slice(&fs::read(d.join("main.state.json")).unwrap()).unwrap();
+    assert_eq!(st["status"], "resumed");
+    assert!(st["last_note_key"].is_null());
+    assert_eq!(fs::read(d.join("main.jsonl")).unwrap().len(), 0);
+    // the other session is untouched
+    let other =
+        fs::read_to_string(home.path().join("data/sched/ffff0000-1111/main.state.json")).unwrap();
+    assert!(other.contains("stopped"));
+}
+
+#[test]
+fn sched_release_ambiguous_prefix_lists_matches() {
+    let (home, _cfg) = claude_home();
+    write_state(home.path(), "abc111", "main", "stopped", "a");
+    write_state(home.path(), "abc222", "main", "stopped", "b");
+    let out = agc(home.path())
+        .args(["sched", "release", "abc"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("abc111") && err.contains("abc222"), "{err}");
+}
+
+#[test]
+fn sched_status_lists_stopped_with_reason() {
+    let (home, cfg) = claude_home();
+    fs::write(cfg.join("settings.json"), rendered(&foreign_settings())).unwrap();
+    write_state(
+        home.path(),
+        "abcdef12-0000",
+        "main",
+        "stopped",
+        "same error 4 times in a row",
+    );
+    write_state(home.path(), "abcdef12-0000", "agent7", "running", "");
+    let out = agc(home.path()).args(["sched", "status"]).output().unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("sched: off"), "{s}");
+    assert!(s.contains(".claude: hooks not installed"), "{s}");
+    assert!(s.contains("window: unknown"), "{s}");
+    assert!(
+        s.contains("  abcdef12 main stopped — same error 4 times in a row"),
+        "{s}"
+    );
+    assert!(!s.contains("agent7"), "{s}");
+    agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(
+        &agc(home.path())
+            .args(["sched", "status"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        s.contains("sched: on") && s.contains("hooks installed"),
+        "{s}"
+    );
+}
