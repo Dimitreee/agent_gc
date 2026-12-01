@@ -371,12 +371,12 @@ mod tests {
         let s = TopScreen::new(two(), t0());
         let t = text(&s);
         for want in [
-            "emcd-18",
+            "blog-18",
             "712k",
             "idle",
             "busy",
             "└ ac9ed17e",
-            "Geo gap",
+            "Fix bug",
             "personal-46",
             "SESSION / AGENT",
             "CTX",
@@ -420,14 +420,14 @@ mod tests {
     fn stats_sit_next_to_names_on_wide_terminal() {
         let s = TopScreen::new(two(), t0());
         let t = text_at(&s, 200);
-        assert!(col_of(&t, "emcd-18", "712k") < 90, "{t}");
+        assert!(col_of(&t, "blog-18", "712k") < 90, "{t}");
     }
 
     #[test]
     fn long_names_capped_at_60() {
         let desc = "x".repeat(120);
         let rows = vec![session(
-            "emcd-18",
+            "blog-18",
             11,
             712_000,
             "idle",
@@ -444,7 +444,7 @@ mod tests {
         assert!(text(&s).contains("assistant Bash ls -la"));
         assert_eq!(s.on_key(key(KeyCode::Esc)), TopAction::None);
         assert!(s.tail.is_none());
-        assert!(text(&s).contains("emcd-18"));
+        assert!(text(&s).contains("blog-18"));
     }
 
     #[test]

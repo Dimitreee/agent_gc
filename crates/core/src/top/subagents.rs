@@ -99,14 +99,14 @@ mod tests {
     #[test]
     fn reads_meta_fields() {
         let (_t, s) = setup(Some(
-            r#"{"agentType":"general-purpose","isBuiltIn":true,"description":"Geo gap","toolUseId":"toolu_01","spawnDepth":1,"requestShape":"background","finished":true,"extra":1}"#,
+            r#"{"agentType":"general-purpose","isBuiltIn":true,"description":"Fix bug","toolUseId":"toolu_01","spawnDepth":1,"requestShape":"background","finished":true,"extra":1}"#,
         ));
         let v = read_subagents(&s);
         assert_eq!(v.len(), 1);
         let m = &v[0];
         assert_eq!(m.id, "abc");
         assert_eq!(m.agent_type, "general-purpose");
-        assert_eq!(m.description, "Geo gap");
+        assert_eq!(m.description, "Fix bug");
         assert_eq!(m.spawn_depth, 1);
         assert!(m.background && m.finished);
         assert_eq!(m.tool_use_id.as_deref(), Some("toolu_01"));

@@ -405,7 +405,7 @@ pub(crate) mod fixtures {
             tty: Some(format!("ttys0{pid}")),
             session_id: Some(format!("sid-{pid}")),
             name: name.into(),
-            cwd: PathBuf::from("/home/u/EMCD"),
+            cwd: PathBuf::from("/home/u/blog"),
             status: Some(status.into()),
             service: false,
             approximate: false,
@@ -420,11 +420,11 @@ pub(crate) mod fixtures {
     pub(crate) fn two() -> Vec<SessionRow> {
         vec![
             session(
-                "emcd-18",
+                "blog-18",
                 11,
                 712_000,
                 "idle",
-                vec![agent("ac9ed17e", "Geo gap", false)],
+                vec![agent("ac9ed17e", "Fix bug", false)],
             ),
             session("personal-46", 12, 180_000, "busy", vec![]),
         ]
@@ -455,7 +455,7 @@ pub(crate) mod fixtures {
 
     pub(crate) fn many() -> Vec<SessionRow> {
         vec![session(
-            "emcd-18",
+            "blog-18",
             11,
             712_000,
             "idle",
@@ -507,7 +507,7 @@ mod tests {
         );
         assert_eq!(
             focus_message(&elsewhere, row, &home),
-            "session is in ttys011, folder ~/EMCD"
+            "session is in ttys011, folder ~/blog"
         );
         let denied = FakeTerm(
             Where::ITerm {
@@ -526,16 +526,16 @@ mod tests {
     #[test]
     fn outcome_messages() {
         assert_eq!(
-            outcome_message("emcd-18", &Ok(SendOutcome::Sent)),
-            "sent to emcd-18"
+            outcome_message("blog-18", &Ok(SendOutcome::Sent)),
+            "sent to blog-18"
         );
         assert_eq!(
-            outcome_message("emcd-18", &Ok(SendOutcome::DraftKeptSentinel)),
-            "sent to emcd-18; a \".\" was left in its draft"
+            outcome_message("blog-18", &Ok(SendOutcome::DraftKeptSentinel)),
+            "sent to blog-18; a \".\" was left in its draft"
         );
         assert_eq!(
             outcome_message(
-                "emcd-18",
+                "blog-18",
                 &Err(SendError::Refused(Refusal::Busy("waiting".into())))
             ),
             "session is waiting"

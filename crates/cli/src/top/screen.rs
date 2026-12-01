@@ -479,7 +479,7 @@ mod tests {
     use agent_gc_core::chrono::Duration;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
-    /// Key of `two()[0]` (emcd-18).
+    /// Key of `two()[0]` (blog-18).
     fn k0() -> String {
         key_of(&two()[0])
     }
@@ -529,7 +529,7 @@ mod tests {
             s.on_key(key(KeyCode::Char(c)));
         }
         assert!(
-            text(&s).contains("to emcd-18: agent ac9ed17e: hi"),
+            text(&s).contains("to blog-18: agent ac9ed17e: hi"),
             "{}",
             text(&s)
         );
@@ -541,8 +541,8 @@ mod tests {
             }
         );
         assert!(s.input.is_none());
-        assert_eq!(s.sending_names(), "emcd-18");
-        assert!(text(&s).contains("sending to emcd-18…"), "{}", text(&s));
+        assert_eq!(s.sending_names(), "blog-18");
+        assert!(text(&s).contains("sending to blog-18…"), "{}", text(&s));
     }
 
     #[test]
@@ -564,7 +564,7 @@ mod tests {
         assert!(s.sending.is_empty());
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
-        assert_eq!(s.sending_names(), "emcd-18");
+        assert_eq!(s.sending_names(), "blog-18");
     }
 
     #[test]
@@ -577,9 +577,9 @@ mod tests {
         s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::None);
         assert!(s.input.is_none());
-        s.send_done(&k0(), "sent to emcd-18".into());
+        s.send_done(&k0(), "sent to blog-18".into());
         assert!(s.sending.is_empty());
-        assert_eq!(s.status, "sent to emcd-18");
+        assert_eq!(s.status, "sent to blog-18");
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
     }
@@ -590,9 +590,9 @@ mod tests {
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
         s.on_key(key(KeyCode::End));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(1));
-        assert_eq!(s.sending_names(), "emcd-18, personal-46");
+        assert_eq!(s.sending_names(), "blog-18, personal-46");
         // A's result does not end B's send
-        s.send_done(&k0(), "sent to emcd-18".into());
+        s.send_done(&k0(), "sent to blog-18".into());
         assert_eq!(s.sending_names(), "personal-46");
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::None);
         s.on_key(key(KeyCode::Home));
@@ -630,7 +630,7 @@ mod tests {
         let mut s = TopScreen::new(two(), t0());
         s.on_key(key(KeyCode::Char('s')));
         s.on_key(key(KeyCode::Char('h')));
-        // /clear in emcd-18: same process, new session id
+        // /clear in blog-18: same process, new session id
         let mut rows = two();
         rows[0].session_id = Some("sid-after-clear".into());
         s.update(rows.clone(), t0() + Duration::seconds(2));
@@ -693,7 +693,7 @@ mod tests {
             let mut s = TopScreen::new(two(), t0());
             s.on_key(key(KeyCode::Char('c')));
             assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
-            assert_eq!(s.status, "wait: the message is being typed into emcd-18");
+            assert_eq!(s.status, "wait: the message is being typed into blog-18");
             assert_eq!(s.on_key(ctrl_c), TopAction::None);
             assert!(
                 s.status.contains("once more to quit anyway"),
@@ -701,7 +701,7 @@ mod tests {
                 s.status
             );
             assert_eq!(s.on_key(third), TopAction::Quit);
-            assert_eq!(s.sending_names(), "emcd-18", "run() prints the notice");
+            assert_eq!(s.sending_names(), "blog-18", "run() prints the notice");
         }
         // another key in between starts the count again
         let mut s = TopScreen::new(two(), t0());
@@ -728,8 +728,8 @@ mod tests {
         s.on_key(key(KeyCode::Down));
         s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::None);
-        s.focus_done("session is in ttys011, folder ~/EMCD".into());
-        assert_eq!(s.status, "session is in ttys011, folder ~/EMCD");
+        s.focus_done("session is in ttys011, folder ~/blog".into());
+        assert_eq!(s.status, "session is in ttys011, folder ~/blog");
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(1));
     }
 
@@ -778,13 +778,13 @@ mod tests {
         let only_second = vec![two().remove(1)];
         s.update(only_second.clone(), t0() + Duration::seconds(10));
         let t = text(&s);
-        let line = t.lines().find(|l| l.contains("emcd-18")).expect(&t);
+        let line = t.lines().find(|l| l.contains("blog-18")).expect(&t);
         assert!(line.contains("gone"), "{line}");
         s.on_key(key(KeyCode::End));
         s.update(only_second.clone(), t0() + Duration::seconds(69));
-        assert!(text(&s).contains("emcd-18"));
+        assert!(text(&s).contains("blog-18"));
         s.update(only_second, t0() + Duration::seconds(71));
-        assert!(!text(&s).contains("emcd-18"), "{}", text(&s));
+        assert!(!text(&s).contains("blog-18"), "{}", text(&s));
         assert!(text(&s).contains("personal-46"));
     }
 
@@ -821,9 +821,9 @@ mod tests {
         assert_eq!(s.on_key(key(KeyCode::Left)), TopAction::Collapse(0));
         let t = text(&s);
         assert!(!t.contains("Running one"), "{t}");
-        assert!(t.contains("▶ emcd-18"), "{t}");
+        assert!(t.contains("▶ blog-18"), "{t}");
         assert_eq!(s.on_key(key(KeyCode::Right)), TopAction::Expand(0));
-        assert!(text(&s).contains("▼ emcd-18"));
+        assert!(text(&s).contains("▼ blog-18"));
         assert!(text(&s).contains("Running one"));
     }
 }

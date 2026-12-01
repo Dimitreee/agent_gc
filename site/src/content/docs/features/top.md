@@ -9,10 +9,10 @@ Start cost is half the story; the other half is how much a session piles up as i
 ```
 agent-gc top · 3 sessions · 2 agents running                          h service  q quit
 SESSION / AGENT                        CTX           +10m STATE   CMP MODEL      AGO
-▼ emcd-18      ~/EMCD                 712k ████████  +40k idle      1 opus-5-5    3m
-    └ ac9ed17e general-purpose Geo gap 130k ██          — running   0 opus-5-5    1h
+▼ blog-18      ~/blog                 712k ████████  +40k idle      1 opus-5-5    3m
+    └ ac9ed17e general-purpose Fix bug 130k ██          — running   0 opus-5-5    1h
     +12 done
-▶ emcd-7b      ~/EMCD                  23k ▍           — idle      0 opus-5-5    2h
+▶ blog-7b      ~/blog                  23k ▍           — idle      0 opus-5-5    2h
 ```
 
 - **CTX** is the context the last model reply carried (input + cache read + cache write tokens): yellow from 150k, red from 300k or after a compaction (`top_warn_tokens` / `top_alert_tokens` in the settings). **+10m** is how much it grew in the last 10 minutes, **CMP** how many times it was compacted (`…` while still counting).
