@@ -473,7 +473,6 @@ fn thousands(n: u32) -> String {
     out
 }
 
-/// A repository source named relative to the repository.
 /// One `scan` row; `≈` only on estimates, with the column kept aligned.
 fn scan_row(s: &agent_gc_core::Source) -> String {
     let state = if s.enabled { "on " } else { "off" };
@@ -486,6 +485,7 @@ fn scan_row(s: &agent_gc_core::Source) -> String {
     )
 }
 
+/// A repository source named relative to the repository.
 fn repo_source_label(s: &agent_gc_core::Source) -> String {
     use agent_gc_core::SourceKind;
     match s.kind {
