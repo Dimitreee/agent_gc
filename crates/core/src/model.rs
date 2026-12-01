@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AgentKind {
     Claude,
+    Codex,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -66,6 +67,7 @@ pub enum GarbageKind {
     IdleSession,
     Worktree,
     WorktreePrune,
+    FileHistory,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

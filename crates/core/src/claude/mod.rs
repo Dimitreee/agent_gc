@@ -11,7 +11,7 @@ use std::path::Path;
 use anyhow::Result;
 
 use crate::agent::Agent;
-use crate::gc::heaps::{PluginTempHeap, PluginVersionHeap, TranscriptHeap};
+use crate::gc::heaps::{FileHistoryHeap, PluginTempHeap, PluginVersionHeap, TranscriptHeap};
 use crate::gc::Heap;
 use crate::model::{Installation, Measurement, Source};
 use crate::store::Store;
@@ -39,12 +39,16 @@ impl Agent for ClaudeAgent {
     ) -> Result<()> {
         toggle::set_enabled(inst, store, source_id, on)
     }
+    fn mcp_commands(&self, inst: &Installation) -> Vec<String> {
+        crate::engine::mcp_commands(std::slice::from_ref(inst))
+    }
     fn heaps(&self, inst: &Installation) -> Vec<Box<dyn Heap>> {
         let dir = || inst.config_dir.clone();
         vec![
             Box::new(TranscriptHeap { config_dir: dir() }),
             Box::new(PluginTempHeap { config_dir: dir() }),
             Box::new(PluginVersionHeap { config_dir: dir() }),
+            Box::new(FileHistoryHeap { config_dir: dir() }),
         ]
     }
 }

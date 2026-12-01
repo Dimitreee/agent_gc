@@ -105,7 +105,10 @@ impl Engine {
             home,
             env,
             store: Store::open(data)?,
-            agents: vec![Box::new(crate::claude::ClaudeAgent)],
+            agents: vec![
+                Box::new(crate::claude::ClaudeAgent),
+                Box::new(crate::codex::CodexAgent),
+            ],
             procs: Box::new(procs::SystemProcesses),
             trasher: Box::new(cleanup::SystemTrash),
         })
@@ -168,7 +171,7 @@ impl Engine {
     pub fn snapshot(&self) -> Snapshot {
         let installs: Vec<Installation> = self.installs().into_iter().map(|(_, i)| i).collect();
         let table = self.procs.list();
-        let mcp = mcp_commands(&installs);
+        let mcp = self.mcp_commands();
         let mut registry = self.store.registry();
         procs::update_registry(&table, &mut registry, &mcp);
         let _ = self.store.save_registry(&registry);
@@ -185,14 +188,21 @@ impl Engine {
         s
     }
 
+    /// Command lines of every configured MCP server, across all agents.
+    fn mcp_commands(&self) -> Vec<String> {
+        self.installs()
+            .into_iter()
+            .flat_map(|(i, inst)| self.agents[i].mcp_commands(&inst))
+            .collect()
+    }
+
     /// A cheap look at the processes: remember the helpers of running agents
     /// (so they are known once their agent dies) and return the agents' pids.
     pub fn observe(&self) -> Vec<u32> {
         let table = self.procs.list();
         let mut registry = self.store.registry();
         let before = registry.clone();
-        let installs: Vec<Installation> = self.installs().into_iter().map(|(_, i)| i).collect();
-        procs::update_registry(&table, &mut registry, &mcp_commands(&installs));
+        procs::update_registry(&table, &mut registry, &self.mcp_commands());
         if registry != before {
             let _ = self.store.save_registry(&registry);
         }
@@ -432,7 +442,7 @@ impl Engine {
 }
 
 /// Exact command lines of every configured MCP server, for orphan matching.
-fn mcp_commands(installs: &[Installation]) -> Vec<String> {
+pub(crate) fn mcp_commands(installs: &[Installation]) -> Vec<String> {
     installs
         .iter()
         .flat_map(|inst| mcp_scopes(&read_json(&claude_json(&inst.config_dir))))

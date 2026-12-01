@@ -72,10 +72,10 @@
     <header>
       {#if report && report.installs.length > 1}
         <select bind:value={selected} onchange={() => (expanded = false)}>
-          {#each report.installs as i}<option value={i.install.id}>Claude · {i.install.label}</option>{/each}
+          {#each report.installs as i}<option value={i.install.id}>{i.install.agent} · {i.install.label}</option>{/each}
         </select>
       {:else}
-        <span class="label">{install ? `Claude · ${install.install.label}` : "Agent GC"}</span>
+        <span class="label">{install ? `${install.install.agent} · ${install.install.label}` : "Agent GC"}</span>
       {/if}
       <button class="icon" title={t(lang, "rescan")} disabled={busy} onclick={() => run(api.rescan)}>{busy ? "…" : "↻"}</button>
     </header>

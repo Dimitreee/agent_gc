@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod claude;
 pub mod cleanup;
+pub mod codex;
 pub mod config_edit;
 pub mod engine;
 pub mod gc;
