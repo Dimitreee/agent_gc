@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
 use crate::budget::{self, RepoBudget, RepoInstallBudget};
+use crate::claude::repo_sources::{self, McpApproval};
 use crate::claude::source_heap::ContextSourceHeap;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::claude::{measure, sources};
@@ -18,7 +19,8 @@ use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::pacer::{self, PacerState};
 use crate::gc::{Collector, Generation, Heap, Snapshot};
-use crate::model::{AgentKind, GarbageItem, Installation, Scope, Source};
+use crate::mcp_probe::Probing;
+use crate::model::{AgentKind, GarbageItem, Installation, Scope, Source, SourceKind};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
 use crate::worktrees;
@@ -322,13 +324,35 @@ impl Engine {
             budget::BudgetFile::Budget(n) => Some(n),
             _ => None,
         };
-        let repo_sources = crate::claude::repo_sources::repo_sources(&repo);
-        let repo_part: u32 = repo_sources.iter().map(|s| s.tokens).sum();
-        let now = Utc::now();
         let full = matches!(pass, Pass::Full(_));
+        // Each installation approves the repository's .mcp.json servers on
+        // its own; a server listed loads in at least one of them.
+        let approvals: Vec<McpApproval> = if installs.is_empty() {
+            vec![McpApproval::read(&repo, None)]
+        } else {
+            installs
+                .iter()
+                .map(|(_, inst)| McpApproval::read(&repo, Some(&inst.config_dir)))
+                .collect()
+        };
+        let probing = if full {
+            Probing::Start(&self.store)
+        } else {
+            Probing::cached(&self.store)
+        };
+        let repo_sources = repo_sources::repo_sources(&repo, &probing, &|name| {
+            approvals.iter().any(|a| a.loads(name))
+        });
+        let now = Utc::now();
         let installs = installs
             .into_iter()
-            .map(|(i, inst)| {
+            .zip(approvals)
+            .map(|((i, inst), approval)| {
+                let repo_part: u32 = repo_sources
+                    .iter()
+                    .filter(|s| s.kind != SourceKind::McpServer || approval.loads(&s.name))
+                    .map(|s| s.tokens)
+                    .sum();
                 let mut cwds = self.folder_cwds(&inst.config_dir, full);
                 let files = measure::repo_transcripts(&inst.config_dir, &repo, &mut cwds);
                 if cwds.changed {
@@ -971,6 +995,45 @@ mod tests {
                 .join("y.jsonl"),
         );
         (home, repo, cfg, marker)
+    }
+
+    #[test]
+    fn repo_part_counts_mcp_servers_the_installation_approved() {
+        use crate::claude::sources::fixture::fixture_path;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+        fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"db":
+                {"command": fixture_path("fake_mcp.sh"), "args": []}}})
+            .to_string(),
+        )
+        .unwrap();
+        for name in ["a", "b"] {
+            let cfg = home.join(format!(".claude-{name}"));
+            fs::create_dir_all(cfg.join("projects/p")).unwrap();
+            fs::write(cfg.join("projects/p/s.jsonl"), "{}\n").unwrap();
+        }
+        fs::write(
+            home.join(".claude-a/.claude.json"),
+            serde_json::json!({"projects": {repo.display().to_string():
+                {"enabledMcpjsonServers": ["db"]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let r = engine(&home).repo_budget(&repo).unwrap();
+        let db = r
+            .repo_sources
+            .iter()
+            .find(|s| s.id == "repo:mcp:db")
+            .unwrap();
+        assert!(db.tokens > 0);
+        let a = r.installs.iter().find(|i| i.label.ends_with("-a")).unwrap();
+        let b = r.installs.iter().find(|i| i.label.ends_with("-b")).unwrap();
+        assert_eq!(a.repo_part, b.repo_part + db.tokens);
     }
 
     #[test]

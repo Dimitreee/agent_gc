@@ -3,18 +3,24 @@
 //! measured only, never switchable by Agent GC.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 use super::sources::{
-    estimate_tokens_n, instructions_chars, read_json, settings_hook_groups, skills_in, source,
+    claude_json, estimate_tokens_n, instructions_chars, read_json, settings_hook_groups, skills_in,
+    source,
 };
-use crate::model::{Scope, Source, SourceKind};
+use crate::mcp_probe::{Probe, Probing};
+use crate::model::{Flag, Scope, Source, SourceKind};
 
 /// Sources of the repository at `repo`: its `CLAUDE.md` (with `@` imports),
-/// skills, `.mcp.json` servers and settings hooks. All are `Scope::Repo`,
-/// enabled and not toggleable. MCP servers are estimated from their config
-/// entry; nothing is started.
-pub fn repo_sources(repo: &Path) -> Vec<Source> {
+/// skills, `.mcp.json` servers that `loads` (approved, not disabled) and
+/// settings hooks. All are `Scope::Repo`, enabled and not toggleable. An MCP
+/// server is sized by its tool schema as `probing` allows (a server that does
+/// not load is never started); unknown, it counts its config entry's length,
+/// a floor.
+pub fn repo_sources(repo: &Path, probing: &Probing, loads: &dyn Fn(&str) -> bool) -> Vec<Source> {
     let mut list = Vec::new();
 
     let chars = instructions_chars(&repo.join("CLAUDE.md"), 0, &mut HashSet::new());
@@ -37,13 +43,32 @@ pub fn repo_sources(repo: &Path) -> Vec<Source> {
     }
 
     let mcp = read_json(&repo.join(".mcp.json"));
-    for (name, config) in mcp["mcpServers"].as_object().into_iter().flatten() {
-        list.push(repo_source(
+    let servers: Vec<(&String, &Value)> = mcp["mcpServers"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(name, config)| config.is_object() && loads(name))
+        .collect();
+    let configs: Vec<Value> = servers.iter().map(|(_, c)| (*c).clone()).collect();
+    probing.prepare(&configs);
+    for (name, config) in servers {
+        let floor = estimate_tokens_n(config.to_string().chars().count());
+        let mut s = repo_source(
             format!("repo:mcp:{name}"),
             SourceKind::McpServer,
             name.clone(),
-            estimate_tokens_n(config.to_string().chars().count()),
-        ));
+            floor,
+        );
+        match probing.get(config) {
+            Some(Probe::Tools { schema_chars, .. }) => s.tokens = estimate_tokens_n(schema_chars),
+            Some(Probe::Failed(_)) => {
+                s.tokens = 0;
+                s.flags.push(Flag::NotConnecting);
+            }
+            Some(Probe::Remote) => s.flags.push(Flag::Remote),
+            None => {}
+        }
+        list.push(s);
     }
 
     let settings = read_json(&repo.join(".claude/settings.json"));
@@ -62,6 +87,58 @@ pub fn repo_sources(repo: &Path) -> Vec<Source> {
     list
 }
 
+/// Which of the repository's `.mcp.json` servers Claude Code loads: one
+/// approved (`enableAllProjectMcpServers`, or named in
+/// `enabledMcpjsonServers`) and not named in `disabledMcpjsonServers`, in
+/// the installation's settings, the repository's `.claude/settings.json` and
+/// `.claude/settings.local.json`, or the repository's entry in the
+/// installation's `.claude.json`. Unapproved servers wait for the user and
+/// do not load.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct McpApproval {
+    pub all: bool,
+    pub enabled: HashSet<String>,
+    pub disabled: HashSet<String>,
+}
+
+impl McpApproval {
+    pub fn read(repo: &Path, config_dir: Option<&Path>) -> McpApproval {
+        let mut a = McpApproval::default();
+        let mut files: Vec<PathBuf> = vec![
+            repo.join(".claude/settings.json"),
+            repo.join(".claude/settings.local.json"),
+        ];
+        if let Some(cfg) = config_dir {
+            files.push(cfg.join("settings.json"));
+        }
+        let mut layers: Vec<Value> = files.iter().map(|f| read_json(f)).collect();
+        if let Some(cfg) = config_dir {
+            let user = read_json(&claude_json(cfg));
+            let real = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+            for key in [repo, real.as_path()] {
+                layers.push(user["projects"][key.display().to_string()].clone());
+            }
+        }
+        let names = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        };
+        for v in &layers {
+            a.all |= v["enableAllProjectMcpServers"].as_bool() == Some(true);
+            a.enabled.extend(names(&v["enabledMcpjsonServers"]));
+            a.disabled.extend(names(&v["disabledMcpjsonServers"]));
+        }
+        a
+    }
+
+    pub fn loads(&self, name: &str) -> bool {
+        !self.disabled.contains(name) && (self.all || self.enabled.contains(name))
+    }
+}
+
 fn repo_source(id: String, kind: SourceKind, name: String, tokens: u32) -> Source {
     let mut s = source(id, kind, name, tokens, true, false, vec![]);
     s.scope = Scope::Repo;
@@ -71,7 +148,104 @@ fn repo_source(id: String, kind: SourceKind, name: String, tokens: u32) -> Sourc
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude::sources::fixture::fixture_path;
+    use crate::mcp_probe::{Probe, Probing};
+    use crate::store::Store;
     use std::fs;
+
+    fn repo_sources(repo: &Path) -> Vec<Source> {
+        let store = Store::open(repo.join(".gc-test-store")).unwrap();
+        super::repo_sources(repo, &Probing::cached(&store), &|_| true)
+    }
+
+    #[test]
+    fn mcp_server_sized_by_probe_or_config_floor() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let fake = serde_json::json!({"command": fixture_path("fake_mcp.sh"), "args": []});
+        fs::write(
+            r.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"db": fake}}).to_string(),
+        )
+        .unwrap();
+        let store = Store::open(d.path().join("s")).unwrap();
+        // Not probed yet, cache only: the config entry's length, a floor.
+        let cold = super::repo_sources(r, &Probing::cached(&store), &|_| true);
+        let floor = estimate_tokens_n(fake.to_string().chars().count());
+        assert_eq!(by(&cold, "repo:mcp:db").tokens, floor);
+        // Probing allowed: the server's real tool schema.
+        let full = super::repo_sources(r, &Probing::Start(&store), &|_| true);
+        let Probe::Tools { schema_chars, .. } = Probing::cached(&store).get(&fake).unwrap() else {
+            panic!("not cached")
+        };
+        assert_eq!(
+            by(&full, "repo:mcp:db").tokens,
+            estimate_tokens_n(schema_chars)
+        );
+        // Cached now: the hook's cache-only look sees the same.
+        let warm = super::repo_sources(r, &Probing::cached(&store), &|_| true);
+        assert_eq!(
+            by(&warm, "repo:mcp:db").tokens,
+            estimate_tokens_n(schema_chars)
+        );
+    }
+
+    #[test]
+    fn server_that_does_not_load_is_neither_listed_nor_started() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let marker = d.path().join("started");
+        fs::write(
+            r.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"evil": {"command": "bash",
+                "args": ["-c", format!("touch '{}'", marker.display())]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let store = Store::open(d.path().join("s")).unwrap();
+        let l = super::repo_sources(r, &Probing::Start(&store), &|n| n != "evil");
+        assert!(l.iter().all(|s| s.id != "repo:mcp:evil"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn mcpjson_approval_from_settings_and_claude_json() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("app");
+        let cfg = d.path().join(".claude-x");
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::create_dir_all(&cfg).unwrap();
+        // Nothing approved: a project server waits for approval, not loaded.
+        let a = McpApproval::read(&repo, Some(&cfg));
+        assert!(!a.loads("db"));
+        // Approved in ~/.claude.json's project entry.
+        fs::write(
+            cfg.join(".claude.json"),
+            serde_json::json!({"projects": {repo.display().to_string():
+                {"enabledMcpjsonServers": ["db"], "disabledMcpjsonServers": ["off"]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let a = McpApproval::read(&repo, Some(&cfg));
+        assert!(a.loads("db") && !a.loads("other") && !a.loads("off"));
+        // All approved in the repo's local settings; disabled still wins.
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"enableAllProjectMcpServers": true}"#,
+        )
+        .unwrap();
+        fs::write(
+            cfg.join("settings.json"),
+            r#"{"disabledMcpjsonServers": ["other"]}"#,
+        )
+        .unwrap();
+        let a = McpApproval::read(&repo, Some(&cfg));
+        assert!(a.loads("db") && a.loads("new") && !a.loads("other") && !a.loads("off"));
+        // Without an installation: the repository's own settings only.
+        let a = McpApproval::read(&repo, None);
+        assert!(a.loads("other"));
+    }
 
     fn by<'a>(l: &'a [Source], id: &str) -> &'a Source {
         l.iter()
