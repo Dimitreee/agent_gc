@@ -1,6 +1,7 @@
 //! `agent-gc scan [--json]`, `agent-gc clean [--dry-run] [--yes]`,
 //! `agent-gc restore [id]` and `agent-gc toggle`.
 
+mod limits;
 mod notice;
 mod service;
 mod statusline;
@@ -12,7 +13,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc notify on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc notify on|off | agent-gc limits on|off|status";
 
 use anyhow::Context as _;
 
@@ -135,6 +136,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             Ok(())
         }
         Some("auto") => auto(&engine, args.get(1).map(String::as_str)),
+        Some("limits") => limits::limits(&engine, args.get(1).map(String::as_str)),
         Some("notify") => notice::notify(&engine, args.get(1).map(String::as_str)),
         Some("daemon") => daemon(&engine),
         Some("restore") => {
