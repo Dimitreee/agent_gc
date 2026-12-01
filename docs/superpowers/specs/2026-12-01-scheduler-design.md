@@ -130,8 +130,8 @@
 - `agent-gc: stopped — same error 4 times in a row. Stop and tell the user what you are trying to do and what blocks you.`
 - `agent-gc: warned — 80% of the 5-hour subscription window used (resets 18:40). Avoid starting new research.`
 - `agent-gc: warned — context is 312k tokens. Suggest /compact or a fresh session to the user.`
-- `agent-gc: warned — subagent used 160k of its 240k quota. Wrap up and report.`
-- `agent-gc: stopped — subagent quota of 240k tokens used. Return what you have found to the parent.`
+- `agent-gc: warned — subagent used 110k of its 230k quota. Wrap up and report.`
+- `agent-gc: stopped — subagent quota of 230k tokens used. Return what you have found to the parent.`
 
 ### Снятие остановки
 
@@ -145,7 +145,7 @@
 - `enabled` (ставит `on`);
 - `window_warn_pct` = 80;
 - `session_warn_tokens` = 300 000;
-- `subagent_soft_tokens`, `subagent_hard_tokens` — значения по умолчанию считаем по транскриптам пользователя (см. ниже), до этого 160 000 / 240 000;
+- `subagent_soft_tokens`, `subagent_hard_tokens` — по умолчанию 110 000 / 230 000 — посчитаны по транскриптам пользователя (см. «Пороги по данным» и «Проверено»);
 - пороги брейнлага из таблицы в «Целях».
 
 Переопределение на уровне репо через `.agent-gc.toml` (секция `[sched]`) — только когда `feat/repo-budget` (issue #7) с этим файлом будет в `main`. До этого — не делаем.
@@ -170,7 +170,7 @@ SESSION              CTX    STATUS
 - распределение суммарных токенов субагентов → мягкий порог ≈ p75, жёсткий ≈ p95 (округлить);
 - сколько раз пороги брейнлага сработали бы на истории → если основная сессия остановилась бы чаще раза в день на нормальной работе, пороги поднимаем.
 
-Замер запускается на машине пользователя в ходе реализации (исполнитель работает локально). Результат — в описание PR, сами значения — в настройки по умолчанию; 160k/240k — только заглушки до замера.
+Замер запускается на машине пользователя в ходе реализации (исполнитель работает локально). Результат — в описание PR, сами значения — в настройки по умолчанию: 110k/230k (см. «Проверено»).
 
 ## Проверить первым шагом (до кода)
 
