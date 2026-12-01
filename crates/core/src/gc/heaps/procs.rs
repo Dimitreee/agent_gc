@@ -11,7 +11,7 @@ use chrono::Utc;
 use crate::gc::graveyard::TTL_PROCESS;
 use crate::gc::{Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::{GarbageKind, Installation};
-use crate::procs::{is_agent, is_orphaned, Proc, IDLE_AFTER};
+use crate::procs::{ancestors, is_agent, is_mcp, is_orphaned, Proc, IDLE_AFTER};
 use crate::store::JournalEntry;
 
 fn shorten(s: &str) -> String {
@@ -43,30 +43,39 @@ fn process(kind: GarbageKind, p: &Proc, label: String, last_touch: Option<System
     }
 }
 
-/// Helpers of a dead agent: re-parented to init/launchd/systemd and either
-/// recorded as a direct child of an agent, or running a configured MCP
-/// command exactly. Agent processes themselves are never objects here.
+/// Helpers of a dead agent. A process is one when no agent is among its
+/// ancestors any more and either it was recorded while its agent lived (pid
+/// and start time), or it or an ancestor runs a configured MCP command and
+/// was re-parented to init/launchd/systemd. Agent processes themselves are
+/// never objects here. Each process is its own object, suspended and later
+/// ended on its own: never a process group, which may hold processes that
+/// are not ours.
 pub struct OrphanHeap;
 
 impl OrphanHeap {
     fn object(snap: &Snapshot, p: &Proc) -> Option<Object> {
         // Never system processes, nor ones whose command line cannot be read
         // (an empty line would match an empty configured command).
-        if p.pid <= 1 || p.cmdline.trim().is_empty() {
+        if p.pid <= 1 || p.cmdline.trim().is_empty() || is_agent(p) {
             return None;
         }
-        let known = snap
+        let id = format!("{}:{}", p.pid, p.start_time);
+        if snap.held.contains(&id) {
+            return None;
+        }
+        let chain = ancestors(&snap.procs, p);
+        if chain.iter().any(|a| is_agent(a)) {
+            return None;
+        }
+        let recorded = snap
             .registry
             .children
             .get(&p.pid)
-            .is_some_and(|r| r.start_time == p.start_time)
-            || snap
-                .mcp_commands
-                .iter()
-                .any(|c| c.trim() == p.cmdline.trim());
-        let id = format!("{}:{}", p.pid, p.start_time);
-        let held = snap.held.contains(&id);
-        (!is_agent(p) && is_orphaned(&snap.procs, p) && known && !held).then(|| {
+            .is_some_and(|r| r.start_time == p.start_time);
+        let launched = std::iter::once(p)
+            .chain(chain.iter().copied())
+            .any(|q| is_mcp(q, &snap.mcp_commands) && is_orphaned(&snap.procs, q));
+        (recorded || launched).then(|| {
             process(
                 GarbageKind::OrphanProcess,
                 p,
@@ -257,7 +266,7 @@ mod tests {
             p(101, 100, "node /x/serena-mcp", 2),
             p(102, 101, "python serena", 3),
         ];
-        update_registry(&alive, &mut reg);
+        update_registry(&alive, &mut reg, &[]);
         // Only direct children (MCP servers, hooks) are remembered: a dev
         // server the agent started through a shell is the user's to keep.
         assert_eq!(reg.children.keys().collect::<Vec<_>>(), [&101]);
@@ -266,7 +275,7 @@ mod tests {
             p(101, 1, "node /x/serena-mcp", 2),
             p(102, 101, "python serena", 3),
         ];
-        update_registry(&after, &mut reg);
+        update_registry(&after, &mut reg, &[]);
         let items = orphans(&after, &reg, &[]);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, GarbageKind::OrphanProcess);
@@ -362,6 +371,77 @@ mod tests {
         let mut s = snap(&t, &ProcessRegistry::default(), &mcp);
         s.held.insert("200:9".into());
         assert!(garbage_of(OrphanHeap, s).is_empty());
+    }
+
+    /// npx: the agent starts `npm exec pkg`, which starts the real server.
+    fn npx_tree(agent_alive: bool) -> Vec<Proc> {
+        let mut t = vec![
+            p(201, 100, "npm exec @scope/srv /vault", 2),
+            p(202, 201, "node /Users/me/.npm/_npx/ab12/node_modules/.bin/srv /vault", 3),
+            // The agent's Bash tool: what runs under it belongs to the user.
+            p(203, 100, "/bin/zsh -c npm run dev", 4),
+            p(204, 203, "node /code/app/node_modules/.bin/vite", 5),
+        ];
+        if agent_alive {
+            t.insert(0, p(100, 50, "/opt/homebrew/bin/claude", 1));
+        } else {
+            for x in &mut t {
+                if x.ppid == 100 {
+                    x.ppid = 1;
+                }
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn npx_server_grandchild_is_collected_but_not_a_shells_child() {
+        let mcp = ["npx -y @scope/srv /vault".to_string()];
+        let mut reg = ProcessRegistry::default();
+        update_registry(&npx_tree(true), &mut reg, &mcp);
+        let mut known: Vec<_> = reg.children.keys().copied().collect();
+        known.sort();
+        assert_eq!(known, [201, 202, 203], "the server subtree, and the shell itself");
+        let after = npx_tree(false);
+        update_registry(&after, &mut reg, &mcp);
+        let mut ids: Vec<_> = orphans(&after, &reg, &[]).into_iter().map(|i| i.id).collect();
+        ids.sort();
+        // The wrapper and the real server; the dev server stays the user's.
+        assert_eq!(ids, ["201:2", "202:3", "203:4"]);
+    }
+
+    #[test]
+    fn npx_server_whose_wrapper_already_exited_is_collected() {
+        let mcp = ["npx -y @scope/srv /vault".to_string()];
+        let mut reg = ProcessRegistry::default();
+        update_registry(&npx_tree(true), &mut reg, &mcp);
+        // The wrapper exits with the agent; the server is re-parented to launchd.
+        let after = [p(202, 1, "node /Users/me/.npm/_npx/ab12/node_modules/.bin/srv /vault", 3)];
+        update_registry(&after, &mut reg, &mcp);
+        let ids: Vec<_> = orphans(&after, &reg, &[]).into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["202:3"]);
+    }
+
+    #[test]
+    fn server_under_an_orphaned_configured_launcher_is_collected_without_registry() {
+        // Agent GC was not running while the agent lived: nothing recorded.
+        let t = npx_tree(false);
+        let mcp = ["npx -y @scope/srv /vault".to_string()];
+        let mut ids: Vec<_> = orphans(&t, &ProcessRegistry::default(), &mcp)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["201:2", "202:3"]);
+    }
+
+    #[test]
+    fn recorded_server_under_a_live_agent_is_kept() {
+        let mcp = ["npx -y @scope/srv /vault".to_string()];
+        let t = npx_tree(true);
+        let mut reg = ProcessRegistry::default();
+        update_registry(&t, &mut reg, &mcp);
+        assert!(orphans(&t, &reg, &mcp).is_empty());
     }
 
     #[test]

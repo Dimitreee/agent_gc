@@ -44,7 +44,8 @@ git -C "$REPO" worktree add -q -b wt "$WT"
 GD=$(git -C "$WT" rev-parse --absolute-git-dir)
 touch -t "$(ago 4)" "$WT" "$GD/HEAD" "$GD/logs/HEAD"
 cat > "$HOME/.claude.json" <<JSON
-{"projects": {"$REPO": {}}, "mcpServers": {"vault": {"command": "sleep", "args": ["777"]}}}
+{"projects": {"$REPO": {}}, "mcpServers": {"vault": {"command": "sleep", "args": ["777"]},
+ "srv": {"command": "npx", "args": ["-y", "fake-srv", "779", "-c", "sleep 779 & wait"]}}}
 JSON
 mkdir -p "$HOME/.claude/skills/demo"; printf -- '---\nname: demo\ndescription: d\n---\n' > "$HOME/.claude/skills/demo/SKILL.md"
 
@@ -84,6 +85,31 @@ kill -9 "$AGENT"; T0=$(date +%s)
 for i in $(seq 1 20); do [[ "$(state "$HELPER")" == T* ]] && break; sleep 0.5; done
 T1=$(date +%s)
 check "its helper is suspended within 10 s of the exit ($((T1-T0)) s)" '[[ "$(state "$HELPER")" == T* ]]'
+
+echo "== live: an MCP server started through npx (issue #3)"
+# The agent runs `npx -y fake-srv …`, which shows up as `npm exec fake-srv …`
+# and starts the real server as its child; the agent's shell starts a dev server.
+cat > "$ROOT/agent.sh" <<'SH'
+exec -a "npm exec fake-srv 779" bash -c 'sleep 779 & wait' &
+bash -c 'sleep 780 & wait' &
+wait
+SH
+bash -c "exec -a claude bash $ROOT/agent.sh" >/dev/null 2>&1 &
+AGENT2=$!; PIDS+=("$AGENT2"); sleep 1
+WRAP=$(pgrep -P "$AGENT2" -f "^npm exec" | head -1); PIDS+=("$WRAP")
+SERVER=$(pgrep -P "$WRAP" sleep | head -1); PIDS+=("$SERVER")
+SHELL_=$(pgrep -P "$AGENT2" -f "sleep 780 & wait" | head -1); PIDS+=("$SHELL_")
+DEV=$(pgrep -P "$SHELL_" sleep | head -1); PIDS+=("$DEV")
+check "npx tree is up (wrapper $WRAP, server $SERVER, dev $DEV)" '[ -n "$WRAP" ] && [ -n "$SERVER" ] && [ -n "$DEV" ]'
+sleep 12   # one agent poll records the server's subtree
+kill -9 "$AGENT2"
+for i in $(seq 1 20); do [[ "$(state "$SERVER")" == T* ]] && break; sleep 0.5; done
+check "the real server (agent's grandchild) is suspended" '[[ "$(state "$SERVER")" == T* ]]'
+check "the npm exec wrapper is suspended" '[[ "$(state "$WRAP")" == T* ]]'
+check "the dev server under the agent's shell keeps running" '[[ "$(state "$DEV")" != T* ]]'
+SID=$("$BIN" restore | awk -v p="$SERVER:" '$0 ~ "orphaned helper · sleep 779" {print $1}' | head -1)
+"$BIN" restore "$SID" >/dev/null
+sleep 1; check "restored server runs again" '[[ "$(state "$SERVER")" != T* ]]'
 
 echo "== restore"
 LIST=$("$BIN" restore)
