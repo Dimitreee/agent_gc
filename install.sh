@@ -9,7 +9,7 @@ dir="${AGENT_GC_INSTALL_DIR:-$HOME/.local/bin}"
 case "$(uname -s)-$(uname -m)" in
   Darwin-*) asset="agent-gc-cli-macos.tar.gz" ;;
   Linux-x86_64 | Linux-amd64) asset="agent-gc-cli-linux-x86_64.tar.gz" ;;
-  *) echo "agent-gc: no prebuilt binary for $(uname -s) $(uname -m); try: cargo install agent-gc" >&2; exit 1 ;;
+  *) echo "agent-gc: no prebuilt binary for $(uname -s) $(uname -m); build from source: https://github.com/Dimitreee/agent_gc#build" >&2; exit 1 ;;
 esac
 
 base="https://github.com/$repo/releases/latest/download"

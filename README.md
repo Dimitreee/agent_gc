@@ -21,7 +21,6 @@ Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_
 brew install dimitreee/tap/agent-gc                 # CLI, macOS and Linux
 brew install --cask dimitreee/tap/agent-gc-app      # menu bar app, macOS
 npx agent-gc-cli                                    # or: npm i -g agent-gc-cli
-cargo install agent-gc                              # from source
 curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
 ```
 

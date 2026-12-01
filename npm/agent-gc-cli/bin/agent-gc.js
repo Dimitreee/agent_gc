@@ -5,7 +5,7 @@ const { binaryPackage } = require("./platform.js");
 
 const pkg = binaryPackage(process.platform, process.arch);
 if (!pkg) {
-  console.error(`agent-gc: no prebuilt binary for ${process.platform}-${process.arch}. Install with \`cargo install agent-gc\` instead.`);
+  console.error(`agent-gc: no prebuilt binary for ${process.platform}-${process.arch}. See https://github.com/Dimitreee/agent_gc#build to build it from source.`);
   process.exit(1);
 }
 let binary;
