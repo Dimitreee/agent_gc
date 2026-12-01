@@ -2,6 +2,7 @@
 
 pub mod fp;
 pub mod journal;
+pub mod lag;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

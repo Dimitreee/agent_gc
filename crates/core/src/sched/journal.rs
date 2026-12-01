@@ -58,7 +58,7 @@ fn stringify(v: &Value) -> String {
     }
 }
 
-fn edit_rec(tool: &str, input: &Value) -> Option<EditRec> {
+pub(crate) fn edit_rec(tool: &str, input: &Value) -> Option<EditRec> {
     let file = input.get("file_path")?.as_str()?.to_string();
     let (old, new) = match tool {
         "Edit" => (
