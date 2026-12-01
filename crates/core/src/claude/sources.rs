@@ -9,10 +9,11 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::measure::{self, HookOutput};
+use super::measure::{self, ContextSeen, HookOutput};
 use crate::mcp_probe::{Probe, Probing};
 use crate::model::{Flag, Installation, Source, SourceKind};
 use crate::store::Store;
+use crate::tokens::measured_tokens;
 
 pub const UNUSED_DAYS: u32 = 30;
 const RECENT_SESSIONS: usize = 5;
@@ -87,6 +88,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
         ),
     };
     let n_sessions = recent.len().max(1) as u32;
+    let seen = newest_seen(&recent);
     let all_runs: HashSet<String> = recent
         .iter()
         .flat_map(|s| s.commands.iter().cloned())
@@ -145,7 +147,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
     let mut all_mcp: Vec<Value> = plugins
         .iter()
         .filter(|p| p.enabled)
-        .flat_map(|p| p.mcp.iter().cloned())
+        .flat_map(|p| p.mcp.iter().map(|(_, c)| c.clone()))
         .collect();
     all_mcp.extend(
         mcp_scopes(&user_json)
@@ -174,13 +176,20 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
         }
         let mut tokens =
             estimate_tokens_n(plugin_chars.get(&p.key).copied().unwrap_or(0)) / n_sessions;
+        let mut approx = false;
         if p.enabled {
-            for server in &p.mcp {
-                if let Some(Probe::Tools { schema_chars, .. }) = probing.get(server) {
-                    tokens += estimate_tokens_n(schema_chars);
-                }
+            for (name, server) in &p.mcp {
+                let part = format!(
+                    "plugin_{}_{}",
+                    tool_name_part(&p.short),
+                    tool_name_part(name)
+                );
+                let size = mcp_size(probing.get(server).as_ref(), &seen, &part);
+                tokens += size.tokens;
+                approx |= size.approx;
             }
         }
+        tokens += plugin_agent_tokens(&seen, &p.short);
         let mcp_prefix = format!("mcp__plugin_{}_", tool_name_part(&p.short));
         let command_prefix = format!("{}:", p.short);
         let plugin_used = newest(
@@ -204,6 +213,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
             flags,
         );
         plugin.last_used = plugin_used.map(DateTime::from);
+        plugin.approx = approx;
         list.push(plugin);
         if p.enabled {
             for s in &p.skills {
@@ -222,6 +232,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
                     on,
                     at,
                     full,
+                    &seen,
                 ));
             }
         }
@@ -236,24 +247,20 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
             on,
             at,
             full,
+            &seen,
         ));
     }
 
     for (scope, servers) in mcp_scopes(&user_json) {
         for (name, config) in servers {
             let mut flags = Vec::new();
-            let tokens = match probing.get(&config) {
-                Some(Probe::Tools { schema_chars, .. }) => estimate_tokens_n(schema_chars),
-                Some(Probe::Failed(_)) => {
-                    flags.push(Flag::NotConnecting);
-                    0
-                }
-                Some(Probe::Remote) => {
-                    flags.push(Flag::Remote);
-                    0
-                }
-                None => 0,
-            };
+            let probe = probing.get(&config);
+            match probe {
+                Some(Probe::Failed(_)) => flags.push(Flag::NotConnecting),
+                Some(Probe::Remote) => flags.push(Flag::Remote),
+                _ => {}
+            }
+            let size = mcp_size(probe.as_ref(), &seen, &tool_name_part(&name));
             let at = used
                 .get(&format!("mcp__{}", tool_name_part(&name)))
                 .copied();
@@ -264,11 +271,12 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
                 format!("mcp:{scope}:{name}"),
                 SourceKind::McpServer,
                 mcp_label(&scope, &name),
-                tokens,
+                size.tokens,
                 true,
                 true,
                 flags,
             );
+            server.approx = size.approx;
             server.last_used = at.map(DateTime::from);
             list.push(server);
         }
@@ -340,8 +348,8 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
 
     // One row per id: a live entry wins over a switched-off twin of the same
     // name, and a skill found twice is listed once (the UI keys rows by id).
-    let mut seen = HashSet::new();
-    list.retain(|s| seen.insert(s.id.clone()));
+    let mut ids = HashSet::new();
+    list.retain(|s| ids.insert(s.id.clone()));
 
     if full {
         calibrate(&mut list, headline_for(inst));
@@ -363,6 +371,47 @@ pub(crate) fn tool_name_part(name: &str) -> String {
             }
         })
         .collect()
+}
+
+/// An MCP server's share of the session-start context.
+struct McpSize {
+    tokens: u32,
+    approx: bool,
+}
+
+/// What `part` (a server in tool-name form) puts in context: what was
+/// observed when it was; else, for a server that connects, its deferred tool
+/// names (`mcp__<part>__<tool>` plus about 20 characters each). A server that
+/// does not connect or is remote counts 0, as before.
+fn mcp_size(probe: Option<&Probe>, seen: &ContextSeen, part: &str) -> McpSize {
+    match (probe, seen.mcp.get(part)) {
+        (Some(Probe::Failed(_) | Probe::Remote), _) => McpSize {
+            tokens: 0,
+            approx: true,
+        },
+        (_, Some(chars)) => McpSize {
+            tokens: measured_tokens(*chars),
+            approx: false,
+        },
+        (Some(Probe::Tools { count, .. }), None) => McpSize {
+            tokens: measured_tokens(count * ("mcp__".len() + part.len() + 2 + 20)),
+            approx: true,
+        },
+        (None, None) => McpSize {
+            tokens: 0,
+            approx: true,
+        },
+    }
+}
+
+/// The observed listing lines of a plugin's agents (`<short>:<agent>`).
+fn plugin_agent_tokens(seen: &ContextSeen, short: &str) -> u32 {
+    let prefix = format!("{short}:");
+    seen.agents
+        .iter()
+        .filter(|(ty, _)| ty.starts_with(&prefix))
+        .map(|(_, chars)| measured_tokens(*chars))
+        .sum()
 }
 
 /// Server name, plus the project folder for project-scoped servers.
@@ -456,21 +505,23 @@ fn skill_source(
     on: bool,
     last_used: Option<SystemTime>,
     usage_known: bool,
+    seen: &ContextSeen,
 ) -> Source {
     let flags = if usage_known && last_used.is_none() {
         vec![Flag::Unused { days: UNUSED_DAYS }]
     } else {
         vec![]
     };
-    let mut s = source(
-        id,
-        SourceKind::Skill,
-        name,
-        if on { estimate_tokens_n(chars) } else { 0 },
-        on,
-        true,
-        flags,
-    );
+    // Observed in Claude Code's skill listing; absent from a listing that was
+    // seen costs nothing; with no listing seen, estimated from SKILL.md.
+    let (tokens, approx) = match (on, seen.skills.get(&name)) {
+        (false, _) => (0, false),
+        (true, Some(listed)) => (measured_tokens(*listed), false),
+        (true, None) if seen.listing_seen => (0, false),
+        (true, None) => (estimate_tokens_n(chars), true),
+    };
+    let mut s = source(id, SourceKind::Skill, name, tokens, on, true, flags);
+    s.approx = approx;
     s.last_used = last_used.map(DateTime::from);
     s
 }
@@ -494,7 +545,8 @@ pub(crate) struct Plugin {
     pub enabled: bool,
     pub skills: Vec<SkillInfo>,
     pub hook_commands: HashSet<String>,
-    pub mcp: Vec<Value>,
+    /// `.mcp.json` servers: name and config.
+    pub mcp: Vec<(String, Value)>,
 }
 
 pub(crate) fn installed_plugins(
@@ -526,9 +578,12 @@ pub(crate) fn installed_plugins(
                 .into_iter()
                 .flatten()
                 .filter(|(_, v)| v.is_object())
-                .filter_map(|(_, v)| {
-                    serde_json::from_str(&v.to_string().replace("${CLAUDE_PLUGIN_ROOT}", &root_str))
-                        .ok()
+                .filter_map(|(name, v)| {
+                    let config = serde_json::from_str(
+                        &v.to_string().replace("${CLAUDE_PLUGIN_ROOT}", &root_str),
+                    )
+                    .ok()?;
+                    Some((name.clone(), config))
                 })
                 .collect();
             Some(Plugin {
@@ -711,6 +766,25 @@ pub(crate) fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<P
 struct RecentSession {
     outputs: Vec<HookOutput>,
     commands: HashSet<String>,
+    seen: ContextSeen,
+}
+
+/// What the newest sessions put in context: per name, the size from the
+/// newest session (`recent` is newest first) that has it.
+fn newest_seen(recent: &[RecentSession]) -> ContextSeen {
+    let mut out = ContextSeen::default();
+    for s in recent {
+        let merge = |into: &mut HashMap<String, usize>, from: &HashMap<String, usize>| {
+            for (k, v) in from {
+                into.entry(k.clone()).or_insert(*v);
+            }
+        };
+        merge(&mut out.mcp, &s.seen.mcp);
+        merge(&mut out.skills, &s.seen.skills);
+        merge(&mut out.agents, &s.seen.agents);
+        out.listing_seen |= s.seen.listing_seen;
+    }
+    out
 }
 
 fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
@@ -732,6 +806,7 @@ fn newest_sessions(paths: Vec<PathBuf>) -> Vec<RecentSession> {
             Some(RecentSession {
                 outputs: measure::hook_outputs(open()?),
                 commands: measure::hook_commands(open()?),
+                seen: measure::context_seen(open()?),
             })
         })
         .collect()
@@ -1047,7 +1122,16 @@ mod tests {
             list.windows(2).all(|w| w[0].tokens >= w[1].tokens),
             "not sorted"
         );
-        assert!(list.iter().all(|s| s.approx));
+        // Sources are sized from what transcripts show Claude Code put in
+        // context, estimated (`approx`) only when not observed. The fixture's
+        // session has no listing or MCP attachments, so every live skill and
+        // MCP server is still an estimate; a plugin is exact only when all its
+        // MCP servers were observed (vacuously so for plugins without any).
+        assert!(list
+            .iter()
+            .filter(|s| s.enabled && matches!(s.kind, SourceKind::Skill | SourceKind::McpServer))
+            .all(|s| s.approx));
+        assert!(!by_id(&list, "plugin:sp@m").approx);
         let claude_md = by_id(&list, "instructions:CLAUDE.md");
         assert!(!claude_md.toggleable);
         assert!(
@@ -1294,5 +1378,210 @@ mod tests {
             .map(|s| s.tokens)
             .sum();
         assert_eq!(other.tokens + loaded + loaded_while_disabled, 100000);
+    }
+
+    /// A stdio server config whose probe is already cached, so nothing starts.
+    fn cached_server(f: &super::fixture::Fixture, name: &str, probe: Probe) -> Value {
+        let config = serde_json::json!({"command": format!("/nonexistent/{name}"), "args": []});
+        f.store
+            .cache_put(
+                &crate::mcp_probe::cache_key(&config, None),
+                serde_json::to_value(probe).unwrap(),
+                Duration::from_secs(3600),
+            )
+            .unwrap();
+        config
+    }
+
+    fn add_global_server(f: &super::fixture::Fixture, name: &str, config: Value) {
+        let path = claude_json(&f.inst.config_dir);
+        let mut v = read_json(&path);
+        v["mcpServers"][name] = config;
+        fs::write(&path, v.to_string()).unwrap();
+    }
+
+    fn attachment(a: Value) -> Value {
+        serde_json::json!({"type": "attachment", "attachment": a})
+    }
+
+    fn instructions(server: &str, chars: usize) -> Value {
+        attachment(
+            serde_json::json!({"type": "mcp_instructions_delta", "addedNames": [server], "addedBlocks": ["i".repeat(chars)]}),
+        )
+    }
+
+    fn heavy_probe() -> Probe {
+        Probe::Tools {
+            schema_chars: 80_000,
+            count: 30,
+        }
+    }
+
+    #[test]
+    fn observed_mcp_server_is_measured_not_probed() {
+        let f = build();
+        let config = cached_server(&f, "heavy", heavy_probe());
+        add_global_server(&f, "heavy", config);
+        let tool = "mcp__heavy__q";
+        // Claude Code counts each deferred tool line plus its newline.
+        let line = "t".repeat(866);
+        let tools = attachment(
+            serde_json::json!({"type": "deferred_tools_delta", "addedNames": [tool], "addedLines": [line]}),
+        );
+        transcript(
+            &f.inst.config_dir,
+            "s.jsonl",
+            &[instructions("heavy", 4118), tools],
+            0,
+        );
+        let list = sources(&f.inst, &f.store);
+        let heavy = by_id(&list, "mcp:global:heavy");
+        assert_eq!(heavy.tokens, crate::tokens::measured_tokens(4985));
+        assert!(!heavy.approx);
+    }
+
+    #[test]
+    fn unobserved_mcp_server_estimates_names_only() {
+        let f = build();
+        let config = cached_server(&f, "heavy", heavy_probe());
+        add_global_server(&f, "heavy", config);
+        let list = sources(&f.inst, &f.store);
+        let heavy = by_id(&list, "mcp:global:heavy");
+        assert!(heavy.approx);
+        assert_eq!(
+            heavy.tokens,
+            crate::tokens::measured_tokens(30 * (5 + 5 + 2 + 20))
+        );
+    }
+
+    fn listing(names: &[&str]) -> Value {
+        let content: String = names
+            .iter()
+            .map(|n| format!("- {n}: does things\n"))
+            .collect();
+        attachment(serde_json::json!({"type": "skill_listing", "names": names, "content": content}))
+    }
+
+    #[test]
+    fn skill_missing_from_listing_costs_zero() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        fs::create_dir_all(cfg.join("skills/x")).unwrap();
+        fs::write(
+            cfg.join("skills/x/SKILL.md"),
+            "---\nname: x\ndescription: a skill Claude Code does not list\n---\n",
+        )
+        .unwrap();
+        transcript(cfg, "s.jsonl", &[listing(&["mine"])], 0);
+        let list = sources(&f.inst, &f.store);
+        let x = by_id(&list, "skill:x");
+        assert_eq!(x.tokens, 0);
+        assert!(!x.approx);
+        let mine = by_id(&list, "skill:mine");
+        assert_eq!(
+            mine.tokens,
+            crate::tokens::measured_tokens("- mine: does things\n".len())
+        );
+        assert!(!mine.approx);
+    }
+
+    #[test]
+    fn no_listing_keeps_skill_estimate() {
+        let f = build();
+        let list = sources(&f.inst, &f.store);
+        let mine = by_id(&list, "skill:mine");
+        assert_eq!(
+            mine.tokens,
+            estimate_tokens_n("mine".len() + "my own skill".len())
+        );
+        assert!(mine.approx);
+    }
+
+    #[test]
+    fn failed_server_stays_zero_even_if_seen() {
+        let f = build();
+        transcript(
+            &f.inst.config_dir,
+            "s.jsonl",
+            &[instructions("dead", 4000)],
+            0,
+        );
+        let list = sources(&f.inst, &f.store);
+        let dead = by_id(&list, "mcp:global:dead");
+        assert_eq!(dead.tokens, 0);
+        assert!(dead.flags.contains(&Flag::NotConnecting));
+    }
+
+    #[test]
+    fn newest_session_wins() {
+        let f = build();
+        let config = cached_server(&f, "heavy", heavy_probe());
+        add_global_server(&f, "heavy", config);
+        let cfg = &f.inst.config_dir;
+        transcript(cfg, "new.jsonl", &[instructions("heavy", 3000)], 1);
+        transcript(cfg, "old.jsonl", &[instructions("heavy", 1000)], 2);
+        let list = sources(&f.inst, &f.store);
+        assert_eq!(
+            by_id(&list, "mcp:global:heavy").tokens,
+            crate::tokens::measured_tokens(3000)
+        );
+    }
+
+    #[test]
+    fn plugin_server_and_agents_measured() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let root = cfg.join("plugins/cache/m/mem/1.0");
+        fs::create_dir_all(&root).unwrap();
+        let config = cached_server(&f, "mem-search", heavy_probe());
+        fs::write(
+            root.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"search": config}}).to_string(),
+        )
+        .unwrap();
+        let installed = cfg.join("plugins/installed_plugins.json");
+        let mut v = read_json(&installed);
+        v["plugins"]["mem@m"] = serde_json::json!([{"installPath": root}]);
+        fs::write(&installed, v.to_string()).unwrap();
+        let settings = cfg.join("settings.json");
+        let mut v = read_json(&settings);
+        v["enabledPlugins"]["mem@m"] = Value::Bool(true);
+        fs::write(&settings, v.to_string()).unwrap();
+        let agent = attachment(
+            serde_json::json!({"type": "agent_listing_delta", "addedTypes": ["mem:helper"], "addedLines": ["a".repeat(40)]}),
+        );
+        transcript(
+            cfg,
+            "s.jsonl",
+            &[instructions("plugin_mem_search", 2000), agent],
+            0,
+        );
+        let list = sources(&f.inst, &f.store);
+        let mem = by_id(&list, "plugin:mem@m");
+        assert_eq!(
+            mem.tokens,
+            crate::tokens::measured_tokens(2000) + crate::tokens::measured_tokens(41)
+        );
+        assert!(!mem.approx);
+    }
+
+    #[test]
+    fn newest_seen_prefers_newest_session_per_key() {
+        let session = |mcp: &[(&str, usize)], listing_seen: bool| RecentSession {
+            outputs: vec![],
+            commands: HashSet::new(),
+            seen: measure::ContextSeen {
+                mcp: mcp.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+                listing_seen,
+                ..Default::default()
+            },
+        };
+        let seen = newest_seen(&[
+            session(&[("a", 3)], false),
+            session(&[("a", 1), ("b", 2)], true),
+        ]);
+        assert_eq!(seen.mcp["a"], 3);
+        assert_eq!(seen.mcp["b"], 2);
+        assert!(seen.listing_seen);
     }
 }
