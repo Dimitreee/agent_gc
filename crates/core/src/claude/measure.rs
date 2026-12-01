@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
@@ -231,10 +231,13 @@ pub fn encode_project_dir(path: &Path) -> String {
 
 /// The `cwd` of the first transcript line that records one.
 fn transcript_cwd(path: &Path) -> Option<PathBuf> {
+    const MAX_LINES: usize = 50;
+    const MAX_BYTES: u64 = 64 * 1024;
     let file = fs::File::open(path).ok()?;
-    BufReader::new(file)
+    BufReader::new(file.take(MAX_BYTES))
         .lines()
         .map_while(|l| l.ok())
+        .take(MAX_LINES)
         .filter(|l| l.contains("\"cwd\""))
         .find_map(|l| {
             let v: Value = serde_json::from_str(&l).ok()?;
@@ -243,9 +246,9 @@ fn transcript_cwd(path: &Path) -> Option<PathBuf> {
 }
 
 /// Start-cost measurements of the sessions that ran in `repo` or inside it.
-/// Only project directories named like the repo are opened; the transcript's
-/// own `cwd` decides membership (by path components, so `/w/app-old` is not
-/// inside `/w/app`).
+/// Project directories named like the repo are opened, and so are others whose
+/// first transcripts' `cwd` is inside it; each transcript's own `cwd` decides
+/// membership (by path components, so `/w/app-old` is not inside `/w/app`).
 pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
     // Claude Code shortens very long folder names and appends a hash, so only
     // the first 180 characters are reliable; the transcript's cwd decides.
@@ -255,6 +258,7 @@ pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
         .iter()
         .map(|p| encode_project_dir(p).chars().take(180).collect())
         .collect();
+    let inside_cwd = |c: &Path| c.starts_with(repo) || canon(c).starts_with(&repo_real);
     let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
         return Vec::new();
     };
@@ -265,20 +269,34 @@ pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
         let Ok(files) = fs::read_dir(project.path()) else {
             continue;
         };
-        let files: Vec<PathBuf> = files
+        let mut files: Vec<PathBuf> = files
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
             .collect();
-        // A folder named after a symlinked spelling of the repo does not share
-        // the prefix; its first transcript's cwd still places it.
-        let inside =
-            |p: &Path| transcript_cwd(p).is_some_and(|c| canon(&c).starts_with(&repo_real));
-        if !named_like_repo && !files.first().is_some_and(|f| inside(f)) {
-            continue;
+        files.sort();
+        // A folder not named like the repo (a symlinked spelling, a shortened
+        // name) is still ours when one of its first transcripts says so. The
+        // peeked files' answers are reused below.
+        let mut known: Vec<Option<bool>> = vec![None; files.len()];
+        if !named_like_repo {
+            let mut hit = false;
+            for (i, f) in files.iter().take(3).enumerate() {
+                let cwd = transcript_cwd(f);
+                known[i] = Some(cwd.as_deref().is_some_and(inside_cwd));
+                if cwd.is_some() {
+                    hit = known[i] == Some(true);
+                    break;
+                }
+            }
+            if !hit {
+                continue;
+            }
         }
-        for path in files {
-            if !inside(&path) {
+        for (path, known) in files.into_iter().zip(known) {
+            let inside =
+                known.unwrap_or_else(|| transcript_cwd(&path).as_deref().is_some_and(inside_cwd));
+            if !inside {
                 continue;
             }
             let Ok(file) = fs::File::open(&path) else {
@@ -562,5 +580,70 @@ mod tests {
         write_session(c, &folder, "a.jsonl", &repo, "mine", t);
         write_session(c, &folder, "b.jsonl", &other, "theirs", t);
         assert_eq!(ids(repo_measurements(c, Path::new(&repo))), ["mine"]);
+    }
+
+    fn raw_session(config: &Path, dir: &str, file: &str, head: &[String], session: &str) {
+        let d = config.join("projects").join(dir);
+        fs::create_dir_all(&d).unwrap();
+        let mut text = head.join("\n");
+        text.push('\n');
+        text.push_str(&ASSISTANT.replace("\"s1\"", &format!("\"{session}\"")));
+        text.push('\n');
+        fs::write(d.join(file), text).unwrap();
+    }
+
+    fn cwd_line(cwd: &str) -> String {
+        serde_json::json!({"type":"user","cwd":cwd}).to_string()
+    }
+
+    #[test]
+    fn cwd_search_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        let mut late: Vec<String> = (0..100).map(|_| r#"{"type":"x"}"#.to_string()).collect();
+        late.push(cwd_line("/w/app"));
+        raw_session(c, "-w-app", "late.jsonl", &late, "late");
+        raw_session(c, "-w-app", "early.jsonl", &[cwd_line("/w/app")], "early");
+        assert_eq!(ids(repo_measurements(c, Path::new("/w/app"))), ["early"]);
+    }
+
+    #[test]
+    fn peek_skips_cwdless_files_in_unrelated_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        let none = [r#"{"type":"x"}"#.to_string()];
+        raw_session(c, "elsewhere", "a.jsonl", &none, "a");
+        raw_session(c, "elsewhere", "b.jsonl", &none, "b");
+        raw_session(c, "elsewhere", "c.jsonl", &[cwd_line("/w/app/sub")], "c");
+        assert_eq!(ids(repo_measurements(c, Path::new("/w/app"))), ["c"]);
+    }
+
+    #[test]
+    fn unrelated_folder_name_is_found_by_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        raw_session(c, "renamed", "a.jsonl", &[cwd_line("/w/app")], "a");
+        raw_session(c, "other", "b.jsonl", &[cwd_line("/w/app-old")], "b");
+        assert_eq!(ids(repo_measurements(c, Path::new("/w/app"))), ["a"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleted_cwd_under_symlinked_repo_still_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(tmp.path()).unwrap().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = real.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let gone = format!("{}/gone/sub", link.display());
+        let config = tmp.path().join("cfg");
+        raw_session(
+            &config,
+            &encode_project_dir(&link),
+            "a.jsonl",
+            &[cwd_line(&gone)],
+            "a",
+        );
+        assert_eq!(ids(repo_measurements(&config, &link)), ["a"]);
     }
 }
