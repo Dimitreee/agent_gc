@@ -97,9 +97,10 @@ fn talk(child: &mut Child, timeout: Duration) -> Result<Value, String> {
 }
 
 fn kill_group(child: &mut Child) {
+    // The child leads its own group (process_group(0)); never our group.
     let pgid = child.id() as libc::pid_t;
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
+    if pgid > 1 && pgid != unsafe { libc::getpgrp() } {
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
     }
     let _ = child.kill();
     let _ = child.wait();

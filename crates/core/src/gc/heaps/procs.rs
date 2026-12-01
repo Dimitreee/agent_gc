@@ -50,6 +50,11 @@ pub struct OrphanHeap;
 
 impl OrphanHeap {
     fn object(snap: &Snapshot, p: &Proc) -> Option<Object> {
+        // Never system processes, nor ones whose command line cannot be read
+        // (an empty line would match an empty configured command).
+        if p.pid <= 1 || p.cmdline.trim().is_empty() {
+            return None;
+        }
         let known = snap
             .registry
             .children
@@ -331,6 +336,23 @@ mod tests {
         ];
         assert!(is_agent(&t[0]) && is_agent(&t[1]));
         assert!(orphans(&t, &reg, &["claude".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn system_and_unreadable_processes_are_never_orphans() {
+        let mut reg = ProcessRegistry::default();
+        for pid in [0, 1, 300] {
+            reg.children.insert(
+                pid,
+                ProcessRecord {
+                    cmdline: String::new(),
+                    start_time: 0,
+                    parent_agent_pid: 99,
+                },
+            );
+        }
+        let t = [p(0, 0, "", 0), p(1, 0, "", 0), p(300, 1, "", 0)];
+        assert!(orphans(&t, &reg, &[String::new()]).is_empty());
     }
 
     #[test]

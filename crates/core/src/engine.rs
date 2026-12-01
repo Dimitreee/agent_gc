@@ -42,6 +42,25 @@ pub struct CleanedSummary {
     /// Bytes those objects still take; `bytes` counts only freed space.
     #[serde(default)]
     pub held: u64,
+    /// Stopped at the tick budget: more is dead and waiting.
+    #[serde(default)]
+    pub more: bool,
+}
+
+impl CleanedSummary {
+    /// Anything happened at all.
+    pub fn touched(&self) -> bool {
+        self.bytes + self.held > 0
+            || self.processes + self.worktrees + self.quarantined > 0
+            || !self.errors.is_empty()
+    }
+}
+
+/// The next moment something may need collecting, and which generation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Due {
+    pub at: SystemTime,
+    pub generation: Generation,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -165,6 +184,23 @@ impl Engine {
         s
     }
 
+    /// A cheap look at the processes: remember the helpers of running agents
+    /// (so they are known once their agent dies) and return the agents' pids.
+    pub fn observe(&self) -> Vec<u32> {
+        let table = self.procs.list();
+        let mut registry = self.store.registry();
+        let before = registry.clone();
+        procs::update_registry(&table, &mut registry);
+        if registry != before {
+            let _ = self.store.save_registry(&registry);
+        }
+        table
+            .iter()
+            .filter(|p| procs::is_agent(p))
+            .map(|p| p.pid)
+            .collect()
+    }
+
     /// Every heap on this machine.
     pub fn heaps(&self) -> Vec<Box<dyn Heap + '_>> {
         let mut heaps: Vec<Box<dyn Heap + '_>> = vec![
@@ -207,6 +243,7 @@ impl Engine {
             worktrees: old.worktrees + young.worktrees,
             quarantined: old.quarantined + young.quarantined,
             held: old.held + young.held,
+            more: old.more || young.more,
             errors: [old.errors, young.errors].concat(),
         };
         let _ = self.store.set_last_clean_errors(&summary.errors);
@@ -218,6 +255,7 @@ impl Engine {
         if !self.store.settings().auto_clean_confirmed {
             return Ok(CleanedSummary::default());
         }
+        let _one_at_a_time = self.store.collect_lock()?;
         let graveyard = self.graveyard();
         let mut summary = self.collector().collect(
             Some(generation),
@@ -236,6 +274,37 @@ impl Engine {
         self.store.write(PACER, &pacer)?;
         let _ = self.store.set_last_clean_errors(&summary.errors);
         Ok(summary)
+    }
+
+    /// The next moment something may need collecting: an object outgrowing
+    /// its idle time or tenure (its heap's generation), a graveyard entry
+    /// expiring (any collection finishes those), the daily old collection.
+    /// Agent exits and disk pressure come as events instead. `None` until
+    /// automatic cleaning is confirmed.
+    pub fn next_due(&self) -> Option<Due> {
+        if !self.store.settings().auto_clean_confirmed {
+            return None;
+        }
+        let now = SystemTime::now();
+        let pacer: PacerState = self.store.read(PACER);
+        let old = Due {
+            at: pacer
+                .last_old
+                .map_or(now, |t| SystemTime::from(t) + pacer::OLD_EVERY),
+            generation: Generation::Old,
+        };
+        let objects = self
+            .collector()
+            .next_due(&self.snapshot())
+            .map(|(at, generation)| Due { at, generation });
+        let graveyard = self.graveyard().next_expiry().map(|t| Due {
+            at: SystemTime::from(t),
+            generation: Generation::Young,
+        });
+        [Some(old), objects, graveyard]
+            .into_iter()
+            .flatten()
+            .min_by_key(|d| d.at)
     }
 
     /// The generation that is due now; nothing before automatic cleaning
@@ -574,6 +643,51 @@ mod tests {
         let today = e.scan().cleaned_today;
         assert_eq!(today.bytes, 0);
         assert!(today.held >= 2000);
+    }
+
+    #[test]
+    fn next_due_includes_graveyard_and_daily_old() {
+        let f = build();
+        let e = engine(f._home.path());
+        assert_eq!(e.next_due(), None, "nothing is due before confirmation");
+        e.confirm_auto_clean().unwrap();
+        let day = std::time::Duration::from_secs(86400);
+        let due = e.next_due().unwrap();
+        assert_eq!(due.generation, Generation::Old);
+        assert!(due.at > SystemTime::now() + day - std::time::Duration::from_secs(60));
+        let file = f._home.path().join("x.txt");
+        fs::write(&file, "x").unwrap();
+        e.graveyard()
+            .put_path(
+                GarbageKind::Transcript,
+                &file,
+                "x",
+                std::time::Duration::from_secs(7200),
+                &[],
+            )
+            .unwrap();
+        let due = e.next_due().unwrap();
+        assert_eq!(due.generation, Generation::Young);
+        let due = due.at;
+        let in2h = SystemTime::now() + std::time::Duration::from_secs(7200);
+        assert!(due <= in2h && due > in2h - std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn collect_waits_for_lock() {
+        let f = build();
+        let e = engine(f._home.path());
+        e.confirm_auto_clean().unwrap();
+        let other = Store::open(e.store.root().to_path_buf()).unwrap();
+        let held = other.collect_lock().unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        e.collect(Generation::Young).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        t.join().unwrap();
     }
 
     #[test]

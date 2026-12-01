@@ -4,10 +4,13 @@ pub mod cleanup;
 pub mod config_edit;
 pub mod engine;
 pub mod gc;
+pub mod live;
 pub mod mcp_probe;
 pub mod model;
 pub mod procs;
 pub mod store;
+#[cfg(test)]
+mod testchild;
 pub mod tokens;
 pub mod worktrees;
 

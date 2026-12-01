@@ -255,19 +255,20 @@ pub fn run() {
                 }
             }
 
-            // Background cycle: collect what the pacer says is due; keep
-            // the report fresh.
+            // Live collector (unless the agent-gc service already collects).
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                let mut last_scan = None;
-                loop {
-                    let state = handle.state::<AppState>();
-                    if let Some(report) = scheduler::safe_tick(&state.engine, last_scan) {
-                        last_scan = Some(std::time::Instant::now());
-                        state.publish(&handle, report);
-                    }
-                    std::thread::sleep(scheduler::TICK);
-                }
+                let state = handle.state::<AppState>();
+                scheduler::collect_forever(&state.engine, &|| {
+                    scheduler::safe("a scan", || state.rescan(&handle));
+                });
+            });
+            // The report stays fresh even when nothing is collected.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                let state = handle.state::<AppState>();
+                scheduler::safe("a scan", || state.rescan(&handle));
+                std::thread::sleep(scheduler::SCAN_EVERY);
             });
             Ok(())
         })

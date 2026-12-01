@@ -118,6 +118,21 @@ pub(crate) fn is_orphaned(t: &[Proc], p: &Proc) -> bool {
     }
 }
 
+/// Send `sig` to one process, never to a group or to something that would
+/// take the system or Agent GC itself down: pid 0 and negative pids address
+/// process groups, 1 is init/launchd, and our own process, parent and group
+/// leader are off limits. Returns whether the signal was sent.
+pub fn signal(pid: u32, sig: libc::c_int) -> bool {
+    let Ok(p) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    let forbidden = unsafe { [libc::getpid(), libc::getppid(), libc::getpgrp()] };
+    if p <= 1 || forbidden.contains(&p) {
+        return false;
+    }
+    unsafe { libc::kill(p, sig) == 0 }
+}
+
 /// Stop a process, but only if it is still the one we saw (pid reuse guard).
 pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<()> {
     match t.list().into_iter().find(|p| p.pid == pid) {
@@ -125,15 +140,16 @@ pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<()> 
         Some(_) => bail!("process {pid} is no longer the one that was found"),
         None => return Ok(()),
     }
-    let pid = pid as libc::pid_t;
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    if !signal(pid, libc::SIGTERM) {
+        bail!("process {pid} cannot be signalled");
+    }
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(200));
-        if t.list().iter().all(|p| p.pid as libc::pid_t != pid) {
+        if t.list().iter().all(|p| p.pid != pid) {
             return Ok(());
         }
     }
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    signal(pid, libc::SIGKILL);
     Ok(())
 }
 
@@ -142,11 +158,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signal_refuses_dangerous_targets() {
+        let me = std::process::id();
+        for pid in [0, 1, u32::MAX, me, unsafe { libc::getppid() } as u32] {
+            assert!(!signal(pid, 0), "signalled {pid}");
+        }
+        let child = crate::testchild::sleep();
+        assert!(signal(child.id(), 0));
+    }
+
+    #[test]
     fn terminate_refuses_pid_reuse() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::testchild::sleep();
         let pid = child.id();
         let real = SystemProcesses
             .list()

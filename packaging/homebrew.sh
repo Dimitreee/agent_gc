@@ -30,6 +30,14 @@ class AgentGc < Formula
     bin.install "agent-gc"
   end
 
+  def caveats
+    <<~EOS
+      Clean in the background, live, at login too:
+        agent-gc auto on
+      If you turn it on, run `agent-gc auto off` before uninstalling.
+    EOS
+  end
+
   test do
     assert_match "agent-gc #{version}", shell_output("#{bin}/agent-gc --version")
   end

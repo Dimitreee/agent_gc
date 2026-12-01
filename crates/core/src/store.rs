@@ -56,6 +56,9 @@ pub struct Store {
     root: PathBuf,
 }
 
+/// Holds a lock file until dropped.
+pub struct LockGuard(#[allow(dead_code)] fs::File);
+
 impl Store {
     pub fn open(root: PathBuf) -> Result<Store> {
         fs::create_dir_all(&root)?;
@@ -71,6 +74,31 @@ impl Store {
     }
     pub fn root(&self) -> &Path {
         &self.root
+    }
+    fn flock(&self, name: &str, wait: bool) -> Option<LockGuard> {
+        use std::os::unix::io::AsRawFd;
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join(name))
+            .ok()?;
+        let op = if wait {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_EX | libc::LOCK_NB
+        };
+        (unsafe { libc::flock(f.as_raw_fd(), op) } == 0).then_some(LockGuard(f))
+    }
+    /// The right to collect automatically: one process at a time (the
+    /// background service or the tray app). `None` if someone else has it.
+    pub fn try_own(&self) -> Option<LockGuard> {
+        self.flock("owner.lock", false)
+    }
+    /// Serializes single collections across processes (manual ones included).
+    pub fn collect_lock(&self) -> Result<LockGuard> {
+        self.flock("collect.lock", true)
+            .context("cannot lock Agent GC's collector")
     }
     pub fn backups_dir(&self) -> PathBuf {
         self.root.join("backups")
@@ -227,6 +255,26 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("agent-gc")).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn second_owner_is_refused() {
+        let (d, s) = store();
+        let other = Store::open(d.path().join("agent-gc")).unwrap();
+        let first = s.try_own().expect("first owner");
+        assert!(other.try_own().is_none());
+        drop(first);
+        // A child another test forks at this moment holds a copy of the
+        // descriptor until it execs; the lock is free right after.
+        let mut taken = None;
+        for _ in 0..40 {
+            taken = other.try_own();
+            if taken.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(taken.is_some());
     }
 
     #[test]

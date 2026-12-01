@@ -64,6 +64,8 @@ agent-gc scan            # cost, top sources, cleanable items
 agent-gc scan --json
 agent-gc clean --dry-run
 agent-gc restore         # what can be put back; agent-gc restore <id>
+agent-gc auto on         # clean in the background, live: a login service (LaunchAgent / systemd)
+agent-gc auto off
 agent-gc toggle claude:~/.claude mcp:global:meshy off
 ```
 
