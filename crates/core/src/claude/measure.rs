@@ -261,18 +261,24 @@ pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
     let mut out = Vec::new();
     for project in projects.filter_map(|e| e.ok()) {
         let name = project.file_name().to_string_lossy().to_string();
-        if !prefixes.iter().any(|p| name.starts_with(p.as_str())) {
-            continue;
-        }
+        let named_like_repo = prefixes.iter().any(|p| name.starts_with(p.as_str()));
         let Ok(files) = fs::read_dir(project.path()) else {
             continue;
         };
-        for path in files
+        let files: Vec<PathBuf> = files
             .filter_map(|e| e.ok())
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-        {
-            if !transcript_cwd(&path).is_some_and(|cwd| canon(&cwd).starts_with(&repo_real)) {
+            .collect();
+        // A folder named after a symlinked spelling of the repo does not share
+        // the prefix; its first transcript's cwd still places it.
+        let inside =
+            |p: &Path| transcript_cwd(p).is_some_and(|c| canon(&c).starts_with(&repo_real));
+        if !named_like_repo && !files.first().is_some_and(|f| inside(f)) {
+            continue;
+        }
+        for path in files {
+            if !inside(&path) {
                 continue;
             }
             let Ok(file) = fs::File::open(&path) else {
