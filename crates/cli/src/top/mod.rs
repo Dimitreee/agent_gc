@@ -17,12 +17,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration as StdDuration, Instant};
 
 use agent_gc_core::chrono::Utc;
+use agent_gc_core::claude::sources::{configured_hook_commands, configured_mcp_servers};
 use agent_gc_core::engine::Engine;
-use agent_gc_core::procs::{ProcessTable, SystemProcesses};
+use agent_gc_core::procs::{ProcInfo, ProcSampler, ProcessTable, SystemProcesses};
 use agent_gc_core::top::cc_settings::{stash_key, vim_mode};
+use agent_gc_core::top::limits::AccountLimits;
 use agent_gc_core::top::send::{send, Live, SendError, SendOutcome, Waits};
 use agent_gc_core::top::sessions::read_sessions;
-use agent_gc_core::top::snapshot::{SessionRow, Thresholds, Top};
+use agent_gc_core::top::snapshot::{SessionRow, Thresholds, Top, TopInputs};
 use agent_gc_core::top::terminal::{
     ps_stat, Key, SystemTerminals, TermError, TerminalBackend, Where,
 };
@@ -59,32 +61,86 @@ pub fn focus_message(term: &dyn TerminalBackend, row: &SessionRow, home: &Path) 
     }
 }
 
-/// Claude Code installs and the load thresholds from settings.
-pub fn sources(engine: &Engine) -> (Vec<Installation>, Thresholds) {
+/// Default for `top_stall_secs`.
+const STALL_SECS: u64 = 120;
+/// Shortest gap between two process samples (CPU needs two samples, and
+/// sysinfo a minimum interval between them).
+const SAMPLE_EVERY: StdDuration = StdDuration::from_secs(2);
+
+/// What `top` reads besides transcripts: installs, settings and the
+/// configured hook and MCP commands (for the stall diagnosis).
+pub struct Sources {
+    pub installs: Vec<Installation>,
+    pub th: Thresholds,
+    pub stall_after: StdDuration,
+    pub hook_cmds: Vec<String>,
+    pub mcp_cmds: Vec<(String, String)>,
+    pub data_dir: PathBuf,
+    pub home: PathBuf,
+}
+
+/// Claude Code installs, thresholds from settings and configured commands.
+pub fn sources(engine: &Engine) -> Sources {
     let settings = engine.store.settings();
     let th = Thresholds {
         warn: settings.top_warn_tokens.unwrap_or(150_000),
         alert: settings.top_alert_tokens.unwrap_or(300_000),
     };
-    let installs = engine.installs().into_iter().map(|(_, i)| i).collect();
-    (installs, th)
+    let installs: Vec<Installation> = engine.installs().into_iter().map(|(_, i)| i).collect();
+    let claude = || installs.iter().filter(|i| i.agent == AgentKind::Claude);
+    let mut hook_cmds: Vec<String> = claude().flat_map(configured_hook_commands).collect();
+    hook_cmds.sort();
+    hook_cmds.dedup();
+    let mut mcp_cmds: Vec<(String, String)> = claude().flat_map(configured_mcp_servers).collect();
+    mcp_cmds.sort();
+    mcp_cmds.dedup();
+    Sources {
+        th,
+        stall_after: StdDuration::from_secs(settings.top_stall_secs.unwrap_or(STALL_SECS)),
+        hook_cmds,
+        mcp_cmds,
+        data_dir: engine.store.root().to_path_buf(),
+        home: engine.home.clone(),
+        installs,
+    }
 }
 
-fn snapshot(top: &mut Top, installs: &[Installation], th: Thresholds) -> Vec<SessionRow> {
-    let procs = SystemProcesses.list();
+fn snapshot(
+    top: &mut Top,
+    src: &Sources,
+    procs: &[ProcInfo],
+) -> (Vec<SessionRow>, Vec<AccountLimits>) {
     let ttys = agent_gc_core::top::tty::ttys();
-    top.snapshot(installs, &procs, &ttys, th, Utc::now())
+    let inputs = TopInputs {
+        installs: &src.installs,
+        procs,
+        ttys: &ttys,
+        th: src.th,
+        data_dir: &src.data_dir,
+        home: &src.home,
+        stall_after: src.stall_after,
+        hook_cmds: &src.hook_cmds,
+        mcp_cmds: &src.mcp_cmds,
+    };
+    top.snapshot_with_limits(&inputs, Utc::now())
 }
 
-/// `agent-gc top --json`: one snapshot with compaction counts filled in.
+/// `agent-gc top --json`: one snapshot with compaction counts filled in, as
+/// `{ "limits": [...], "sessions": [...] }`. One process sample, so child
+/// CPU is unknown.
 pub fn json(engine: &Engine) -> anyhow::Result<()> {
-    let (installs, th) = sources(engine);
+    let src = sources(engine);
+    let procs = ProcSampler::new().sample();
     let mut top = Top::new();
-    snapshot(&mut top, &installs, th);
+    snapshot(&mut top, &src, &procs);
     top.finish_counts();
+    let (sessions, limits) = snapshot(&mut top, &src, &procs);
     println!(
         "{}",
-        serde_json::to_string_pretty(&snapshot(&mut top, &installs, th))?
+        serde_json::to_string_pretty(&serde_json::json!({
+            "limits": limits,
+            "sessions": sessions,
+        }))?
     );
     Ok(())
 }
@@ -221,18 +277,26 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         "agent-gc top needs a terminal; use agent-gc top --json"
     );
-    let (installs, th) = sources(engine);
-    let installs: Vec<Installation> = installs
-        .into_iter()
-        .filter(|i| i.agent == AgentKind::Claude)
-        .collect();
+    let mut src = sources(engine);
+    src.installs.retain(|i| i.agent == AgentKind::Claude);
+    let installs = src.installs.clone();
     let watched: Vec<PathBuf> = installs
         .iter()
         .flat_map(|i| [i.config_dir.join("sessions"), i.config_dir.join("projects")])
         .collect();
     let watcher = FsWatcher::new(&watched).ok();
     let mut top = Top::new();
-    let mut screen = TopScreen::new(snapshot(&mut top, &installs, th), Utc::now());
+    // One sampler for the whole run: CPU is measured between its samples.
+    let mut sampler = ProcSampler::new();
+    let mut procs = sampler.sample();
+    let mut sampled = Instant::now();
+    let (rows, limits) = snapshot(&mut top, &src, &procs);
+    let mut screen = TopScreen::new(rows, Utc::now());
+    screen.limits = limits;
+    screen.labels = installs
+        .iter()
+        .map(|i| (i.id.clone(), i.label.clone()))
+        .collect();
     screen.home = engine.home.clone();
     let (tx, rx) = channel();
     let (focus_tx, focus_rx) = channel::<String>();
@@ -311,7 +375,13 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
             let age = last.elapsed();
             if age >= StdDuration::from_secs(2) || (changed && age >= StdDuration::from_millis(500))
             {
-                screen.update(snapshot(&mut top, &installs, th), Utc::now());
+                if sampled.elapsed() >= SAMPLE_EVERY {
+                    procs = sampler.sample();
+                    sampled = Instant::now();
+                }
+                let (rows, limits) = snapshot(&mut top, &src, &procs);
+                screen.update(rows, Utc::now());
+                screen.limits = limits;
                 last = Instant::now();
                 changed = false;
             }

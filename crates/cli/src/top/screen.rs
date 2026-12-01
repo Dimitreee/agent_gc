@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use agent_gc_core::chrono::{DateTime, Duration, Utc};
+use agent_gc_core::top::limits::AccountLimits;
 use agent_gc_core::top::snapshot::{AgentRow, SessionRow};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -147,6 +148,10 @@ pub struct TopScreen {
     /// (title, lines) of an open transcript tail.
     pub tail: Option<(String, Vec<String>)>,
     pub show_service: bool,
+    /// Plan limits per account, for the header.
+    pub limits: Vec<AccountLimits>,
+    /// Install labels by install id.
+    pub labels: HashMap<String, String>,
     pub(super) folded: HashSet<String>,
     open_done: HashSet<String>,
     sel: Option<Sel>,
@@ -166,6 +171,8 @@ impl TopScreen {
             focusing: false,
             tail: None,
             show_service: false,
+            limits: Vec::new(),
+            labels: HashMap::new(),
             folded: HashSet::new(),
             open_done: HashSet::new(),
             sel: None,

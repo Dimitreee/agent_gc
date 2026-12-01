@@ -171,7 +171,7 @@ fn notice_hook_survives_a_closed_stdout() {
 }
 
 #[test]
-fn top_json_lists_a_fixture_session() {
+fn top_json_has_limits_and_sessions() {
     use agent_gc_core::chrono::{TimeZone, Utc};
     use agent_gc_core::procs::{ProcessTable, SystemProcesses};
     let pid = std::process::id();
@@ -198,8 +198,17 @@ fn top_json_lists_a_fixture_session() {
         session.to_string(),
     )
     .unwrap();
-    let line = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":1234,"output_tokens":1}}}"#;
+    let now = Utc::now().to_rfc3339();
+    let line = format!(
+        r#"{{"type":"assistant","timestamp":"{now}","message":{{"id":"m","model":"claude-opus-5-5","content":[],"usage":{{"input_tokens":1234,"output_tokens":1}}}}}}"#
+    );
     fs::write(claude.join("projects/p/sid-top.jsonl"), format!("{line}\n")).unwrap();
+    // The account id groups installs and is never printed.
+    fs::write(
+        home.path().join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"acct-uuid-secret-7f3a"}}"#,
+    )
+    .unwrap();
     let out = Command::cargo_bin("agent-gc")
         .unwrap()
         .env("HOME", home.path())
@@ -214,10 +223,20 @@ fn top_json_lists_a_fixture_session() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("acct-uuid-secret-7f3a"), "{stdout}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v[0]["name"], "fixture-name");
-    assert_eq!(v[0]["stats"]["ctx_tokens"], 1234);
-    assert_eq!(v[0]["stats"]["compactions"], 0);
+    let s = &v["sessions"][0];
+    assert_eq!(s["name"], "fixture-name");
+    assert_eq!(s["stats"]["ctx_tokens"], 1234);
+    assert_eq!(s["stats"]["compactions"], 0);
+    // No limits snapshot: the share is relative to local usage.
+    assert_eq!(s["share_5h"]["Relative"], 100.0, "{s}");
+    assert!(s.get("stall").is_some(), "{s}");
+    let limits = v["limits"].as_array().expect("limits array");
+    assert_eq!(limits.len(), 1, "{v}");
+    assert_eq!(limits[0]["installs"][0], "claude:~/.claude");
+    assert_eq!(limits[0]["fresh"], false);
 }
 
 #[test]
