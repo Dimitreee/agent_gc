@@ -16,7 +16,7 @@ use super::toggle;
 use crate::gc::graveyard::{Graveyard, SourceRef, TTL_SOURCE};
 use crate::gc::mark::mark_untenured;
 use crate::gc::{Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
-use crate::model::{GarbageKind, Installation, Source, SourceKind};
+use crate::model::{GarbageKind, Installation, Scope, Source, SourceKind};
 use crate::procs::SystemProcesses;
 use crate::store::{JournalEntry, Store};
 
@@ -24,6 +24,12 @@ pub struct ContextSourceHeap {
     pub inst: Installation,
     /// Agent GC's data directory (first-seen records, settings, graveyard).
     pub store_root: PathBuf,
+}
+
+/// Agent GC may switch the source off: machine-scoped and toggleable. The
+/// repository's own sources belong to the team and are never objects.
+fn manageable(s: &Source) -> bool {
+    s.toggleable && s.scope == Scope::Machine
 }
 
 /// Why the installation's sources must all stay, if they must.
@@ -207,7 +213,7 @@ impl ContextSourceHeap {
         held.extend(snap.held.iter().cloned());
         let mut out = Vec::new();
         for s in all {
-            if !s.toggleable {
+            if !manageable(&s) {
                 continue;
             }
             let never_seen = self.note_known(&store, &s);
@@ -686,6 +692,24 @@ mod tests {
         let g = yard(&f);
         assert!(h.reclaim(&obj, &env(&f.store, &trash, &s, &g)).is_err());
         assert!(g.held().is_empty());
+    }
+
+    #[test]
+    fn repo_scoped_sources_are_never_objects() {
+        use crate::model::{Scope, SourceKind};
+        let mut s = crate::claude::sources::source(
+            "repo:skill:x".into(),
+            SourceKind::Skill,
+            "x".into(),
+            500,
+            true,
+            true,
+            vec![],
+        );
+        s.scope = Scope::Repo;
+        assert!(!manageable(&s));
+        s.scope = Scope::Machine;
+        assert!(manageable(&s));
     }
 
     #[test]

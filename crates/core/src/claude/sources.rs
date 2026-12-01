@@ -395,6 +395,7 @@ pub(crate) fn source(
         toggleable,
         flags,
         last_used: None,
+        scope: crate::model::Scope::Machine,
     }
 }
 
@@ -513,7 +514,7 @@ fn user_skills(cfg: &Path) -> Vec<SkillInfo> {
 }
 
 /// Skills (`<name>/SKILL.md`) under `dir`, searching `depth` levels down.
-fn skills_in(dir: &Path, depth: usize) -> Vec<SkillInfo> {
+pub(crate) fn skills_in(dir: &Path, depth: usize) -> Vec<SkillInfo> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
@@ -633,7 +634,7 @@ pub(crate) fn mcp_scopes(user_json: &Value) -> Vec<(String, Vec<(String, Value)>
     out
 }
 
-fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>) -> usize {
+pub(crate) fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>) -> usize {
     if depth > 5 || !seen.insert(path.to_path_buf()) {
         return 0;
     }

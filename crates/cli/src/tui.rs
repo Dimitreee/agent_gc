@@ -635,6 +635,7 @@ mod tests {
             toggleable,
             flags: vec![],
             last_used: None,
+            scope: Default::default(),
         }
     }
 
