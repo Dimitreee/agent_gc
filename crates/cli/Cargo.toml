@@ -4,7 +4,6 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 authors.workspace = true
 description = "See how many tokens your coding agent spends before you type, switch off what you do not need, clean what agents leave behind."
 keywords = ["claude", "ai-agents", "mcp", "cleanup", "tokens"]
