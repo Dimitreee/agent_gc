@@ -1,6 +1,7 @@
 //! Claude Code module.
 
 pub mod discover;
+pub mod measure;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,8 +28,8 @@ impl Agent for ClaudeAgent {
     fn discover(&self, home: &Path, env: &HashMap<String, String>) -> Vec<Installation> {
         discover::discover(home, env)
     }
-    fn measured(&self, _inst: &Installation) -> Vec<Measurement> {
-        vec![]
+    fn measured(&self, inst: &Installation) -> Vec<Measurement> {
+        measure::measure_dir(&inst.config_dir)
     }
     fn sources(&self, _inst: &Installation, _store: &Store) -> Vec<Source> {
         vec![]

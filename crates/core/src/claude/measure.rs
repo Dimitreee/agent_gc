@@ -1,0 +1,180 @@
+//! Real session start cost from Claude Code transcripts.
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Duration, Utc};
+use serde_json::Value;
+
+use crate::model::Measurement;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HookOutput {
+    pub event: String,
+    pub name: String,
+    pub text: String,
+}
+
+/// Session id, time and token cost of the first assistant message:
+/// input + cache creation + cache read tokens.
+pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
+    for line in lines.lines().map_while(|l| l.ok()) {
+        if !line.contains("\"assistant\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        if v["type"] != "assistant" || v["isSidechain"] == true {
+            continue;
+        }
+        let usage = &v["message"]["usage"];
+        let field = |k: &str| usage[k].as_u64().unwrap_or(0);
+        let tokens = field("input_tokens") + field("cache_creation_input_tokens") + field("cache_read_input_tokens");
+        let at = v["timestamp"].as_str()?.parse::<DateTime<Utc>>().ok()?;
+        let session = v["sessionId"].as_str()?.to_string();
+        return Some((session, at, tokens.min(u32::MAX as u64) as u32));
+    }
+    None
+}
+
+/// Hook output recorded in a transcript (SessionStart context, prompt hooks, ...).
+pub fn hook_outputs(lines: impl BufRead) -> Vec<HookOutput> {
+    lines
+        .lines()
+        .map_while(|l| l.ok())
+        .filter(|l| l.contains("\"hook_"))
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .filter(|v| v["type"] == "attachment")
+        .filter_map(|v| {
+            let a = &v["attachment"];
+            let kind = a["type"].as_str()?;
+            if kind != "hook_additional_context" && kind != "hook_success" {
+                return None;
+            }
+            let text = a["content"].as_str().filter(|t| !t.is_empty()).or_else(|| a["stdout"].as_str())?;
+            if text.is_empty() {
+                return None;
+            }
+            Some(HookOutput {
+                event: a["hookEvent"].as_str().unwrap_or_default().to_string(),
+                name: a["hookName"].as_str().unwrap_or_default().to_string(),
+                text: text.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Median start cost over the 7 days before `now`.
+pub fn headline(ms: &[Measurement], now: DateTime<Utc>) -> Option<u32> {
+    median(ms.iter().filter(|m| m.at > now - Duration::days(7) && m.at <= now).map(|m| m.start_tokens).collect())
+}
+
+/// Median start cost per week, oldest first; `None` for weeks without sessions.
+pub fn weekly_trend(ms: &[Measurement], now: DateTime<Utc>, weeks: usize) -> Vec<Option<u32>> {
+    (0..weeks)
+        .rev()
+        .map(|w| {
+            let end = now - Duration::days(7 * w as i64);
+            let start = end - Duration::days(7);
+            median(ms.iter().filter(|m| m.at > start && m.at <= end).map(|m| m.start_tokens).collect())
+        })
+        .collect()
+}
+
+/// Every top-level session transcript under `<config>/projects`.
+pub fn transcripts(config_dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else { return out };
+    for project in projects.filter_map(|e| e.ok()) {
+        let Ok(files) = fs::read_dir(project.path()) else { continue };
+        out.extend(
+            files
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl")),
+        );
+    }
+    out
+}
+
+pub fn measure_dir(config_dir: &Path) -> Vec<Measurement> {
+    transcripts(config_dir)
+        .into_iter()
+        .filter_map(|p| fs::File::open(p).ok())
+        .filter_map(|f| start_cost(BufReader::new(f)))
+        .map(|(session_id, at, start_tokens)| Measurement { session_id, at, start_tokens })
+        .collect()
+}
+
+fn median(mut v: Vec<u32>) -> Option<u32> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_unstable();
+    let n = v.len();
+    Some(if n % 2 == 1 { v[n / 2] } else { ((v[n / 2 - 1] as u64 + v[n / 2] as u64) / 2) as u32 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    const ASSISTANT: &str = r#"{"type":"assistant","isSidechain":false,"sessionId":"s1","timestamp":"2026-11-30T10:34:10.781Z","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":29952,"cache_read_input_tokens":24768,"output_tokens":5}}}"#;
+
+    fn m(days_ago: i64, tokens: u32, now: DateTime<Utc>) -> Measurement {
+        Measurement { session_id: format!("s{days_ago}-{tokens}"), at: now - Duration::days(days_ago), start_tokens: tokens }
+    }
+
+    #[test]
+    fn start_cost_sums_three_fields() {
+        let text = format!("{}\n{}\n{}\n", r#"{"type":"user","sessionId":"s1"}"#, ASSISTANT, ASSISTANT.replace("29952", "1"));
+        let (sid, at, tokens) = start_cost(Cursor::new(text)).unwrap();
+        assert_eq!(sid, "s1");
+        assert_eq!(at.to_rfc3339(), "2026-11-30T10:34:10.781+00:00");
+        assert_eq!(tokens, 54722);
+    }
+
+    #[test]
+    fn skips_truncated_last_line() {
+        let text = format!("{}\n{}", r#"{"type":"user"}"#, &ASSISTANT[..40]);
+        assert_eq!(start_cost(Cursor::new(text)), None);
+        let text = format!("{{broken\n{ASSISTANT}\n");
+        assert_eq!(start_cost(Cursor::new(text)).unwrap().2, 54722);
+    }
+
+    #[test]
+    fn skips_sidechain() {
+        let text = ASSISTANT.replace(r#""isSidechain":false"#, r#""isSidechain":true"#);
+        assert_eq!(start_cost(Cursor::new(text)), None);
+    }
+
+    #[test]
+    fn headline_is_median_of_last_7_days() {
+        let now = Utc::now();
+        let ms = [m(1, 10, now), m(2, 30, now), m(3, 20, now), m(8, 1000, now)];
+        assert_eq!(headline(&ms, now), Some(20));
+        assert_eq!(headline(&[m(8, 5, now)], now), None);
+    }
+
+    #[test]
+    fn weekly_trend_has_none_for_empty_week() {
+        let now = Utc::now();
+        let ms = [m(1, 10, now), m(2, 20, now), m(15, 40, now)];
+        assert_eq!(weekly_trend(&ms, now, 3), vec![Some(40), None, Some(15)]);
+    }
+
+    #[test]
+    fn hook_outputs_reads_session_start_context() {
+        let context = "x".repeat(12684);
+        let line = format!(
+            r#"{{"type":"attachment","attachment":{{"type":"hook_additional_context","hookEvent":"SessionStart","hookName":"SessionStart","content":"{context}"}}}}"#
+        );
+        let empty = r#"{"type":"attachment","attachment":{"type":"hook_success","hookEvent":"SessionStart","hookName":"SessionStart:startup","content":""}}"#;
+        let other = r#"{"type":"attachment","attachment":{"type":"prompt_snapshot"}}"#;
+        let out = hook_outputs(Cursor::new(format!("{line}\n{empty}\n{other}\n")));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].event, "SessionStart");
+        assert_eq!(out[0].text.chars().count(), 12684);
+    }
+}
