@@ -49,6 +49,38 @@ pub fn tmux_pane_for(list_panes_out: &str, tty: &str) -> Option<String> {
     })
 }
 
+/// Replaces C0 control characters (tab included) and DEL with spaces so typed
+/// text can never submit, interrupt or drive the TUI. Non-ASCII is kept.
+fn sanitize_text(t: &str) -> String {
+    t.chars()
+        .map(|c| {
+            if c.is_control() && (c as u32) < 0x80 {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// tmux `send-keys` argv (without the leading `send-keys`) for one key.
+fn tmux_send_args(pane: &str, key: &Key) -> Vec<String> {
+    let s = |x: &str| x.to_string();
+    match key {
+        Key::Text(t) => vec![
+            s("send-keys"),
+            s("-l"),
+            s("-t"),
+            s(pane),
+            s("--"),
+            sanitize_text(t),
+        ],
+        Key::CtrlS => vec![s("send-keys"), s("-t"), s(pane), s("C-s")],
+        Key::Enter => vec![s("send-keys"), s("-t"), s(pane), s("Enter")],
+        Key::Backspace => vec![s("send-keys"), s("-t"), s(pane), s("BSpace")],
+    }
+}
+
 fn applescript_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -65,7 +97,8 @@ fn applescript_string(s: &str) -> String {
 fn iterm_wrap(tty: &str, body: &str) -> String {
     let tty_lit = applescript_string(&format!("/dev/{tty}"));
     format!(
-        "tell application \"iTerm2\"\n\
+        "if application \"iTerm2\" is running then\n\
+         tell application \"iTerm2\"\n\
          repeat with w in windows\n\
          repeat with t in tabs of w\n\
          repeat with s in sessions of t\n\
@@ -76,14 +109,15 @@ fn iterm_wrap(tty: &str, body: &str) -> String {
          end repeat\n\
          end repeat\n\
          end repeat\n\
-         return \"notfound\"\n\
-         end tell\n"
+         end tell\n\
+         end if\n\
+         return \"notfound\"\n"
     )
 }
 
 fn key_expr(k: &Key) -> String {
     match k {
-        Key::Text(t) => applescript_string(t),
+        Key::Text(t) => applescript_string(&sanitize_text(t)),
         Key::CtrlS => "(ASCII character 19)".into(),
         Key::Enter => "(ASCII character 13)".into(),
         Key::Backspace => "(ASCII character 127)".into(),
@@ -196,12 +230,9 @@ impl TerminalBackend for SystemTerminals {
         match w {
             Where::Tmux { pane } => {
                 for k in keys {
-                    match k {
-                        Key::Text(t) => tmux(&["send-keys", "-l", "-t", pane, t])?,
-                        Key::CtrlS => tmux(&["send-keys", "-t", pane, "C-s"])?,
-                        Key::Enter => tmux(&["send-keys", "-t", pane, "Enter"])?,
-                        Key::Backspace => tmux(&["send-keys", "-t", pane, "BSpace"])?,
-                    };
+                    let args = tmux_send_args(pane, k);
+                    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    tmux(&refs)?;
                 }
                 Ok(())
             }
@@ -261,5 +292,48 @@ mod tests {
         );
         assert!(matches!(e, TermError::AutomationDenied));
         assert!(matches!(classify_osascript_error("boom"), TermError::Other(m) if m == "boom"));
+    }
+
+    #[test]
+    fn tmux_text_starting_with_dash_is_literal() {
+        let a = tmux_send_args("m:0.0", &Key::Text("- fix the bullet".into()));
+        let n = a.len();
+        assert_eq!(a[n - 2], "--");
+        assert_eq!(a[n - 1], "- fix the bullet");
+    }
+
+    #[test]
+    fn control_chars_in_text_become_spaces() {
+        let t = "a\rb\x03c\x1b[Dd\x7f";
+        let want = "a b c [Dd ";
+        let a = tmux_send_args("p", &Key::Text(t.into()));
+        assert_eq!(a.last().unwrap(), want);
+        let s = iterm_script_send("ttys011", &[Key::Text(t.into())]);
+        assert!(
+            s.contains(&format!("write text \"{want}\" newline NO")),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn non_ascii_text_is_kept() {
+        let t = "привет “ok” 🙂";
+        let a = tmux_send_args("p", &Key::Text(t.into()));
+        assert_eq!(a.last().unwrap(), t);
+        let s = iterm_script_send("ttys011", &[Key::Text(t.into())]);
+        assert!(s.contains(&format!("write text \"{t}\" newline NO")), "{s}");
+    }
+
+    #[test]
+    fn iterm_scripts_never_launch_iterm() {
+        let g = "if application \"iTerm2\" is running then";
+        for s in [
+            iterm_script_send("ttys011", &[Key::Enter]),
+            iterm_script_focus("ttys011"),
+            iterm_script_find("ttys011"),
+        ] {
+            assert!(s.starts_with(g), "{s}");
+            assert!(s.contains("return \"notfound\""));
+        }
     }
 }
