@@ -7,7 +7,6 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
-use crate::cleanup::tests::set_mtime;
 use crate::cleanup::Trasher;
 use crate::gc::graveyard::Graveyard;
 use crate::gc::{canonical_lenient, Collector, Heap, ReclaimEnv, Snapshot};
@@ -30,18 +29,25 @@ impl ProcessTable for NoProcs {
     }
 }
 
+/// Ages every entry under `path`. An entry that vanishes during the walk is
+/// skipped: on macOS, git can still be creating and removing files under
+/// `.git` (fsmonitor cookies, lock files) right after a test's git command.
 pub fn age(path: &Path, days: u64) {
     let t = SystemTime::now() - Duration::from_secs(days * 86400);
     for entry in walk(path) {
-        set_mtime(&entry, t);
+        match fs::File::open(&entry) {
+            Ok(f) => f.set_modified(t).unwrap(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{}: {e}", entry.display()),
+        }
     }
 }
 
 fn walk(p: &Path) -> Vec<PathBuf> {
     let mut out = vec![p.to_path_buf()];
     if p.is_dir() && !p.is_symlink() {
-        for e in fs::read_dir(p).unwrap() {
-            out.extend(walk(&e.unwrap().path()));
+        for e in fs::read_dir(p).into_iter().flatten().flatten() {
+            out.extend(walk(&e.path()));
         }
     }
     out
@@ -107,9 +113,19 @@ pub fn git_repo(dir: &Path) {
             "x",
         ],
     ] {
+        // No fsmonitor daemon or background maintenance: they keep changing
+        // `.git` after the command returns.
         assert!(std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "gc.auto=0",
+            ])
             .args(args)
             .status()
             .unwrap()
