@@ -14,6 +14,7 @@ pub mod store;
 #[cfg(test)]
 mod testchild;
 pub mod tokens;
+pub mod top;
 pub mod worktrees;
 
 pub use agent::Agent;

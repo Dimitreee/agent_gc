@@ -3,6 +3,7 @@
 
 mod notice;
 mod service;
+mod top;
 mod tui;
 
 use std::process::ExitCode;
@@ -10,7 +11,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc budget repo [path] | agent-gc notify on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc budget repo [path] | agent-gc notify on|off";
 
 use anyhow::Context as _;
 
@@ -121,6 +122,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some("top") if has("--json") => top::json(&engine),
+        Some("top") => top::run(&engine),
         Some("auto") if args.get(1).map(String::as_str) == Some("switch-off") => {
             anyhow::ensure!(
                 args.get(2).map(String::as_str) == Some("on"),
