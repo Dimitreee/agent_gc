@@ -65,4 +65,10 @@ describe("i18n", () => {
     expect(pickLanguage("en-GB")).toBe("en");
     expect(pickLanguage("de")).toBe("en");
   });
+  test("the automatic-cleaning consent names switching off unused sources", () => {
+    expect(dict.en.cleanAutoHint).toMatch(/context sources/);
+    expect(dict.en.cleanAutoHint).toMatch(/30 days/);
+    expect(dict.ru.cleanAutoHint).toMatch(/источники контекста/);
+    expect(dict.ru.cleanAutoHint).toMatch(/30 дней/);
+  });
 });

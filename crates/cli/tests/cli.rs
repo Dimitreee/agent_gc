@@ -39,7 +39,12 @@ fn clean_without_confirmation_refuses() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--yes"));
+    assert!(
+        err.contains("switches off context sources unused for 30 days"),
+        "{err}"
+    );
 }
 
 #[test]

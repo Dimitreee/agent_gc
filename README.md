@@ -46,7 +46,7 @@ Every green build of `main` is published as a release; checksums are in `SHA256S
 
 ## What it will and won't do on its own
 
-On first launch it only shows what it *could* clean. Nothing is removed until you press **Clean automatically** once. After that, every hour it removes only:
+On first launch it only shows what it *could* clean. Nothing is removed or switched off until you confirm automatic cleaning once: **Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`. That one-time confirmation is what this README calls **automatic mode**; it covers both lists below. After that, every hour it removes only:
 
 | What | When |
 |---|---|
@@ -57,7 +57,7 @@ On first launch it only shows what it *could* clean. Nothing is removed until yo
 | Orphaned helper processes | parent agent gone, and it was the agent's child, part of a configured MCP server's process tree (`npx`/`uvx` launchers included), or runs a configured MCP command |
 | Worktrees | clean and fully merged into the default branch |
 
-Context sources (plugins, skills, MCP servers) are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Concretely: unused for 30 days (and first seen at least 30 days ago), nothing running, and hooks are excluded. The app and the TUI list what was switched off with **Bring back**, `agent-gc scan` prints it with restore ids, and a source you bring back is never taken again. An optional start-up budget (`agent-gc budget`) takes only the heaviest unused ones. A one-line notice at the next session start is opt-in (`agent-gc notify on`).
+From then on it also switches off context sources. Context sources (plugins, skills, MCP servers) are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Concretely: unused for 30 days (and first seen at least 30 days ago), nothing running, and hooks are excluded. The app and the TUI list what was switched off with **Bring back**, `agent-gc scan` prints it with restore ids, and a source you bring back is never taken again. An optional start-up budget (`agent-gc budget`) takes only the heaviest unused ones. A one-line notice at the next session start is opt-in (`agent-gc notify on`).
 
 It never kills an agent session (idle ones get an **End** button), never touches agent memory, and never deletes a config.
 

@@ -212,7 +212,7 @@ sequenceDiagram
 - **File changes** under the temp root and the agent configuration directories (FSEvents / inotify) trigger a recomputation of deadlines after 30 s of quiet, at most every 5 minutes.
 - **Leftovers.** A collection that stops at its budget continues after 5 s.
 - **One collector.** Whoever holds `owner.lock` (flock) collects automatically; the service and the app take turns, and the other only reports. Each single collection, including a manual `agent-gc clean`, also holds `collect.lock`.
-- **Confirmation first.** Before the user confirms automatic cleaning once, there are no deadlines and nothing is collected.
+- **Confirmation first.** Before the user confirms automatic cleaning once, there are no deadlines and nothing is collected. That one-time confirmation (**Clean automatically** in the app or the TUI, `agent-gc clean --yes`, `agent-gc auto on`) is *automatic mode*: it covers the removals and the automatic switch-off of unused context sources alike, and every consent text names both.
 
 ## 8. Measuring the start of a session
 

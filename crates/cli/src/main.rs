@@ -94,7 +94,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             } else if has("--yes") {
                 engine.confirm_auto_clean()?
             } else {
-                anyhow::bail!("automatic cleaning is not confirmed yet; review `agent-gc clean --dry-run`, then run `agent-gc clean --yes`");
+                anyhow::bail!("automatic cleaning is not confirmed yet; it removes what `agent-gc clean --dry-run` lists and, from then on, also switches off context sources unused for 30 days (reversibly: agent-gc restore); review, then run `agent-gc clean --yes`");
             };
             println!(
                 "freed {}, {} processes, {} worktrees",
@@ -224,7 +224,8 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
                 "auto mode is on: agent-gc follows your agents in the background ({})",
                 file.display()
             );
-            println!("everything it removes stays restorable for a while: agent-gc restore");
+            println!("it also switches off context sources (plugins, skills, MCP servers) unused for 30 days");
+            println!("everything it removes or switches off stays restorable for a while: agent-gc restore");
             Ok(())
         }
         Some("off") => {

@@ -321,12 +321,12 @@ pub fn draw(f: &mut Frame, s: &Screen) {
         )
     } else if s.asking_auto {
         Line::styled(
-            "Clean in the background from now on, at login too? y/n",
+            "Clean, switch off unused sources in background, at login too? y/n",
             Style::new().fg(Color::Yellow),
         )
     } else if s.asking {
         Line::styled(
-            "Clean automatically from now on? y/n",
+            "Clean and switch off unused sources automatically from now on? y/n",
             Style::new().fg(Color::Yellow),
         )
     } else if !s.status.is_empty() {
@@ -739,7 +739,9 @@ mod tests {
     fn render_shows_confirmation_question() {
         let mut s = Screen::new(report(false));
         s.on_key(key(KeyCode::Char('c')));
-        assert!(screen_text(&s).contains("Clean automatically from now on? y/n"));
+        assert!(
+            screen_text(&s).contains("switch off unused sources automatically from now on? y/n")
+        );
     }
 
     #[test]
@@ -816,6 +818,7 @@ mod tests {
     fn a_toggles_auto() {
         let mut s = Screen::new(report(true));
         assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert!(screen_text(&s).contains("switch off unused sources in background"));
         assert!(screen_text(&s).contains("at login too? y/n"));
         assert_eq!(s.on_key(key(KeyCode::Char('n'))), Action::None);
         assert!(screen_text(&s).contains("a auto:off"));
