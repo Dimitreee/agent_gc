@@ -169,6 +169,8 @@ pub struct Top {
     rx: Receiver<(CountKey, u32)>,
     /// Readers of closed transcripts, by path and the mtime they were read at.
     closed: HashMap<PathBuf, (SystemTime, TranscriptReader)>,
+    /// Readers opened for closed transcripts (a changed file is refreshed, not reopened).
+    closed_opens: usize,
 }
 
 impl Top {
@@ -180,6 +182,7 @@ impl Top {
             tx,
             rx,
             closed: HashMap::new(),
+            closed_opens: 0,
         }
     }
 
@@ -397,6 +400,7 @@ impl Top {
                     }
                 }
                 None => {
+                    self.closed_opens += 1;
                     let reader = TranscriptReader::open(path.clone());
                     self.closed.insert(path.clone(), (mtime, reader));
                 }
@@ -1048,7 +1052,7 @@ mod tests {
         };
         let first = run(&mut top);
         assert_eq!(first[0].other, Some(Share::Relative(100.0)));
-        let gen = top.closed[&p].1.generation();
+        assert_eq!(top.closed_opens, 1);
         let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
         std::io::Write::write_all(&mut f, (use_msg(t, "c2", 300) + "\n").as_bytes()).unwrap();
         f.set_modified(SystemTime::now() + StdDuration::from_secs(5))
@@ -1057,6 +1061,6 @@ mod tests {
         run(&mut top);
         let (_, r) = &top.closed[&p];
         assert_eq!(r.weight_since(t), 400.0);
-        assert_eq!(r.generation(), gen);
+        assert_eq!(top.closed_opens, 1);
     }
 }
