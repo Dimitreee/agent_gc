@@ -13,6 +13,8 @@ use ratatui::Frame;
 
 /// Narrowest the SESSION / AGENT column gets before columns are dropped.
 const MIN_NAME: usize = 24;
+/// Widest the SESSION / AGENT column gets, so stats stay near the names.
+const MAX_NAME: usize = 60;
 /// Context tokens per bar cell; the bar has 8 cells.
 const PER_CELL: u64 = 64_000;
 
@@ -69,7 +71,7 @@ struct Cols {
 
 impl Cols {
     // Widths with their leading space: CTX 15, +10m 7, STATE 8, CMP 4, MODEL 10, AGO 5.
-    fn of(width: usize) -> Cols {
+    fn of(width: usize, want_name: usize) -> Cols {
         let mut c = Cols {
             growth: true,
             cmp: true,
@@ -91,8 +93,9 @@ impl Cols {
                     .zip([7, 4, 10])
                     .map(|(on, w)| if *on { w } else { 0 })
                     .sum::<usize>();
-            c.name = width.saturating_sub(fixed);
-            if c.name >= MIN_NAME {
+            let room = width.saturating_sub(fixed);
+            c.name = want_name.clamp(MIN_NAME, MAX_NAME).min(room);
+            if room >= MIN_NAME {
                 break;
             }
         }
@@ -228,6 +231,27 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
     );
 }
 
+const HEADER: &str = "SESSION / AGENT";
+
+fn session_name(s: &TopScreen, shown: &Shown, arrow: &str) -> String {
+    let row = &shown.row;
+    let mark = if row.approximate { "≈" } else { "" };
+    format!(
+        "{arrow} {mark}{:<12} {}",
+        row.name,
+        tilde(&row.cwd, &s.home)
+    )
+}
+
+fn agent_name(a: &agent_gc_core::top::snapshot::AgentRow, prefix: &str) -> String {
+    let id: String = a.id.chars().take(8).collect();
+    format!("{prefix}{id} {:<15} {}", a.agent_type, a.description)
+}
+
+fn done_name(n: usize) -> String {
+    format!("    +{n} done")
+}
+
 fn draw_tree(
     f: &mut Frame,
     s: &TopScreen,
@@ -235,10 +259,29 @@ fn draw_tree(
     list: ratatui::layout::Rect,
 ) {
     let dim = Style::new().add_modifier(Modifier::DIM);
-    let c = Cols::of(usize::from(list.width));
+    let rows = s.rows();
+    let want_name = rows
+        .iter()
+        .map(|r| match &r.kind {
+            Kind::Session => {
+                let shown = &s.sessions[r.si];
+                let arrow = if s.folded.contains(&key_of(&shown.row)) {
+                    "▶"
+                } else {
+                    "▼"
+                };
+                session_name(s, shown, arrow).chars().count()
+            }
+            Kind::Agent(a, prefix) => agent_name(a, prefix).chars().count(),
+            Kind::Done(n) => done_name(*n).chars().count(),
+        })
+        .chain([HEADER.chars().count()])
+        .max()
+        .unwrap_or(0);
+    let c = Cols::of(usize::from(list.width), want_name);
     f.render_widget(
         Paragraph::new(Line::from(c.line(
-            "SESSION / AGENT".into(),
+            HEADER.into(),
             "CTX".into(),
             fit("", 8),
             Style::new(),
@@ -251,7 +294,6 @@ fn draw_tree(
         .style(dim),
         cols_area,
     );
-    let rows = s.rows();
     let items: Vec<ListItem> = rows
         .iter()
         .map(|r| {
@@ -264,12 +306,7 @@ fn draw_tree(
                     } else {
                         "▼"
                     };
-                    let mark = if row.approximate { "≈" } else { "" };
-                    let name = format!(
-                        "{arrow} {mark}{:<12} {}",
-                        row.name,
-                        tilde(&row.cwd, &s.home)
-                    );
+                    let name = session_name(s, shown, arrow);
                     let state = if shown.gone_since.is_some() {
                         "gone".to_string()
                     } else {
@@ -290,8 +327,7 @@ fn draw_tree(
                     ))
                 }
                 Kind::Agent(a, prefix) => {
-                    let id: String = a.id.chars().take(8).collect();
-                    let name = format!("{prefix}{id} {:<15} {}", a.agent_type, a.description);
+                    let name = agent_name(a, prefix);
                     let state = if a.finished { "done" } else { "running" };
                     let (ctx, bar, cmp, model, ago) = stat_cells(&a.stats, s.now);
                     Line::from(c.line(
@@ -306,7 +342,7 @@ fn draw_tree(
                         ago,
                     ))
                 }
-                Kind::Done(n) => Line::styled(format!("    +{n} done"), dim),
+                Kind::Done(n) => Line::styled(done_name(*n), dim),
             };
             if shown.gone_since.is_some() {
                 ListItem::new(line).style(Style::new().fg(Color::DarkGray))
@@ -372,6 +408,33 @@ mod tests {
         assert!(t.contains("CTX"), "{t}");
         let t = text_at(&s, 60);
         assert!(!t.contains("CMP"), "{t}");
+    }
+
+    fn col_of(t: &str, line_has: &str, val: &str) -> usize {
+        let line = t.lines().find(|l| l.contains(line_has)).unwrap();
+        let byte = line.find(val).unwrap_or_else(|| panic!("{val} in {line}"));
+        line[..byte].chars().count()
+    }
+
+    #[test]
+    fn stats_sit_next_to_names_on_wide_terminal() {
+        let s = TopScreen::new(two(), t0());
+        let t = text_at(&s, 200);
+        assert!(col_of(&t, "emcd-18", "712k") < 90, "{t}");
+    }
+
+    #[test]
+    fn long_names_capped_at_60() {
+        let desc = "x".repeat(120);
+        let rows = vec![session(
+            "emcd-18",
+            11,
+            712_000,
+            "idle",
+            vec![agent("ac9ed17e", &desc, false)],
+        )];
+        let t = text_at(&TopScreen::new(rows, t0()), 200);
+        assert!(col_of(&t, "ac9ed17e", "130k") <= 61 + 1, "{t}");
     }
 
     #[test]
