@@ -376,6 +376,7 @@ impl Engine {
                         action: "reclaim".into(),
                         target: e.original.clone(),
                         bytes: e.bytes,
+                        tokens: 0,
                     });
                 }
                 Err(err) => errors.push(format!("{}: {err:#}", e.label)),
@@ -401,6 +402,7 @@ impl Engine {
             action: "restore".into(),
             target: e.original.clone(),
             bytes: e.bytes,
+            tokens: 0,
         })?;
         Ok(e)
     }
@@ -464,6 +466,7 @@ impl Engine {
             action: action.into(),
             target: id.into(),
             bytes: 0,
+            tokens: 0,
         })
     }
 
@@ -491,6 +494,10 @@ impl Engine {
                     s.held += e.bytes;
                     s.worktrees += 1;
                     s.quarantined += 1;
+                }
+                "switch-off" => {
+                    s.sources += 1;
+                    s.tokens += e.tokens;
                 }
                 "stop" => {
                     s.processes += 1;
@@ -709,6 +716,23 @@ mod tests {
         assert!(s.tokens > 0);
         assert_eq!(s.bytes, 0, "tokens are not bytes");
         assert!(s.touched());
+        assert_eq!(s.quarantined, 0, "sources are not quarantined files");
+        let today = e.scan().cleaned_today;
+        assert_eq!(today.sources, s.sources);
+        assert_eq!(today.tokens, s.tokens);
+        assert_eq!(today.quarantined, 0);
+    }
+
+    #[test]
+    fn manual_toggle_is_not_an_automatic_switch_off() {
+        let f = build();
+        let e = engine(f._home.path());
+        let report = e.scan();
+        let inst = &report.installs[0];
+        e.set_enabled(&inst.install.id, "plugin:tiny@m", false)
+            .unwrap();
+        let today = e.scan().cleaned_today;
+        assert_eq!((today.sources, today.tokens), (0, 0));
     }
 
     #[test]

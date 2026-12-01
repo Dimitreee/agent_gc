@@ -25,6 +25,7 @@ fn journal(env: &ReclaimEnv, target: &str, bytes: u64) -> Result<()> {
         action: "worktree".into(),
         target: target.into(),
         bytes,
+        tokens: 0,
     })
 }
 

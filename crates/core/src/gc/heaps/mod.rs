@@ -53,6 +53,7 @@ pub(crate) fn quarantine(
                 action: action.into(),
                 target: obj.id.clone(),
                 bytes: e.bytes,
+                tokens: 0,
             })?;
             Ok(Freed::held(e.bytes))
         }
@@ -80,6 +81,7 @@ pub(crate) fn trash_reclaim(obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         action: "trash".into(),
         target: obj.id.clone(),
         bytes,
+        tokens: 0,
     })?;
     Ok(Freed::now(bytes))
 }

@@ -61,6 +61,7 @@ pub fn set_enabled(inst: &Installation, store: &Store, source_id: &str, on: bool
         action: if on { "enable" } else { "disable" }.into(),
         target: format!("{} {source_id}", inst.id),
         bytes: 0,
+        tokens: 0,
     })
 }
 

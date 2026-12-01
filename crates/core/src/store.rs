@@ -36,6 +36,9 @@ pub struct JournalEntry {
     pub action: String,
     pub target: String,
     pub bytes: u64,
+    /// Start-up tokens an automatic switch-off saves.
+    #[serde(default)]
+    pub tokens: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -316,12 +319,14 @@ mod tests {
             action: "trash".into(),
             target: "a".into(),
             bytes: 1,
+            tokens: 0,
         };
         let new = JournalEntry {
             at: Utc::now(),
             action: "trash".into(),
             target: "b".into(),
             bytes: 2,
+            tokens: 0,
         };
         s.journal(&old).unwrap();
         s.journal(&new).unwrap();

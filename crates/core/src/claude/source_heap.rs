@@ -18,7 +18,7 @@ use crate::gc::mark::mark_untenured;
 use crate::gc::{Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::{GarbageKind, Installation, Source, SourceKind};
 use crate::procs::SystemProcesses;
-use crate::store::Store;
+use crate::store::{JournalEntry, Store};
 
 pub struct ContextSourceHeap {
     pub inst: Installation,
@@ -320,6 +320,14 @@ impl Heap for ContextSourceHeap {
             }
             return Err(e);
         }
+        // Distinct from a manual toggle's "disable": counted in today's summary.
+        env.store.journal(&JournalEntry {
+            at: Utc::now(),
+            action: "switch-off".into(),
+            target: obj.id.clone(),
+            bytes: 0,
+            tokens,
+        })?;
         Ok(Freed::switched_off(tokens))
     }
 }

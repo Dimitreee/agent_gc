@@ -119,6 +119,7 @@ impl Heap for OrphanHeap {
             action: "stop".into(),
             target: obj.id.clone(),
             bytes: 0,
+            tokens: 0,
         })?;
         Ok(Freed::held(0))
     }
