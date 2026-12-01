@@ -446,6 +446,52 @@ mod tests {
         assert!(!dead(&f, snap(vec![])).contains(&id));
     }
 
+    /// A process table with one Claude Code agent started just now.
+    struct AgentStarted;
+    impl crate::procs::ProcessTable for AgentStarted {
+        fn list(&self) -> Vec<crate::procs::Proc> {
+            vec![crate::procs::Proc {
+                pid: 4242,
+                ppid: 1,
+                name: "claude".into(),
+                cmdline: "claude".into(),
+                start_time: SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+                cwd: None,
+                rss: 0,
+                stopped: false,
+            }]
+        }
+    }
+
+    /// Marked dead with no agent running; an agent starts before the
+    /// collector acts. The barrier (fresh process look + heap refresh)
+    /// must leave the source on and record nothing.
+    #[test]
+    fn barrier_skips_source_when_an_agent_starts_after_mark() {
+        let run = |procs: &dyn crate::procs::ProcessTable| {
+            let f = fixture();
+            seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+            let c = crate::gc::Collector {
+                heaps: vec![Box::new(heap(&f.inst, &f.store))],
+                store: &f.store,
+            };
+            let trash = FakeTrash(std::cell::RefCell::new(vec![]));
+            let summary = c.collect(None, snap(vec![]), &trash, procs, &yard(&f));
+            let on = sources(&f.inst, &f.store)
+                .into_iter()
+                .find(|s| s.id == "plugin:tiny@m")
+                .unwrap()
+                .enabled;
+            (summary.sources, on, yard(&f).list().len())
+        };
+        let (taken, on, entries) = run(&NoProcs);
+        assert!(taken > 0 && !on && entries > 0, "control: nothing taken");
+        assert_eq!(run(&AgentStarted), (0, true, 0));
+    }
+
     #[test]
     fn recently_installed_unused_plugin_is_alive() {
         let f = fixture();
