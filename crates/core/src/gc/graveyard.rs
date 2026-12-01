@@ -265,7 +265,7 @@ impl Graveyard {
         };
         fs::create_dir_all(self.dir(&e.id))?;
         self.save(&e)?;
-        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) } != 0 {
+        if !crate::procs::signal(pid, libc::SIGSTOP) {
             let _ = self.drop_entry(&e.id);
             bail!("cannot suspend process {pid}");
         }
@@ -315,7 +315,7 @@ impl Graveyard {
                 self.drop_entry(id)?;
                 bail!("process {pid} is no longer running");
             }
-            unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+            crate::procs::signal(pid, libc::SIGCONT);
             // Keep a record so the same process is not taken again.
             e.spared = true;
             self.save(&e)?;
@@ -424,11 +424,9 @@ pub fn is_stopped(pid: u32) -> bool {
 
 /// SIGTERM, wake it so it can handle the signal, then SIGKILL after 5 s.
 fn end(procs: &dyn ProcessTable, pid: u32, start: u64) {
-    let p = pid as libc::pid_t;
-    unsafe {
-        libc::kill(p, libc::SIGTERM);
-        libc::kill(p, libc::SIGCONT);
-    }
+    use crate::procs::signal;
+    signal(pid, libc::SIGTERM);
+    signal(pid, libc::SIGCONT);
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(200));
         if !procs
@@ -439,7 +437,7 @@ fn end(procs: &dyn ProcessTable, pid: u32, start: u64) {
             return;
         }
     }
-    unsafe { libc::kill(p, libc::SIGKILL) };
+    signal(pid, libc::SIGKILL);
 }
 
 fn same_device(path: &Path, root: &Path) -> bool {
