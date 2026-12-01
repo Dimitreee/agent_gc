@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod config_edit;
 pub mod model;
 pub mod store;
 pub mod tokens;
