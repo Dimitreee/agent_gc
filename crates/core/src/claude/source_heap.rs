@@ -320,7 +320,7 @@ impl Heap for ContextSourceHeap {
             }
             return Err(e);
         }
-        Ok(Freed::held(0))
+        Ok(Freed::switched_off(tokens))
     }
 }
 

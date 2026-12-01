@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off";
 
 use anyhow::Context as _;
 
@@ -176,6 +176,24 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             engine.set_enabled(install, source, on)?;
             println!("{source} is {state} in {install}; takes effect in new sessions");
+            Ok(())
+        }
+        Some("budget") => {
+            let [_, install, limit] = args.as_slice() else {
+                anyhow::bail!(USAGE)
+            };
+            if limit == "off" {
+                engine.set_budget(install, None)?;
+                println!("no start-up budget for {install}");
+            } else {
+                let tokens: u32 = limit
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("{limit} is not a number of tokens\n{USAGE}"))?;
+                engine.set_budget(install, Some(tokens))?;
+                println!(
+                    "{install} keeps its start-up cost within {tokens} tokens: unused sources over it are switched off automatically"
+                );
+            }
             Ok(())
         }
         _ => anyhow::bail!(USAGE),

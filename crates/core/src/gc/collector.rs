@@ -153,6 +153,10 @@ impl<'a> Collector<'a> {
                         GarbageKind::Worktree | GarbageKind::WorktreePrune => {
                             summary.worktrees += 1
                         }
+                        GarbageKind::ContextSource => {
+                            summary.sources += 1;
+                            summary.tokens += freed.tokens;
+                        }
                         _ => {}
                     }
                 }
