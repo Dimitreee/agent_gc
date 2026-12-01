@@ -24,6 +24,12 @@ pub struct Settings {
     /// the user's choice.
     #[serde(default)]
     pub autostart_set: bool,
+    /// Context size where `top` turns a row yellow (default 150_000).
+    #[serde(default)]
+    pub top_warn_tokens: Option<u32>,
+    /// Context size where `top` turns a row red (default 300_000).
+    #[serde(default)]
+    pub top_alert_tokens: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

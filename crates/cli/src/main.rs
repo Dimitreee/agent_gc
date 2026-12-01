@@ -9,9 +9,31 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off";
 
 use anyhow::Context as _;
+
+fn top(engine: &Engine, json: bool) -> anyhow::Result<()> {
+    use agent_gc_core::procs::{ProcessTable, SystemProcesses};
+    use agent_gc_core::top::snapshot::{Thresholds, Top};
+    anyhow::ensure!(json, "top screen is not built yet");
+    let settings = engine.store.settings();
+    let th = Thresholds {
+        warn: settings.top_warn_tokens.unwrap_or(150_000),
+        alert: settings.top_alert_tokens.unwrap_or(300_000),
+    };
+    let installs: Vec<_> = engine.installs().into_iter().map(|(_, i)| i).collect();
+    let procs = SystemProcesses.list();
+    let ttys = agent_gc_core::top::tty::ttys();
+    let now = agent_gc_core::chrono::Utc::now();
+    let mut top = Top::new();
+    top.snapshot(&installs, &procs, &ttys, th, now);
+    // One-shot: wait for the background compaction counts, then re-read.
+    top.finish_counts();
+    let rows = top.snapshot(&installs, &procs, &ttys, th, now);
+    println!("{}", serde_json::to_string_pretty(&rows)?);
+    Ok(())
+}
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -106,6 +128,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some("top") => top(&engine, has("--json")),
         Some("auto") => auto(&engine, args.get(1).map(String::as_str)),
         Some("daemon") => daemon(&engine),
         Some("restore") => {
