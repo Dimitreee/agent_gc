@@ -228,6 +228,7 @@ fn frame_limits(
                     five_hour: None,
                     seven_day: None,
                     fresh: false,
+                    snapshot_at: None,
                     other: None,
                 })
                 .collect(),

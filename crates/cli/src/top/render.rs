@@ -6,6 +6,7 @@ use std::path::Path;
 use agent_gc_core::chrono::{DateTime, Local, Utc};
 use agent_gc_core::top::limits::{AccountLimits, Share};
 use agent_gc_core::top::snapshot::{Load, SessionRow};
+use agent_gc_core::top::stall::short_duration;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -221,10 +222,15 @@ fn limits_line(s: &TopScreen, a: &AccountLimits) -> String {
     if s.limits_loading {
         return format!("{labels}  limits: loading");
     }
+    const LEGEND: &str = "%u = share of usage, last 5h";
     if !a.fresh {
-        return format!(
-            "{labels}  limits unknown: run agent-gc limits on · %u = share of usage, last 5h"
-        );
+        return match a.snapshot_at {
+            Some(at) => format!(
+                "{labels}  limits stale (last numbers {} old) · {LEGEND}",
+                short_duration((s.now - at).num_seconds().max(0) as u64)
+            ),
+            None => format!("{labels}  limits unknown: run agent-gc limits on · {LEGEND}"),
+        };
     }
     let local = |ts: i64, fmt: &str| {
         DateTime::<Utc>::from_timestamp(ts, 0).map_or("?".into(), |t| {
@@ -234,15 +240,15 @@ fn limits_line(s: &TopScreen, a: &AccountLimits) -> String {
     let mut parts = Vec::new();
     if let Some(w) = &a.five_hour {
         parts.push(format!(
-            "5h {:.0}% resets {}",
-            w.used_percentage,
+            "5h {}% resets {}",
+            w.used_percentage.floor() as i64,
             local(w.resets_at, "%H:%M")
         ));
     }
     if let Some(w) = &a.seven_day {
         parts.push(format!(
-            "7d {:.0}% resets {}",
-            w.used_percentage,
+            "7d {}% resets {}",
+            w.used_percentage.floor() as i64,
             local(w.resets_at, "%a")
         ));
     }
@@ -625,6 +631,7 @@ mod tests {
                     resets_at: (t0() + Duration::days(2)).timestamp(),
                 }),
                 fresh,
+                snapshot_at: Some(t0() - Duration::minutes(20)),
                 other: Some(Share::Estimated(8.2)),
             },
             AccountLimits {
@@ -635,6 +642,7 @@ mod tests {
                 }),
                 seven_day: None,
                 fresh: true,
+                snapshot_at: Some(t0()),
                 other: None,
             },
         ]
@@ -673,9 +681,35 @@ mod tests {
     }
 
     #[test]
+    fn header_percentages_floor() {
+        let mut s = TopScreen::new(two(), t0());
+        s.limits = limits(true);
+        s.limits[0].five_hour.as_mut().unwrap().used_percentage = 99.6;
+        s.limits[0].seven_day.as_mut().unwrap().used_percentage = 42.5;
+        let t = text(&s);
+        assert!(t.contains("5h 99% resets"), "{t}");
+        assert!(t.contains("7d 42% resets"), "{t}");
+        assert!(!t.contains("100%"), "{t}");
+    }
+
+    #[test]
+    fn header_stale_numbers_say_how_old() {
+        let mut s = TopScreen::new(two(), t0());
+        s.limits = limits(false);
+        let t = text(&s);
+        assert!(
+            t.contains("~/.claude  limits stale (last numbers 20m old)"),
+            "{t}"
+        );
+        assert!(!t.contains("run agent-gc limits on"), "{t}");
+        assert!(!t.contains("5h 42%"), "{t}");
+    }
+
+    #[test]
     fn header_hint_without_snapshot() {
         let mut s = TopScreen::new(two(), t0());
         s.limits = limits(false);
+        s.limits[0].snapshot_at = None;
         let t = text(&s);
         assert!(
             t.contains("~/.claude  limits unknown: run agent-gc limits on"),

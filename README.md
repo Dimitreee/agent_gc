@@ -126,7 +126,7 @@ agent-gc limits off      # puts back exactly the status line that was there (or 
 - Your status line's `padding` is kept while ours is on. If `AGENT_GC_DATA_DIR` is set when you run `limits on`, the installed command carries `--data-dir <that folder>`, since Claude Code runs the status line without your shell's environment.
 - The status line writes the latest numbers to agent-gc's data folder, one file per install. Nothing goes over the network: the numbers are the ones Claude Code passes to its status line.
 - Installs signed in to the same account share one line in `top`; different accounts have separate limits and separate lines. The account id is read from Claude Code's `.claude.json` only to group installs, and is never shown, logged or stored.
-- The header shows, per account, how much of each window is used and when it resets (`5h 42% resets 17:00` local time, `7d 18% resets Thu`). Numbers older than 15 minutes, or past their reset, count as unknown. The numbers and the closed sessions are read in the background (closed transcripts at most every 30 s), so `top` opens at once; until the first read finishes the header says `limits: loading` and the 5h column shows `—`.
+- The header shows, per account, how much of each window is used (rounded down, as in the status line) and when it resets (`5h 42% resets 17:00` local time, `7d 18% resets Thu`). Numbers older than 15 minutes, or past their reset, count as unknown. The numbers and the closed sessions are read in the background (closed transcripts at most every 30 s), so `top` opens at once; until the first read finishes the header says `limits: loading` and the 5h column shows `—`.
 
 The **5h** column is each session's share of its account's 5-hour window, and it is an estimate (`~12%`). Anthropic does not publish how plan usage is counted, so each assistant message is weighted by the ratios of the public API prices:
 
@@ -136,7 +136,7 @@ input + 1.25 × cache write + 0.1 × cache read + 5 × output   (tokens)
 
 The weights of all transcripts (sessions and their subagents, open or closed) since the current 5-hour block started are summed per session, and the window's used percentage is split in proportion. Subagents count toward the session that started them; sessions that are no longer running are summed into `other ~8%` in the header. This assumes the account is used only from Claude Code on this machine: usage from claude.ai, the desktop app or another computer on the same account would be attributed to the local sessions.
 
-Without fresh numbers (limits not turned on, or the status line has not run in the last 15 minutes) the header says `limits unknown: run agent-gc limits on`, and the column shows `31%u`: the session's share of all local usage in the last 5 hours, by the same weights. It says how the sessions compare, not how much of the plan is left. The 7-day window is shown in the header only.
+Without fresh numbers the header says `limits unknown: run agent-gc limits on` when there are none at all, or `limits stale (last numbers 20m old)` when the status line has not run in the last 15 minutes or the window has reset since; the column then shows `31%u`: the session's share of all local usage in the last 5 hours, by the same weights. It says how the sessions compare, not how much of the plan is left. The 7-day window is shown in the header only.
 
 ### Stalled sessions
 

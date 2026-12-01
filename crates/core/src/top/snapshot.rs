@@ -413,6 +413,7 @@ impl Top {
                 five_hour: snap.and_then(|s| s.five_hour.clone()),
                 seven_day: snap.and_then(|s| s.seven_day.clone()),
                 fresh,
+                snapshot_at: snap.map(|s| s.at),
                 other: other_share,
             });
         }

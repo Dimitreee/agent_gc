@@ -114,6 +114,8 @@ pub struct AccountLimits {
     pub five_hour: Option<Window>,
     pub seven_day: Option<Window>,
     pub fresh: bool,
+    /// When the numbers were recorded; `None` when there are none.
+    pub snapshot_at: Option<DateTime<Utc>>,
     /// Closed sessions (no live row) summed.
     pub other: Option<Share>,
 }
