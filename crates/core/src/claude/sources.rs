@@ -146,7 +146,7 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
                 }
             }
         }
-        let mcp_prefix = format!("mcp__plugin_{}_", p.short);
+        let mcp_prefix = format!("mcp__plugin_{}_", tool_name_part(&p.short));
         let command_prefix = format!("{}:", p.short);
         let plugin_used = newest(
             used.iter()
@@ -210,7 +210,9 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
                     0
                 }
             };
-            let at = used.get(&format!("mcp__{name}")).copied();
+            let at = used
+                .get(&format!("mcp__{}", tool_name_part(&name)))
+                .copied();
             if at.is_none() {
                 flags.push(Flag::Unused { days: UNUSED_DAYS });
             }
@@ -300,6 +302,21 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
     calibrate(&mut list, headline_for(inst));
     list.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
     (list, usage_complete)
+}
+
+/// A server or plugin name as Claude Code puts it in tool names
+/// (`mcp__<server>__<tool>`): every character outside `[A-Za-z0-9_-]`
+/// becomes `_`.
+fn tool_name_part(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Server name, plus the project folder for project-scoped servers.
@@ -1137,6 +1154,49 @@ mod tests {
         assert!(measure::transcripts(&f.inst.config_dir)
             .iter()
             .all(|p| !p.to_string_lossy().contains("subagents")));
+    }
+
+    /// Claude Code builds tool names from server names with every character
+    /// outside `[A-Za-z0-9_-]` replaced by `_`.
+    #[test]
+    fn mcp_names_are_matched_as_claude_code_normalises_them() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let path = claude_json(cfg);
+        let mut v = read_json(&path);
+        v["mcpServers"]["my.server"] =
+            serde_json::json!({"type": "http", "url": "https://example.com/a"});
+        v["mcpServers"]["github copilot"] =
+            serde_json::json!({"type": "http", "url": "https://example.com/b"});
+        fs::write(&path, v.to_string()).unwrap();
+        // A plugin whose name has a dot, with an MCP server.
+        let plugins = cfg.join("plugins/installed_plugins.json");
+        let text = fs::read_to_string(&plugins)
+            .unwrap()
+            .replace("tiny@m", "ti.ny@m");
+        fs::write(&plugins, text).unwrap();
+        fs::write(
+            cfg.join("plugins/cache/m/tiny/0.1/.mcp.json"),
+            serde_json::json!({"mcpServers": {"t": {"type": "http", "url": "https://example.com/c"}}}).to_string(),
+        )
+        .unwrap();
+        let call = |name: &str| serde_json::json!({"message": {"content": [{"type": "tool_use", "name": name, "input": {}}]}});
+        transcript(
+            cfg,
+            "n.jsonl",
+            &[
+                call("mcp__my_server__x"),
+                call("mcp__github_copilot__y"),
+                call("mcp__plugin_ti_ny_t__z"),
+            ],
+            1,
+        );
+        let list = sources(&f.inst, &f.store);
+        assert!(by_id(&list, "mcp:global:my.server").last_used.is_some());
+        assert!(by_id(&list, "mcp:global:github copilot")
+            .last_used
+            .is_some());
+        assert!(by_id(&list, "plugin:ti.ny@m").last_used.is_some());
     }
 
     #[test]
