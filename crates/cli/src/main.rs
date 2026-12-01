@@ -85,12 +85,11 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 println!("{} — {cost}", inst.install.label);
                 for s in inst.sources.iter().take(10) {
                     let state = if s.enabled { "on " } else { "off" };
-                    let flags: Vec<String> = s.flags.iter().map(|f| format!("{f:?}")).collect();
                     println!(
                         "  [{state}] ≈{:>6}  {}  {}",
                         tokens(s.tokens),
                         s.name,
-                        flags.join(" ")
+                        tui::flags_text(&s.flags)
                     );
                 }
                 if let Some(line) = switched_off_line(&report.restorable, &inst.install.id) {
