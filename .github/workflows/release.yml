@@ -1,49 +1,130 @@
 name: Release
 
+# Every green CI run on main publishes a release; a manual run does too.
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  version:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - id: v
+        run: |
+          echo "version=0.1.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+          echo "sha=${{ github.event.workflow_run.head_sha || github.sha }}" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: macos-latest
-            args: --target universal-apple-darwin
+            platform: mac
           - os: ubuntu-22.04
-            args: ""
+            platform: linux
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
       - name: Linux dependencies
-        if: runner.os == 'Linux'
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev
-      - name: Rust targets
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
+      - name: Rust
         run: |
           rustup toolchain install
-          if [ "$RUNNER_OS" = macOS ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
+          if [ "${{ matrix.platform }}" = mac ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
+      - name: Stamp version
+        run: |
+          jq --arg v "$VERSION" '.version = $v' app/src-tauri/tauri.conf.json > tmp.json && mv tmp.json app/src-tauri/tauri.conf.json
+          perl -0pi -e 's/(\[workspace\.package\][^\[]*?version = )"[^"]*"/$1"'"$VERSION"'"/s' Cargo.toml
+          grep -A3 '\[workspace.package\]' Cargo.toml
       - run: npm ci
         working-directory: app
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (macOS)
+        if: matrix.platform == 'mac'
+        run: |
+          (cd app && npx tauri build --target universal-apple-darwin --bundles dmg)
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do cargo build --release -p agent-gc --target $t; done
+          mkdir -p out cli
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg out/AgentGC-mac.dmg
+          lipo -create -output cli/agent-gc target/aarch64-apple-darwin/release/agent-gc target/x86_64-apple-darwin/release/agent-gc
+          tar -czf out/agent-gc-cli-macos.tar.gz -C cli agent-gc
+
+      - name: Build (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          (cd app && npx tauri build --bundles appimage,deb)
+          cargo build --release -p agent-gc
+          mkdir -p out
+          cp target/release/bundle/appimage/*.AppImage out/AgentGC-linux.AppImage
+          cp target/release/bundle/deb/*.deb out/AgentGC-linux.deb
+          tar -czf out/agent-gc-cli-linux-x86_64.tar.gz -C target/release agent-gc
+
+      - uses: actions/upload-artifact@v4
         with:
-          projectPath: app
-          tagName: ${{ github.ref_name }}
-          releaseName: Agent GC ${{ github.ref_name }}
-          releaseDraft: true
-          prerelease: true
-          args: ${{ matrix.args }}
+          name: ${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: Publish
+        run: |
+          cat > notes.md <<NOTES
+          ## Download
+
+          | | |
+          |---|---|
+          | macOS (Apple Silicon and Intel) | [AgentGC-mac.dmg](https://github.com/${{ github.repository }}/releases/download/v$VERSION/AgentGC-mac.dmg) |
+          | Linux AppImage | [AgentGC-linux.AppImage](https://github.com/${{ github.repository }}/releases/download/v$VERSION/AgentGC-linux.AppImage) |
+          | Linux .deb | [AgentGC-linux.deb](https://github.com/${{ github.repository }}/releases/download/v$VERSION/AgentGC-linux.deb) |
+          | CLI, macOS | [agent-gc-cli-macos.tar.gz](https://github.com/${{ github.repository }}/releases/download/v$VERSION/agent-gc-cli-macos.tar.gz) |
+          | CLI, Linux x86_64 | [agent-gc-cli-linux-x86_64.tar.gz](https://github.com/${{ github.repository }}/releases/download/v$VERSION/agent-gc-cli-linux-x86_64.tar.gz) |
+
+          macOS: the app is not signed with an Apple Developer ID yet. Right-click → Open, or run \`xattr -dr com.apple.quarantine "/Applications/Agent GC.app"\`.
+          NOTES
+          gh release create "v$VERSION" dist/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ needs.version.outputs.sha }}" \
+            --title "Agent GC $VERSION" \
+            --notes-file notes.md \
+            --generate-notes \
+            --latest

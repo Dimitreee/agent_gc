@@ -1,5 +1,7 @@
 # Agent GC
 
+[![CI](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml/badge.svg)](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Dimitreee/agent_gc)](https://github.com/Dimitreee/agent_gc/releases/latest)
+
 Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP tool schemas, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.
 
 Agent GC is a small tray app for macOS and Linux that
@@ -15,7 +17,23 @@ Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_
 
 ## Install
 
-Download the `.dmg`, `.AppImage` or `.deb` from [Releases](../../releases).
+Latest build, straight from CI:
+
+| | |
+|---|---|
+| **macOS** (Apple Silicon and Intel) | [AgentGC-mac.dmg](https://github.com/Dimitreee/agent_gc/releases/latest/download/AgentGC-mac.dmg) |
+| **Linux** AppImage | [AgentGC-linux.AppImage](https://github.com/Dimitreee/agent_gc/releases/latest/download/AgentGC-linux.AppImage) |
+| **Linux** .deb | [AgentGC-linux.deb](https://github.com/Dimitreee/agent_gc/releases/latest/download/AgentGC-linux.deb) |
+| **CLI** only, macOS | [agent-gc-cli-macos.tar.gz](https://github.com/Dimitreee/agent_gc/releases/latest/download/agent-gc-cli-macos.tar.gz) |
+| **CLI** only, Linux x86_64 | [agent-gc-cli-linux-x86_64.tar.gz](https://github.com/Dimitreee/agent_gc/releases/latest/download/agent-gc-cli-linux-x86_64.tar.gz) |
+
+Every green build of `main` is published as a release; checksums are in `SHA256SUMS`.
+
+```sh
+# CLI on macOS
+curl -L https://github.com/Dimitreee/agent_gc/releases/latest/download/agent-gc-cli-macos.tar.gz | tar -xz
+./agent-gc
+```
 
 **macOS says the app can't be opened**: the build is not signed with an Apple Developer ID yet. Right-click the app → Open, or run `xattr -dr com.apple.quarantine "/Applications/Agent GC.app"`.
 
@@ -37,6 +55,8 @@ On first launch it only shows what it *could* clean. Nothing is removed until yo
 It never kills an agent session (idle ones get an **End** button), never touches agent memory, and never deletes a config.
 
 ## CLI
+
+`agent-gc` with no arguments opens the same screen in the terminal (arrows move, space switches, tab changes installation, `c` cleans, `q` quits).
 
 ```sh
 agent-gc scan            # cost, top sources, cleanable items
