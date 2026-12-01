@@ -388,13 +388,12 @@ impl Engine {
     /// Put a graveyard entry back where it was.
     pub fn restore(&self, id: &str) -> Result<Entry> {
         let graveyard = self.graveyard();
-        // A switched-off source goes back on first: when that cannot be done
-        // (plugin uninstalled, config gone) there is nothing to keep.
+        // A switched-off source goes back on first. When that fails the
+        // entry stays: the cause may be passing (settings being written, an
+        // installation not visible to this process), and an entry that can
+        // never be restored is removed by expiry.
         if let Some(src) = graveyard.get(id)?.source {
-            if let Err(e) = self.set_enabled(&src.install, &src.id, true) {
-                let _ = graveyard.drop_entry(id);
-                return Err(e);
-            }
+            self.set_enabled(&src.install, &src.id, true)?;
         }
         let e = graveyard.restore(id, self.procs.as_ref())?;
         self.store.journal(&JournalEntry {
@@ -678,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_of_uninstalled_source_fails_and_drops_entry() {
+    fn failed_restore_of_source_keeps_entry() {
         let f = build();
         let e = engine(f._home.path());
         let inst = age_sources(&e);
@@ -695,7 +694,8 @@ mod tests {
             )
             .unwrap();
         assert!(e.restore(&entry.id).is_err());
-        assert!(e.graveyard().get(&entry.id).is_err(), "entry dropped");
+        // Kept: the failure may be transient; expiry removes dead entries.
+        assert!(e.graveyard().get(&entry.id).is_ok(), "entry dropped");
     }
 
     #[test]
