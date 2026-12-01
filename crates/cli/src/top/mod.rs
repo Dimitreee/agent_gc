@@ -338,6 +338,7 @@ pub(crate) mod fixtures {
             status: Some(status.into()),
             service: false,
             approximate: false,
+            transcript_known: true,
             stats: stats(ctx),
             load: Load::Alert,
             growth_10m: Some(40_000),
@@ -446,12 +447,7 @@ mod tests {
             focus_message(&denied, row, &home),
             "iTerm2 automation is off: System Settings → Privacy & Security → Automation"
         );
-        let ok = FakeTerm(
-            Where::Tmux {
-                pane: "%1".into(),
-            },
-            None,
-        );
+        let ok = FakeTerm(Where::Tmux { pane: "%1".into() }, None);
         assert_eq!(focus_message(&ok, row, &home), "");
     }
 

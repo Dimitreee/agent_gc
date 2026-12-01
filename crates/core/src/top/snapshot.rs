@@ -8,7 +8,7 @@ use std::time::{Duration as StdDuration, Instant};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
-use super::sessions::read_sessions;
+use super::sessions::{read_sessions, LiveSession};
 use super::subagents::{parent_of, read_subagents};
 use super::transcript::{count_compactions_until, TranscriptReader, TranscriptStats};
 use crate::model::{AgentKind, Installation};
@@ -60,6 +60,9 @@ pub struct SessionRow {
     pub status: Option<String>,
     pub service: bool,
     pub approximate: bool,
+    /// The session's transcript was found; without it a pending tool call
+    /// cannot be ruled out.
+    pub transcript_known: bool,
     pub stats: TranscriptStatsView,
     pub load: Load,
     pub growth_10m: Option<i64>,
@@ -249,6 +252,7 @@ impl Top {
     ) -> SessionRow {
         row.install_id = install_id.to_string();
         if let Some(path) = transcript {
+            row.transcript_known = true;
             let stats = self.stats(path);
             row.stats = TranscriptStatsView::of(&stats);
             row.load = load_of(stats.ctx_tokens, stats.compactions, th);
@@ -277,17 +281,28 @@ impl Top {
             status: None,
             service: false,
             approximate: false,
+            transcript_known: false,
             stats: TranscriptStatsView::default(),
             load: Load::Normal,
             growth_10m: None,
             agents: Vec::new(),
         };
+        let claude: Vec<&Installation> = installs
+            .iter()
+            .filter(|i| i.agent == AgentKind::Claude)
+            .collect();
+        let live: Vec<Option<Vec<LiveSession>>> = claude
+            .iter()
+            .map(|i| read_sessions(&i.config_dir, procs))
+            .collect();
+        // Pids already shown from some install's sessions/ never get a
+        // second, approximate row from another install's fallback.
+        let mut used_pids: HashSet<u32> = live.iter().flatten().flatten().map(|s| s.pid).collect();
         let mut rows = Vec::new();
-        let mut used_pids = HashSet::new();
         let mut used_paths: HashSet<PathBuf> = HashSet::new();
-        for inst in installs.iter().filter(|i| i.agent == AgentKind::Claude) {
+        for (inst, sessions) in claude.into_iter().zip(live) {
             let dir = &inst.config_dir;
-            if let Some(sessions) = read_sessions(dir, procs) {
+            if let Some(sessions) = sessions {
                 for s in sessions {
                     let transcript = find_transcript(dir, &s.session_id);
                     let mut row = blank(s.pid, s.name.clone(), s.cwd.clone());
@@ -479,6 +494,36 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "lonely");
         assert_eq!(rows[0].stats.ctx_tokens, None);
+        assert!(!rows[0].approximate);
+        assert!(!rows[0].transcript_known);
+    }
+
+    #[test]
+    fn session_with_transcript_is_known() {
+        let d = tempfile::tempdir().unwrap();
+        write_session(d.path(), 10, "sid-y", "found");
+        write_transcript(d.path(), "sid-y", &[reply(now(), 5_000)]);
+        let rows = snap(d.path(), &[proc(10, None)]);
+        assert!(rows[0].transcript_known);
+    }
+
+    #[test]
+    fn fallback_install_skips_pids_listed_by_another_install() {
+        let new = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        write_session(new.path(), 10, "sid-n", "live");
+        write_transcript(new.path(), "sid-n", &[reply(now(), 5_000)]);
+        // the old install has no sessions/ but a transcript for the same cwd
+        write_transcript(old.path(), "old", &[reply(now(), 7_000)]);
+        let mut second = install(old.path());
+        second.id = "claude:~/old".into();
+        // the install without sessions/ comes first
+        let ins = [second, install(new.path())];
+        let procs = [proc(10, Some("/work/proj"))];
+        let mut top = Top::new();
+        let rows = top.snapshot(&ins, &procs, &HashMap::new(), TH, now());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].name, "live");
         assert!(!rows[0].approximate);
     }
 

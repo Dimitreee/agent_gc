@@ -231,6 +231,7 @@ mod tests {
             status: status.map(String::from),
             service: false,
             approximate: status.is_none(),
+            transcript_known: true,
             stats: TranscriptStatsView::default(),
             load: Load::Normal,
             growth_10m: None,
