@@ -57,11 +57,13 @@ impl ContextSourceHeap {
         }
         let settings = self.inst.config_dir.join("settings.json");
         let mut cleanup_days = None;
-        if let Ok(bytes) = fs::read(&settings) {
-            match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        match fs::read(&settings) {
+            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
                 Ok(v) => cleanup_days = v["cleanupPeriodDays"].as_u64(),
                 Err(_) => return Hold::Unknown("settings.json cannot be read".into()),
-            }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Hold::Unknown("settings.json cannot be read".into()),
         }
         let projects = self.inst.config_dir.join("projects");
         if projects.exists() && fs::read_dir(&projects).is_err() {
@@ -186,9 +188,12 @@ impl ContextSourceHeap {
         let Some(store) = self.store() else {
             return vec![];
         };
-        let hold = self.hold(snap);
+        let mut hold = self.hold(snap);
         let installed = self.installed_at();
-        let all = sources::sources(&self.inst, &store);
+        let (all, usage_complete) = sources::sources_checked(&self.inst, &store);
+        if matches!(hold, Hold::None) && !usage_complete {
+            hold = Hold::Unknown("transcripts cannot be read".into());
+        }
         // Only on a reliable read: with settings unreadable, sources Agent
         // GC switched off may look enabled.
         if !matches!(hold, Hold::Unknown(_)) {
@@ -660,6 +665,63 @@ mod tests {
         assert!(objs
             .iter()
             .all(|o| matches!(o.intrinsic, Intrinsic::Unknown(_))));
+    }
+
+    fn all_unknown(f: &Fixture) -> bool {
+        let objs = heap(&f.inst, &f.store).enumerate(&snap(vec![]));
+        !objs.is_empty()
+            && objs
+                .iter()
+                .all(|o| matches!(o.intrinsic, Intrinsic::Unknown(_)))
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn unreadable_transcript_is_unknown_and_not_cached() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let id = oid(&f.inst, "plugin:tiny@m");
+        let file = f.inst.config_dir.join("projects/-work-app/t.jsonl");
+        let call = serde_json::json!({"message": {"content": [{"type": "tool_use", "name": "mcp__plugin_tiny_t__go", "input": {}}]}});
+        fs::write(&file, format!("{call}\n")).unwrap();
+        chmod(&file, 0o000);
+        let unknown = all_unknown(&f);
+        chmod(&file, 0o644);
+        assert!(unknown, "a transcript failed to read");
+        assert!(
+            !dead(&f, snap(vec![])).contains(&id),
+            "failed read was cached as no usage"
+        );
+    }
+
+    #[test]
+    fn unreadable_project_or_subagents_dir_is_unknown() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let project = f.inst.config_dir.join("projects/-work-app");
+        let subagents = project.join("sess/subagents");
+        fs::create_dir_all(&subagents).unwrap();
+        for dir in [&subagents, &project] {
+            chmod(dir, 0o000);
+            let unknown = all_unknown(&f);
+            chmod(dir, 0o755);
+            assert!(unknown, "{} unreadable", dir.display());
+        }
+    }
+
+    #[test]
+    fn unreadable_settings_file_is_unknown() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let settings = f.inst.config_dir.join("settings.json");
+        chmod(&settings, 0o000);
+        let unknown = all_unknown(&f);
+        chmod(&settings, 0o644);
+        assert!(unknown);
     }
 
     #[test]

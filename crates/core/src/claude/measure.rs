@@ -163,38 +163,48 @@ pub fn transcripts(config_dir: &Path) -> Vec<PathBuf> {
 /// Every transcript that can show a source in use: the top-level session
 /// transcripts plus the subagent ones Claude Code writes beside them, in
 /// `<config>/projects/<project>/<session>/subagents/*.jsonl`. A subagent's
-/// tool calls appear only in its own file.
-pub fn usage_transcripts(config_dir: &Path) -> Vec<PathBuf> {
-    let jsonl = |dir: &Path| -> Vec<PathBuf> {
-        fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
-            .collect()
-    };
+/// tool calls appear only in its own file. `false` when a directory that
+/// exists could not be listed: the list may be missing transcripts.
+pub fn usage_transcripts(config_dir: &Path) -> (Vec<PathBuf>, bool) {
     let mut out = Vec::new();
-    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
-        return out;
+    let mut complete = true;
+    let list = |dir: &Path, complete: &mut bool| -> Vec<fs::DirEntry> {
+        match fs::read_dir(dir) {
+            Ok(entries) => entries
+                .filter_map(|e| {
+                    if e.is_err() {
+                        *complete = false;
+                    }
+                    e.ok()
+                })
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
+            Err(_) => {
+                *complete = false;
+                vec![]
+            }
+        }
     };
-    for project in projects.filter_map(|e| e.ok()) {
-        let Ok(entries) = fs::read_dir(project.path()) else {
+    let is_jsonl = |p: &Path| p.extension().is_some_and(|x| x == "jsonl");
+    for project in list(&config_dir.join("projects"), &mut complete) {
+        if !project.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
-        };
-        for entry in entries.filter_map(|e| e.ok()) {
+        }
+        for entry in list(&project.path(), &mut complete) {
             let path = entry.path();
-            if path.extension().is_some_and(|x| x == "jsonl") {
+            if is_jsonl(&path) {
                 out.push(path);
             } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                let subagents = path.join("subagents");
-                if subagents.is_dir() {
-                    out.extend(jsonl(&subagents));
-                }
+                out.extend(
+                    list(&path.join("subagents"), &mut complete)
+                        .into_iter()
+                        .map(|e| e.path())
+                        .filter(|p| is_jsonl(p)),
+                );
             }
         }
     }
-    out
+    (out, complete)
 }
 
 pub fn measure_dir(config_dir: &Path) -> Vec<Measurement> {

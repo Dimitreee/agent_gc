@@ -34,6 +34,12 @@ pub fn read_json(path: &Path) -> Value {
 }
 
 pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
+    sources_checked(inst, store).0
+}
+
+/// The sources, and whether every transcript could be read: when not, a
+/// source's `last_used` may be missing usage that happened.
+pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool) {
     let cfg = &inst.config_dir;
     let settings = read_json(&cfg.join("settings.json"));
     let enabled_map = settings["enabledPlugins"]
@@ -46,7 +52,10 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         .unwrap_or_default();
     let plugins = installed_plugins(cfg, &enabled_map);
     let recent = recent_sessions(cfg);
-    let used = last_used(cfg, store);
+    let Usage {
+        used,
+        complete: usage_complete,
+    } = last_used(cfg, store);
     let n_sessions = recent.len().max(1) as u32;
     let all_runs: HashSet<String> = recent
         .iter()
@@ -290,7 +299,7 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
 
     calibrate(&mut list, headline_for(inst));
     list.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
-    list
+    (list, usage_complete)
 }
 
 /// Server name, plus the project folder for project-scoped servers.
@@ -661,12 +670,18 @@ fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
 /// Prefix marking a hook command among the used names.
 const HOOK_PREFIX: &str = "hook-command:";
 
+/// What the transcripts show was used, and whether every one was read.
+struct Usage {
+    used: HashMap<String, SystemTime>,
+    complete: bool,
+}
+
 /// Skill names, slash commands, subagent types, `mcp__<server>` prefixes and
 /// ran hook commands (prefixed `hook-command:`) seen in transcripts
-/// (subagents' included) of the last
-/// UNUSED_DAYS days, each with the newest transcript time that used it.
-/// Per-file results are cached by size and mtime.
-fn last_used(cfg: &Path, store: &Store) -> HashMap<String, SystemTime> {
+/// (subagents' included) of the last UNUSED_DAYS days, each with the newest
+/// transcript time that used it. Per-file results are cached by size and
+/// mtime; a file that failed to read is never cached.
+fn last_used(cfg: &Path, store: &Store) -> Usage {
     let cutoff = SystemTime::now() - Duration::from_secs(UNUSED_DAYS as u64 * 86400);
     let cache_key = format!("usage-index:{}", cfg.display());
     let old: BTreeMap<String, Value> = store
@@ -675,11 +690,19 @@ fn last_used(cfg: &Path, store: &Store) -> HashMap<String, SystemTime> {
         .unwrap_or_default();
     let mut index = BTreeMap::new();
     let mut used: HashMap<String, SystemTime> = HashMap::new();
-    for path in measure::usage_transcripts(cfg) {
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
+    let (paths, mut complete) = measure::usage_transcripts(cfg);
+    for path in paths {
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            // Deleted since it was listed: nothing to read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
         let Ok(modified) = meta.modified() else {
+            complete = false;
             continue;
         };
         if modified < cutoff {
@@ -709,7 +732,12 @@ fn last_used(cfg: &Path, store: &Store) -> HashMap<String, SystemTime> {
                     );
                     names
                 }
-                Err(_) => Vec::new(),
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        complete = false;
+                    }
+                    continue;
+                }
             },
         };
         for n in &names {
@@ -723,7 +751,7 @@ fn last_used(cfg: &Path, store: &Store) -> HashMap<String, SystemTime> {
         serde_json::to_value(index).unwrap_or_default(),
         Duration::from_secs((UNUSED_DAYS as u64 + 1) * 86400),
     );
-    used
+    Usage { used, complete }
 }
 
 fn names_in(lines: impl BufRead) -> Vec<String> {
