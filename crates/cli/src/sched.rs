@@ -268,6 +268,18 @@ fn is_our_status_line(v: &Value) -> bool {
         .is_some_and(|(exe, _)| is_agent_gc_command(&format!("{exe} x"), "x"))
 }
 
+/// Our statusLine: the previous object with only `type` and `command`
+/// replaced, so its other fields (e.g. `padding`) keep working while on.
+fn wrapped_status_line(prev: Option<&Value>, command: &str) -> Value {
+    let mut line = match prev {
+        Some(Value::Object(o)) => Value::Object(o.clone()),
+        _ => json!({}),
+    };
+    line["type"] = json!("command");
+    line["command"] = json!(command);
+    line
+}
+
 fn claude_installs(engine: &Engine) -> Vec<PathBuf> {
     engine
         .installs()
@@ -330,7 +342,7 @@ pub fn sched_on(engine: &Engine, exe: &Path, yes: bool) -> anyhow::Result<usize>
     for dir in &dirs {
         let key = dir.display().to_string();
         let path = dir.join("settings.json");
-        let line = json!({"type": "command", "command": command_for(exe, &status_line_args(&key))});
+        let command = command_for(exe, &status_line_args(&key));
         // Persist the previous statusLine before touching the file, so a
         // later failure can never lose it.
         let existing: Value = match std::fs::read(&path) {
@@ -356,7 +368,7 @@ pub fn sched_on(engine: &Engine, exe: &Path, yes: bool) -> anyhow::Result<usize>
                     is_agent_gc_command(c, args)
                 })?;
             }
-            v["statusLine"] = line.clone();
+            v["statusLine"] = wrapped_status_line(v.get("statusLine"), &command);
             Ok(())
         })?;
     }

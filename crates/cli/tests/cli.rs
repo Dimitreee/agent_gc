@@ -523,6 +523,49 @@ fn sched_on_off_other_formatting_is_json_equal() {
 }
 
 #[test]
+fn sched_on_keeps_other_statusline_fields() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&serde_json::json!({
+        "statusLine": {"type": "command", "command": "x", "padding": 2}
+    }));
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let on: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(on["statusLine"]["padding"], 2);
+    assert_eq!(on["statusLine"]["type"], "command");
+    assert!(on["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("sched --statusline --install"));
+    // on again keeps it wrapped without losing the field
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let again: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(again["statusLine"], on["statusLine"]);
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
 fn sched_on_without_tty_needs_yes() {
     let (home, cfg) = claude_home();
     let original = rendered(&foreign_settings());

@@ -83,7 +83,7 @@
 - `hooks.PreToolUse` → `<exe> sched --hook pre` (matcher `*`);
 - `hooks.PostToolUse` → `<exe> sched --hook post` (matcher `*`);
 - `hooks.PostToolUseFailure` → `<exe> sched --hook post` (matcher `*`): неудачные вызовы, в том числе Bash с ненулевым кодом выхода, приходят только сюда (см. «Проверено»);
-- `statusLine` → `{"type":"command","command":"<exe> sched --statusline"}`. Прежнее значение `statusLine` (целиком, как было, или его отсутствие) сохраняется в store agent-gc по установке; `off` возвращает его байт в байт. Если пользователь поменял `statusLine` после `on`, `off` его не трогает.
+- `statusLine` → `{"type":"command","command":"<exe> sched --statusline"}`; остальные поля прежнего объекта (например, `padding`) сохраняются, заменяются только `type` и `command`. Прежнее значение `statusLine` (целиком, как было, или его отсутствие) сохраняется в store agent-gc по установке; `off` возвращает его байт в байт. Если пользователь поменял `statusLine` после `on`, `off` его не трогает.
 
 Общий код правки хуков выносим из `notice.rs` в одно место (`crates/core/src/claude/hooks_install.rs` или рядом с `config_edit.rs`) — им пользуются `notify`, `sched` и будущий `budget hook`. Решение по месту — за исполнителем.
 
