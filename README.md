@@ -74,6 +74,34 @@ agent-gc toggle claude:~/.claude mcp:global:meshy off
 agent-gc toggle claude:~/.claude unused off    # every source not used in 30 days; each can go back on
 ```
 
+## agent-gc top
+
+Start cost is half the story; the other half is how much a session piles up as it goes. `agent-gc top` is a live view of every running Claude Code session and its subagents:
+
+```
+agent-gc top · 3 sessions · 2 agents running                          h service  q quit
+SESSION / AGENT                        CTX           +10m STATE   CMP MODEL      AGO
+▼ emcd-18      ~/EMCD                 712k ████████  +40k idle      1 opus-5-5    3m
+    └ ac9ed17e general-purpose Geo gap 130k ██          — running   0 opus-5-5    1h
+    +12 done
+▶ emcd-7b      ~/EMCD                  23k ▍           — idle      0 opus-5-5    2h
+```
+
+- **CTX** is the context the last model reply carried (input + cache read + cache write tokens): yellow from 150k, red from 300k or after a compaction (`top_warn_tokens` / `top_alert_tokens` in the settings). **+10m** is how much it grew in the last 10 minutes, **CMP** how many times it was compacted (`…` while still counting).
+- Subagents hang under the session that started them; finished ones fold into one `+N done` line. Background sessions (`sdk-cli`, e.g. memory plugins' observers) are hidden until you press `h`. A session that exits stays grey for a minute.
+- It only reads: session files, transcripts (just their ends) and the process list. It never ends a session.
+
+Keys: `↑↓` move, `←/→` fold and unfold, `enter` jumps to the session's tmux pane or iTerm2 tab (on a subagent it shows the last 30 events of its transcript), `s` types a line into the session (on a subagent, into the session that owns it), `c` sends `/compact`, `q` quits.
+
+Typing into a session:
+
+- Only when the session is `idle` and not in the middle of a tool call. A session waiting for a permission answer is never typed into, so a stray `1` can't approve anything.
+- Whatever you had half-typed there survives: `top` parks it in Claude Code's prompt stash (`ctrl+s`), sends the line, and puts the draft back once the session is idle again. The stash holds one draft, so a draft you stashed yourself in that session is overwritten. If the stash key is rebound or vim mode is on, `top` refuses instead.
+- Lines starting with `/` are not sent (slash commands can open dialogs that break this); `c` is the one exception, for `/compact`. Lines starting with `!` or `#` are refused too, since they switch Claude Code's input mode.
+- tmux and iTerm2 only. The first time, macOS asks whether your terminal may control iTerm2 (Automation); if you said no, turn it on in System Settings → Privacy & Security → Automation. For sessions in other terminals `top` shows the tty and the folder.
+
+`agent-gc top --json` prints one snapshot of the same tree.
+
 ## Build
 
 ```sh
