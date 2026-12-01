@@ -73,3 +73,17 @@ fn toggle_round_trip_on_a_fixture_home() {
         "{\n  \"theme\": \"dark\"\n}\n"
     );
 }
+
+#[test]
+fn version_flag_prints_the_version() {
+    let out = Command::cargo_bin("agent-gc")
+        .unwrap()
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        format!("agent-gc {}", env!("CARGO_PKG_VERSION"))
+    );
+}

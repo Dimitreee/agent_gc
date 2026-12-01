@@ -30,6 +30,10 @@ jobs:
         working-directory: app
       - run: npm test
         working-directory: app
+      - name: npm launcher and install script
+        run: |
+          node --test npm/agent-gc-cli/bin/platform.test.js
+          sh -n install.sh
       - name: Build the UI (embedded by the app crate)
         run: npm run build
         working-directory: app

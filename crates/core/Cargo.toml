@@ -3,6 +3,12 @@ name = "agent-gc-core"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Core of Agent GC: measure and trim what coding agents load at session start, and clean what they leave behind."
+keywords = ["claude", "ai-agents", "mcp", "cleanup", "tokens"]
+categories = ["development-tools"]
 
 [dependencies]
 anyhow = "1"

@@ -1,0 +1,17 @@
+{
+  "name": "agent-gc-cli",
+  "version": "0.0.0",
+  "description": "See how many tokens your coding agent spends before you type, switch off what you don't need, clean what agents leave behind.",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/Dimitreee/agent_gc.git" },
+  "homepage": "https://github.com/Dimitreee/agent_gc",
+  "keywords": ["claude", "claude-code", "ai-agents", "mcp", "tokens", "cleanup"],
+  "bin": { "agent-gc": "bin/agent-gc.js" },
+  "files": ["bin"],
+  "engines": { "node": ">=18" },
+  "os": ["darwin", "linux"],
+  "optionalDependencies": {
+    "agent-gc-cli-darwin": "0.0.0",
+    "agent-gc-cli-linux-x64": "0.0.0"
+  }
+}

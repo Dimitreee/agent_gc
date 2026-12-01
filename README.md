@@ -17,7 +17,15 @@ Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_
 
 ## Install
 
-Latest build, straight from CI:
+```sh
+brew install dimitreee/tap/agent-gc                 # CLI, macOS and Linux
+brew install --cask dimitreee/tap/agent-gc-app      # menu bar app, macOS
+npx agent-gc-cli                                    # or: npm i -g agent-gc-cli
+cargo install agent-gc                              # from source
+curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
+```
+
+Or download the latest build straight from CI:
 
 | | |
 |---|---|
@@ -28,12 +36,6 @@ Latest build, straight from CI:
 | **CLI** only, Linux x86_64 | [agent-gc-cli-linux-x86_64.tar.gz](https://github.com/Dimitreee/agent_gc/releases/latest/download/agent-gc-cli-linux-x86_64.tar.gz) |
 
 Every green build of `main` is published as a release; checksums are in `SHA256SUMS`.
-
-```sh
-# CLI on macOS
-curl -L https://github.com/Dimitreee/agent_gc/releases/latest/download/agent-gc-cli-macos.tar.gz | tar -xz
-./agent-gc
-```
 
 **macOS says the app can't be opened**: the build is not signed with an Apple Developer ID yet. Right-click the app → Open, or run `xattr -dr com.apple.quarantine "/Applications/Agent GC.app"`.
 

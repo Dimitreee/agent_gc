@@ -6,3 +6,9 @@ members = ["crates/core", "crates/cli", "app/src-tauri"]
 edition = "2021"
 license = "MIT"
 version = "0.1.0"
+repository = "https://github.com/Dimitreee/agent_gc"
+homepage = "https://github.com/Dimitreee/agent_gc"
+authors = ["Agent GC contributors"]
+
+[workspace.dependencies]
+agent-gc-core = { path = "crates/core", version = "0.1.0" }

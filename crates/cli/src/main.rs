@@ -21,6 +21,20 @@ fn main() -> ExitCode {
 
 fn run(args: Vec<String>) -> anyhow::Result<()> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "-V" | "version")
+    ) {
+        println!("agent-gc {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--help" | "-h" | "help")
+    ) {
+        println!("{USAGE}");
+        return Ok(());
+    }
     let engine = Engine::system()?;
     match args.first().map(String::as_str) {
         None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&engine),
