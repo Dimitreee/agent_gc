@@ -1,0 +1,85 @@
+---
+title: Agent GC
+description: Your coding agent pays for everything it loads before you type a word. Agent GC measures it, shows where it goes, and switches off what you don't use.
+template: splash
+hero:
+  title: Your coding agent pays for everything it loads before you type a word.
+  tagline: Often 50–70k tokens per session — plugins, skills and MCP servers you forgot you installed. Agent GC measures it, shows where it goes, and switches off what you don't use.
+  actions:
+    - text: Quick start
+      link: /agent_gc/quick-start/
+      icon: right-arrow
+      variant: primary
+    - text: GitHub
+      link: https://github.com/Dimitreee/agent_gc
+      icon: github
+      variant: minimal
+---
+
+import { Tabs, TabItem, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
+import Receipt from '../../components/Receipt.astro';
+
+<Receipt />
+
+## Install
+
+<Tabs>
+	<TabItem label="brew">
+		```sh
+		brew install dimitreee/tap/agent-gc
+		```
+	</TabItem>
+	<TabItem label="macOS app">
+		```sh
+		brew install --cask dimitreee/tap/agent-gc-app
+		```
+	</TabItem>
+	<TabItem label="npm">
+		```sh
+		npm i -g agent-gc-cli
+		```
+	</TabItem>
+	<TabItem label="curl">
+		```sh
+		curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
+		```
+	</TabItem>
+</Tabs>
+
+Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent_gc/install/).
+
+## What it won't do without asking
+
+- **Nothing is removed or switched off** until you confirm once.
+- **Everything it removes or switches off can be brought back for a while** — a switched-off source can be switched back on at any time.
+- **It never kills an agent session**, never touches agent memory and never deletes a config.
+- **Nothing leaves your machine** — no telemetry, no network calls.
+
+## What it does
+
+<CardGrid>
+	<Card title="Measure" icon="magnifier">
+		What a session start really costs, from your agent's own transcripts. [Start cost](/agent_gc/features/start-cost/)
+	</Card>
+	<Card title="Switch off & bring back" icon="setting">
+		Any plugin, skill, MCP server or hook — or everything unused for 30 days at once. Every config edit is backed up first. [Start cost](/agent_gc/features/start-cost/)
+	</Card>
+	<Card title="Clean up" icon="seti:clock">
+		Old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees — restorable for a while. [Automatic cleaning](/agent_gc/features/cleaning/)
+	</Card>
+	<Card title="Repository budget" icon="document">
+		A repository says how many tokens a session should cost at start; Agent GC shows who is over. [Repository budget](/agent_gc/features/repo-budget/)
+	</Card>
+	<Card title="agent-gc top" icon="list-format">
+		A live view of every running Claude Code session and its subagents, and how much each piles up. [agent-gc top](/agent_gc/features/top/)
+	</Card>
+	<Card title="agent-gc sched" icon="warning">
+		Warns or stops an agent that is stuck or burning through its budget. Never kills a session. [agent-gc sched](/agent_gc/features/sched/)
+	</Card>
+</CardGrid>
+
+<LinkCard
+	title="Read the story on dev.to"
+	description="I wrote a garbage collector for what my coding agents leave behind."
+	href="https://dev.to/dimitreee/i-wrote-a-garbage-collector-for-what-my-coding-agents-leave-behind-45ak"
+/>

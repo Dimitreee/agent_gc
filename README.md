@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml/badge.svg)](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Dimitreee/agent_gc)](https://github.com/Dimitreee/agent_gc/releases/latest)
 
+**Documentation:** https://dimitreee.github.io/agent_gc/
+
 Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP tool schemas, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.
 
 Agent GC is a small tray app for macOS and Linux that
@@ -15,7 +17,7 @@ Nothing leaves your machine. No telemetry, no network calls. The only processes 
 
 Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`) and **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers). Cursor and Gemini CLI are next.
 
-**How it works:** [Agent GC: a garbage collector for what coding agents leave behind](docs/how-it-works.md) — the collector's model (roots, one mark function, a barrier, generations, a pacer), the restorable quarantine, live mode, and how it is tested.
+**How it works:** [Agent GC: a garbage collector for what coding agents leave behind](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's model (roots, one mark function, a barrier, generations, a pacer), the restorable quarantine, live mode, and how it is tested.
 
 **Read the write-up on dev.to:** [I wrote a garbage collector for what my coding agents leave behind](https://dev.to/dimitreee/i-wrote-a-garbage-collector-for-what-my-coding-agents-leave-behind-45ak) — the shorter, story-style version.
 

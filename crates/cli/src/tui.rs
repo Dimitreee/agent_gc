@@ -607,6 +607,10 @@ pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
     result
 }
 
+pub fn flags_text(flags: &[Flag]) -> String {
+    flags.iter().map(flag_text).collect::<Vec<_>>().join(", ")
+}
+
 pub fn flag_text(f: &Flag) -> String {
     match f {
         Flag::Duplicate => "duplicate".into(),
@@ -623,6 +627,16 @@ mod tests {
     use agent_gc_core::engine::{CleanedSummary, InstallReport};
     use agent_gc_core::{AgentKind, GarbageItem, GarbageKind, Installation, SourceKind};
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    #[test]
+    fn flags_text_is_human_readable() {
+        assert_eq!(flags_text(&[]), "");
+        assert_eq!(
+            flags_text(&[Flag::LoadedWhileDisabled, Flag::Duplicate]),
+            "loaded while disabled, duplicate"
+        );
+        assert_eq!(flags_text(&[Flag::Unused { days: 30 }]), "unused 30 days");
+    }
 
     fn src(id: &str, tokens: u32, enabled: bool, toggleable: bool) -> Source {
         Source {

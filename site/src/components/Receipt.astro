@@ -1,0 +1,109 @@
+---
+// Numbers from the owner's real `agent-gc scan` (v0.1.13, 2 Dec 2026, ~/.claude).
+// "After" is computed from the measured per-source costs.
+const receipt = {
+	install: '~/.claude',
+	start: '68k',
+	lines: [
+		['meshy', '19k', 'unused 30 days'],
+		['system & other', '18k', ''],
+		['serena', '5k', 'unused 30 days'],
+		['repomix', '5k', 'unused 30 days'],
+		['superpowers', '4k', 'duplicate'],
+		['claude-mem', '4k', ''],
+		['obsidian-vault', '3k', 'unused 30 days'],
+	],
+	after: '31k',
+	saved: '−55%',
+	date: '2 Dec 2026',
+};
+---
+
+<figure class="receipt not-content" aria-label="Agent GC receipt: a session starts at 68k tokens, about 31k after switching off what was unused for 30 days">
+	<div class="paper">
+		<p class="head">agent-gc scan · {receipt.install}</p>
+		<p class="total"><span>start cost</span><span>{receipt.start} tokens</span></p>
+		<hr />
+		<div class="lines">
+			{
+				receipt.lines.map(([name, tokens, note]) => (
+					<p class="line">
+						<span class="name">{name}</span>
+						<span class="note">{note}</span>
+						<span class="tok">{tokens}</span>
+					</p>
+				))
+			}
+		</div>
+		<hr />
+		<p class="if">if you switch off what you haven't used in 30 days, or loaded twice</p>
+		<p class="total after"><span>start cost</span><span>≈ {receipt.after} <strong>({receipt.saved})</strong></span></p>
+		<hr />
+		<p class="foot">from a real agent-gc scan, {receipt.date}</p>
+	</div>
+</figure>
+
+<style>
+	.receipt {
+		margin: 2rem auto;
+		max-width: 100%;
+		width: 30rem;
+	}
+	.paper {
+		font-family: var(--sl-font-mono);
+		font-size: var(--sl-text-sm);
+		line-height: 1.6;
+		color: var(--sl-color-white);
+		background: var(--sl-color-gray-6);
+		border: 1px solid var(--sl-color-gray-5);
+		border-radius: 0.25rem;
+		padding: 1.25rem 1.25rem 1rem;
+		box-shadow: var(--sl-shadow-md);
+		overflow-x: auto;
+	}
+	p {
+		margin: 0;
+	}
+	.head,
+	.foot,
+	.if {
+		color: var(--sl-color-gray-2);
+		text-align: center;
+	}
+	.foot {
+		font-size: var(--sl-text-xs);
+	}
+	.total {
+		display: flex;
+		justify-content: space-between;
+		font-weight: 600;
+		font-size: var(--sl-text-base);
+	}
+	.after strong {
+		color: var(--sl-color-accent-high);
+	}
+	.line {
+		display: grid;
+		grid-template-columns: minmax(0, 1fr) auto auto;
+		gap: 0.75rem;
+	}
+	.name {
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
+	}
+	.note {
+		color: var(--sl-color-gray-3);
+		font-size: var(--sl-text-xs);
+		align-self: center;
+	}
+	.tok {
+		text-align: right;
+		min-width: 3ch;
+	}
+	hr {
+		border: 0;
+		border-top: 1px dashed var(--sl-color-gray-4);
+		margin: 0.6rem 0;
+	}
+</style>
