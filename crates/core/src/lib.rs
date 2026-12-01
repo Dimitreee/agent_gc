@@ -4,6 +4,7 @@ pub mod cleanup;
 pub mod config_edit;
 pub mod mcp_probe;
 pub mod model;
+pub mod procs;
 pub mod store;
 pub mod tokens;
 
