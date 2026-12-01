@@ -140,6 +140,32 @@ impl Store {
     pub fn save_registry(&self, r: &ProcessRegistry) -> Result<()> {
         self.write("registry.json", r)
     }
+    /// When `key` was first seen; records now on the first call.
+    pub fn first_seen(&self, key: &str) -> DateTime<Utc> {
+        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        if let Some(t) = all.get(key) {
+            return *t;
+        }
+        let now = Utc::now();
+        all.insert(key.to_string(), now);
+        let _ = self.write("first_seen.json", &all);
+        now
+    }
+    pub fn set_first_seen(&self, key: &str, at: DateTime<Utc>) -> Result<()> {
+        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        all.insert(key.to_string(), at);
+        self.write("first_seen.json", &all)
+    }
+    /// Forget keys not in `keep` (things that are no longer unreferenced).
+    pub fn retain_first_seen(&self, prefix: &str, keep: &[String]) -> Result<()> {
+        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        let before = all.len();
+        all.retain(|k, _| !k.starts_with(prefix) || keep.contains(k));
+        if all.len() != before {
+            self.write("first_seen.json", &all)?;
+        }
+        Ok(())
+    }
     pub fn cache_get(&self, key: &str) -> Option<Value> {
         let all: BTreeMap<String, CacheEntry> = self.read("cache.json");
         all.get(key)

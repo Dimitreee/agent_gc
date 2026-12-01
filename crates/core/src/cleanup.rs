@@ -78,20 +78,9 @@ pub fn tmp_garbage(ctx: &GarbageCtx) -> Vec<GarbageItem> {
 /// Interrupted installs and plugin versions no installation points at.
 pub fn plugin_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {
     let cache = inst.config_dir.join("plugins/cache");
-    let keep: HashSet<PathBuf> = ctx
-        .installs
-        .iter()
-        .flat_map(|i| {
-            let installed = read_json(&i.config_dir.join("plugins/installed_plugins.json"));
-            installed["plugins"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .flat_map(|(_, v)| v.as_array().cloned().unwrap_or_default())
-                .filter_map(|e| e["installPath"].as_str().map(|p| canonical(Path::new(p))))
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    // Fail closed: if any installation's list of installed plugins cannot be
+    // read completely, no plugin version is garbage this time.
+    let keep = installed_paths(&ctx.installs);
     let mut out = Vec::new();
     for entry in children(&cache) {
         let name = entry
@@ -112,6 +101,7 @@ pub fn plugin_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem>
         }
         for plugin in children(&entry) {
             for version in children(&plugin) {
+                let Some(keep) = &keep else { continue };
                 if keep.contains(&canonical(&version))
                     || !older_than(&version, PLUGIN_VERSION_AGE, ctx.now)
                 {
@@ -129,16 +119,50 @@ pub fn plugin_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem>
     out
 }
 
-/// Transcripts older than the installation's own `cleanupPeriodDays`.
+/// Every `installPath` of every installation, or `None` if any installation's
+/// `installed_plugins.json` is missing, unreadable or has an entry without one.
+fn installed_paths(installs: &[Installation]) -> Option<HashSet<PathBuf>> {
+    let mut keep = HashSet::new();
+    for inst in installs {
+        let file = inst.config_dir.join("plugins/installed_plugins.json");
+        // No list and no cache: this installation has no plugins at all.
+        if !file.exists() && !inst.config_dir.join("plugins/cache").exists() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&file).ok()?).ok()?;
+        for (_, entry) in v["plugins"].as_object()? {
+            // Current format: a list of installs; older format: one object.
+            let installs: Vec<&serde_json::Value> = match entry {
+                serde_json::Value::Array(a) => a.iter().collect(),
+                obj @ serde_json::Value::Object(_) => vec![obj],
+                _ => return None,
+            };
+            for i in installs {
+                keep.insert(canonical(Path::new(i["installPath"].as_str()?)));
+            }
+        }
+    }
+    Some(keep)
+}
+
+/// Transcripts older than the installation's own `cleanupPeriodDays`, never
+/// less than a day, and never one a running session may still write.
 pub fn transcript_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {
     let settings = read_json(&inst.config_dir.join("settings.json"));
     let days = settings["cleanupPeriodDays"]
         .as_u64()
-        .unwrap_or(DEFAULT_CLEANUP_PERIOD_DAYS);
+        .unwrap_or(DEFAULT_CLEANUP_PERIOD_DAYS)
+        .max(1);
     let max_age = Duration::from_secs(days * 86400);
     crate::claude::measure::transcripts(&inst.config_dir)
         .into_iter()
         .filter(|p| older_than(p, max_age, ctx.now))
+        .filter(|p| {
+            let touched = newest_mtime(p);
+            !ctx.live_agent_starts
+                .iter()
+                .any(|start| touched.is_some_and(|t| *start <= t))
+        })
         .map(|p| {
             let label = format!(
                 "old transcript · {}",
@@ -159,6 +183,11 @@ pub fn apply(item: &GarbageItem, store: &Store, trasher: &dyn Trasher) -> Result
     let bytes = size_of(path);
     let action = match item.kind {
         GarbageKind::TmpDir => {
+            // Checked again right before deleting: a repo or worktree with
+            // work in it may have appeared since the scan.
+            if crate::worktrees::holds_work(path) {
+                bail!("{} holds git work; kept", path.display());
+            }
             fs::remove_dir_all(path)?;
             "delete"
         }
@@ -443,6 +472,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn unreadable_installed_plugins_keeps_every_version() {
+        let root = tempfile::tempdir().unwrap();
+        let i = plugin_install(root.path(), "cfg", &["1.0", "2.0"], "2.0", true);
+        age(&i.config_dir.join("plugins/cache/mk/sp"), 8);
+        let file = i.config_dir.join("plugins/installed_plugins.json");
+        for bad in [
+            "{\"plugins\": {\"sp@mk\": [{\"installPa",
+            "{\"plugins\": {\"sp@mk\": [{\"path\": \"x\"}]}}",
+        ] {
+            fs::write(&file, bad).unwrap();
+            let items = plugin_garbage(&i, &ctx(root.path(), vec![i.clone()], vec![]));
+            assert!(
+                items.iter().all(|g| g.kind != GarbageKind::PluginVersion),
+                "{bad}: {items:?}"
+            );
+        }
+        fs::remove_file(&file).unwrap();
+        let items = plugin_garbage(&i, &ctx(root.path(), vec![i.clone()], vec![]));
+        assert!(
+            items.iter().all(|g| g.kind != GarbageKind::PluginVersion),
+            "missing file: {items:?}"
+        );
+    }
+
+    #[test]
+    fn object_format_installed_plugins_is_understood() {
+        let root = tempfile::tempdir().unwrap();
+        let i = plugin_install(root.path(), "cfg", &["1.0", "2.0"], "2.0", true);
+        age(&i.config_dir.join("plugins/cache/mk/sp"), 8);
+        fs::write(
+            i.config_dir.join("plugins/installed_plugins.json"),
+            serde_json::json!({"plugins": {"sp@mk": {"installPath": i.config_dir.join("plugins/cache/mk/sp/2.0")}}}).to_string(),
+        )
+        .unwrap();
+        let items = plugin_garbage(&i, &ctx(root.path(), vec![i.clone()], vec![]));
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|g| g.kind == GarbageKind::PluginVersion)
+            .map(|g| g.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [i.config_dir
+                .join("plugins/cache/mk/sp/1.0")
+                .display()
+                .to_string()]
+        );
+    }
+
+    #[test]
+    fn transcript_of_a_live_session_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let cfg = root.path().join("cfg");
+        fs::create_dir_all(cfg.join("projects/p")).unwrap();
+        fs::write(cfg.join("settings.json"), r#"{"cleanupPeriodDays": 0}"#).unwrap();
+        for (name, hours) in [
+            ("today.jsonl", 2),
+            ("old.jsonl", 72),
+            ("during-live.jsonl", 30),
+        ] {
+            let f = cfg.join("projects/p").join(name);
+            fs::write(&f, "{}").unwrap();
+            set_mtime(&f, SystemTime::now() - Duration::from_secs(hours * 3600));
+        }
+        let i = inst(&cfg);
+        let mut c = ctx(root.path(), vec![i.clone()], vec![]);
+        // An agent started 40 hours ago may still be writing during-live.jsonl.
+        c.live_agent_starts = vec![SystemTime::now() - Duration::from_secs(40 * 3600)];
+        let items = transcript_garbage(&i, &c);
+        let names: Vec<_> = items
+            .iter()
+            .map(|g| {
+                Path::new(&g.id)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(names, ["old.jsonl"]);
+    }
+
+    #[test]
     fn transcript_respects_cleanup_period_days() {
         let root = tempfile::tempdir().unwrap();
         let cfg = root.path().join("cfg");
@@ -457,6 +569,46 @@ pub(crate) mod tests {
         assert_eq!(items.len(), 1);
         assert!(items[0].id.ends_with("old.jsonl"));
         assert!(items[0].auto);
+    }
+
+    #[test]
+    fn tmp_apply_refuses_dir_holding_work() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("gc")).unwrap();
+        let dir = session(root.path(), "has-repo", 5);
+        let repo = dir.join("scratchpad/clone");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.com",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        ] {
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let item = GarbageItem {
+            kind: GarbageKind::TmpDir,
+            id: dir.display().to_string(),
+            label: "x".into(),
+            bytes: 1,
+            auto: true,
+        };
+        assert!(apply(&item, &store, &FakeTrash(RefCell::new(vec![]))).is_err());
+        assert!(repo.join(".git").exists());
     }
 
     #[test]

@@ -144,18 +144,17 @@ impl Engine {
             tmp_root: self.tmp_root(),
         };
         let repos = worktrees::repos_from_installs(&installs);
-        let protected = worktrees::protected_paths(&repos);
 
+        // A temp dir holding git work (a dirty or unmerged worktree, a local
+        // repo) is never a candidate, whether or not its repo is known.
         let mut out: Vec<GarbageItem> = cleanup::tmp_garbage(&ctx)
             .into_iter()
-            .filter(|g| {
-                let dir = fs::canonicalize(&g.id).unwrap_or_else(|_| PathBuf::from(&g.id));
-                !protected.iter().any(|p| p.starts_with(&dir))
-            })
+            .filter(|g| !worktrees::holds_work(Path::new(&g.id)))
             .collect();
         for (i, inst) in self.installs() {
             out.extend(self.agents[i].garbage(&inst, &ctx));
         }
+        out = self.wait_for_unreferenced(out, &ctx);
         out.extend(procs::orphans(&table, &registry, &mcp_commands(&installs)));
         out.extend(procs::idle_sessions(
             &table,
@@ -163,7 +162,7 @@ impl Engine {
             SystemTime::now(),
         ));
         for repo in &repos {
-            out.extend(worktrees::worktree_garbage(repo));
+            out.extend(worktrees::worktree_garbage(repo, &ctx.live_cwds, ctx.now));
         }
         out
     }
@@ -175,6 +174,12 @@ impl Engine {
         }
         let installs: Vec<Installation> = self.installs().into_iter().map(|(_, i)| i).collect();
         let repos = worktrees::repos_from_installs(&installs);
+        let live_cwds: Vec<PathBuf> = self
+            .procs
+            .list()
+            .into_iter()
+            .filter_map(|p| p.cwd)
+            .collect();
         for item in self.garbage().into_iter().filter(|g| g.auto) {
             let result = match item.kind {
                 GarbageKind::TmpDir => cleanup::apply(&item, &self.store, self.trasher.as_ref())
@@ -187,10 +192,12 @@ impl Engine {
                         .map(|b| summary.bytes += b)
                 }
                 GarbageKind::Worktree | GarbageKind::WorktreePrune => {
-                    worktrees::apply(&item, &self.store, self.trasher.as_ref()).map(|b| {
-                        summary.bytes += b;
-                        summary.worktrees += 1;
-                    })
+                    worktrees::apply(&item, &self.store, self.trasher.as_ref(), &live_cwds).map(
+                        |b| {
+                            summary.bytes += b;
+                            summary.worktrees += 1;
+                        },
+                    )
                 }
                 GarbageKind::OrphanProcess => {
                     self.kill(&item.id, "kill").map(|_| summary.processes += 1)
@@ -233,6 +240,32 @@ impl Engine {
             target: id.into(),
             bytes: 0,
         })
+    }
+
+    /// A plugin version counts as garbage only 7 days after Agent GC first saw
+    /// it unreferenced, and only if no running agent is older than that moment
+    /// (it may have loaded the version before the update).
+    fn wait_for_unreferenced(&self, items: Vec<GarbageItem>, ctx: &GarbageCtx) -> Vec<GarbageItem> {
+        const PREFIX: &str = "unreferenced:";
+        let keys: Vec<String> = items
+            .iter()
+            .filter(|g| g.kind == GarbageKind::PluginVersion)
+            .map(|g| format!("{PREFIX}{}", g.id))
+            .collect();
+        let _ = self.store.retain_first_seen(PREFIX, &keys);
+        let now = Utc::now();
+        items
+            .into_iter()
+            .filter(|g| {
+                if g.kind != GarbageKind::PluginVersion {
+                    return true;
+                }
+                let first = self.store.first_seen(&format!("{PREFIX}{}", g.id));
+                let first_sys = SystemTime::from(first);
+                now - first >= chrono::Duration::days(7)
+                    && !ctx.live_agent_starts.iter().any(|s| *s <= first_sys)
+            })
+            .collect()
     }
 
     fn cleaned_today(&self) -> CleanedSummary {
@@ -386,6 +419,35 @@ mod tests {
         assert_eq!(labels, ["~/.claude-x", "~/.claude-y"]);
         assert_eq!(r.installs[0].headline, Some(100000));
         assert_eq!(r.installs[0].trend.len(), TREND_WEEKS);
+    }
+
+    #[test]
+    fn unreferenced_plugin_version_waits_seven_days_from_first_sight() {
+        let f = build();
+        let home = f._home.path();
+        let old = f.inst.config_dir.join("plugins/cache/m/sp/0.9");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("x"), "x").unwrap();
+        let t = SystemTime::now() - std::time::Duration::from_secs(60 * 86400);
+        set_mtime(&old.join("x"), t);
+        set_mtime(&old, t);
+        let e = engine(home);
+        let has = |e: &Engine| {
+            e.garbage()
+                .iter()
+                .any(|g| g.kind == GarbageKind::PluginVersion && g.id == old.display().to_string())
+        };
+        assert!(
+            !has(&e),
+            "installed 60 days ago, but unreferenced only since now"
+        );
+        e.store
+            .set_first_seen(
+                &format!("unreferenced:{}", old.display()),
+                Utc::now() - chrono::Duration::days(8),
+            )
+            .unwrap();
+        assert!(has(&e));
     }
 
     #[test]
