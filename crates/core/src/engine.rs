@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
 use crate::claude::measure;
+use crate::claude::source_heap::ContextSourceHeap;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::pacer::{self, PacerState};
 use crate::gc::{Collector, Generation, Heap, Snapshot};
-use crate::model::{GarbageItem, Installation, Source};
+use crate::model::{AgentKind, GarbageItem, Installation, Source};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
 use crate::worktrees;
@@ -237,6 +238,12 @@ impl Engine {
         }
         for (i, inst) in installs {
             heaps.extend(self.agents[i].heaps(&inst));
+            if inst.agent == AgentKind::Claude {
+                heaps.push(Box::new(ContextSourceHeap {
+                    inst,
+                    store_root: self.store.root().to_path_buf(),
+                }));
+            }
         }
         heaps
     }

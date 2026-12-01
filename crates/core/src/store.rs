@@ -24,6 +24,10 @@ pub struct Settings {
     /// the user's choice.
     #[serde(default)]
     pub autostart_set: bool,
+    /// Start-cost budget per installation id: unused context sources are
+    /// switched off, heaviest first, only until the start cost fits.
+    #[serde(default)]
+    pub max_start_tokens: BTreeMap<String, u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -208,6 +212,11 @@ impl Store {
         all.insert(key.to_string(), now);
         let _ = self.write("first_seen.json", &all);
         now
+    }
+    /// When `key` was first seen, without recording anything.
+    pub fn first_seen_at(&self, key: &str) -> Option<DateTime<Utc>> {
+        let all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        all.get(key).copied()
     }
     pub fn set_first_seen(&self, key: &str, at: DateTime<Utc>) -> Result<()> {
         let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
