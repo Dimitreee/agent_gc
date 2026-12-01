@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::Agent;
 use crate::claude::measure;
 use crate::claude::source_heap::ContextSourceHeap;
-use crate::claude::sources::{claude_json, mcp_scopes, read_json};
+use crate::claude::sources::{claude_json, mcp_command_line, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
@@ -532,21 +532,7 @@ pub(crate) fn mcp_commands(installs: &[Installation]) -> Vec<String> {
         .iter()
         .flat_map(|inst| mcp_scopes(&read_json(&claude_json(&inst.config_dir))))
         .flat_map(|(_, servers)| servers)
-        .filter_map(|(_, cfg)| {
-            let cmd = cfg["command"].as_str()?;
-            let args: Vec<&str> = cfg["args"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|a| a.as_str())
-                .collect();
-            Some(
-                std::iter::once(cmd)
-                    .chain(args)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        })
+        .filter_map(|(_, cfg)| mcp_command_line(&cfg))
         .collect()
 }
 

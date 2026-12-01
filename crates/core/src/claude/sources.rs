@@ -115,7 +115,7 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
     let mut all_mcp: Vec<Value> = plugins
         .iter()
         .filter(|p| p.enabled)
-        .flat_map(|p| p.mcp.iter().cloned())
+        .flat_map(|p| p.mcp.iter().map(|(_, v)| v.clone()))
         .collect();
     all_mcp.extend(
         mcp_scopes(&user_json)
@@ -140,7 +140,7 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
         let mut tokens =
             estimate_tokens_n(plugin_chars.get(&p.key).copied().unwrap_or(0)) / n_sessions;
         if p.enabled {
-            for server in &p.mcp {
+            for (_, server) in &p.mcp {
                 if let Probe::Tools { schema_chars, .. } = probe_config(server, store) {
                     tokens += estimate_tokens_n(schema_chars);
                 }
@@ -446,7 +446,9 @@ pub(crate) struct Plugin {
     pub enabled: bool,
     pub skills: Vec<SkillInfo>,
     pub hook_commands: HashSet<String>,
-    pub mcp: Vec<Value>,
+    /// `(server name, config)`, `${CLAUDE_PLUGIN_ROOT}` expanded.
+    pub mcp: Vec<(String, Value)>,
+    pub root: PathBuf,
 }
 
 pub(crate) fn installed_plugins(
@@ -478,9 +480,10 @@ pub(crate) fn installed_plugins(
                 .into_iter()
                 .flatten()
                 .filter(|(_, v)| v.is_object())
-                .filter_map(|(_, v)| {
+                .filter_map(|(k, v)| {
                     serde_json::from_str(&v.to_string().replace("${CLAUDE_PLUGIN_ROOT}", &root_str))
                         .ok()
+                        .map(|v| (k.clone(), v))
                 })
                 .collect();
             Some(Plugin {
@@ -490,6 +493,7 @@ pub(crate) fn installed_plugins(
                 short,
                 hook_commands,
                 mcp,
+                root,
             })
         })
         .collect()
@@ -606,6 +610,73 @@ pub(crate) fn settings_hook_groups(settings: &Value) -> Vec<(String, HookGroup)>
         }
     }
     out
+}
+
+/// Every configured hook command of the install, for the stall diagnosis:
+/// settings.json hooks and enabled plugins' hooks, sorted.
+pub fn configured_hook_commands(inst: &Installation) -> Vec<String> {
+    let settings = read_json(&inst.config_dir.join("settings.json"));
+    let enabled = settings["enabledPlugins"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let mut out: Vec<String> = settings_hook_groups(&settings)
+        .into_iter()
+        .flat_map(|(_, g)| g.commands)
+        .collect();
+    for p in installed_plugins(&inst.config_dir, &enabled) {
+        if p.enabled {
+            let root = p.root.display().to_string();
+            out.extend(
+                p.hook_commands
+                    .iter()
+                    .map(|c| c.replace("${CLAUDE_PLUGIN_ROOT}", &root)),
+            );
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// `(name, command line)` of every configured local MCP server, for the
+/// stall diagnosis: global and per-project servers and enabled plugins'.
+pub fn configured_mcp_servers(inst: &Installation) -> Vec<(String, String)> {
+    let settings = read_json(&inst.config_dir.join("settings.json"));
+    let enabled = settings["enabledPlugins"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let mut servers: Vec<(String, Value)> = mcp_scopes(&read_json(&claude_json(&inst.config_dir)))
+        .into_iter()
+        .flat_map(|(_, s)| s)
+        .collect();
+    servers.extend(
+        installed_plugins(&inst.config_dir, &enabled)
+            .into_iter()
+            .filter(|p| p.enabled)
+            .flat_map(|p| p.mcp),
+    );
+    servers
+        .into_iter()
+        .filter_map(|(name, cfg)| Some((name, mcp_command_line(&cfg)?)))
+        .collect()
+}
+
+/// `command args…` of a local (stdio) MCP server config; `None` for remote ones.
+pub(crate) fn mcp_command_line(cfg: &Value) -> Option<String> {
+    let cmd = cfg["command"].as_str()?;
+    let args = cfg["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str());
+    Some(
+        std::iter::once(cmd)
+            .chain(args)
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 fn store_peek_label(store: &Store, key: &str) -> Option<String> {
@@ -1216,5 +1287,50 @@ mod tests {
             .map(|s| s.tokens)
             .sum();
         assert_eq!(other.tokens + loaded + loaded_while_disabled, 100000);
+    }
+
+    #[test]
+    fn configured_hooks_and_mcp_servers_for_stall_diagnosis() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let tiny = cfg.join("plugins/cache/m/tiny/0.1");
+        fs::create_dir_all(tiny.join("hooks")).unwrap();
+        fs::write(
+            tiny.join("hooks/hooks.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"${CLAUDE_PLUGIN_ROOT}/bin/h.sh run"}]}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            tiny.join(".mcp.json"),
+            r#"{"mcpServers":{"pm":{"command":"${CLAUDE_PLUGIN_ROOT}/srv","args":["--x"]}}}"#,
+        )
+        .unwrap();
+        let path = claude_json(cfg);
+        let mut v = read_json(&path);
+        v["projects"]["/work/app"]["mcpServers"]["proj"] =
+            serde_json::json!({"command": "node", "args": ["s.js"]});
+        fs::write(&path, v.to_string()).unwrap();
+
+        let root = tiny.display().to_string();
+        // Settings hooks and enabled plugins' hooks; the disabled ccg's
+        // `ccg-start` is not configured to run.
+        assert_eq!(
+            configured_hook_commands(&f.inst),
+            vec!["/bin/status".to_string(), format!("{root}/bin/h.sh run")]
+        );
+        let mcp = configured_mcp_servers(&f.inst);
+        for want in [
+            ("fake".to_string(), fixture::fixture_path("fake_mcp.sh")),
+            ("dead".to_string(), fixture::fixture_path("dead_mcp.sh")),
+            ("proj".to_string(), "node s.js".to_string()),
+            ("pm".to_string(), format!("{root}/srv --x")),
+        ] {
+            assert!(mcp.contains(&want), "missing {want:?} in {mcp:?}");
+        }
+        // Remote servers run no local process.
+        assert!(
+            mcp.iter().all(|(n, _)| n != "remote" && n != "gopls"),
+            "{mcp:?}"
+        );
     }
 }
