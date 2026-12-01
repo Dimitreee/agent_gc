@@ -1,7 +1,13 @@
 //! Terminal backends for `top`: locate the terminal hosting a session's tty,
 //! focus it, and type into it (tmux and iTerm2).
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Wall-clock limit for every `osascript`, `tmux` and `ps` call, so a hung
+/// child (e.g. osascript behind a stuck Automation prompt) can never hang `top`.
+pub const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
@@ -153,11 +159,62 @@ pub fn classify_osascript_error(stderr: &str) -> TermError {
     }
 }
 
-fn run_osascript(script: &str) -> Result<String, TermError> {
-    let out = Command::new("osascript")
-        .args(["-e", script])
-        .output()
+/// Runs `cmd` (stdin closed, output captured), killing it once `limit` has
+/// passed: then `TermError::Other("timed out")`.
+pub fn output_within(mut cmd: Command, limit: Duration) -> Result<Output, TermError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| TermError::Other(e.to_string()))?;
+    // Drain the pipes on their own threads so a chatty child cannot block.
+    let drain = |p: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut v);
+            }
+            v
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(TermError::Other("timed out".into()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(TermError::Other(e.to_string())),
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+fn run(program: &str, args: &[&str]) -> Result<Output, TermError> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    output_within(cmd, CHILD_TIMEOUT)
+}
+
+/// `ps -o stat= -p <pid>` (e.g. `S+`, `T`, `Ss`); `None` if it cannot be read.
+pub fn ps_stat(pid: u32) -> Option<String> {
+    let out = run("ps", &["-o", "stat=", "-p", &pid.to_string()]).ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !s.is_empty()).then_some(s)
+}
+
+fn run_osascript(script: &str) -> Result<String, TermError> {
+    let out = run("osascript", &["-e", script])?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {
@@ -175,18 +232,13 @@ fn run_osascript_found(script: &str) -> Result<(), TermError> {
 }
 
 fn iterm_running() -> bool {
-    Command::new("osascript")
-        .args(["-e", "application \"iTerm2\" is running"])
-        .output()
+    run("osascript", &["-e", "application \"iTerm2\" is running"])
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false)
 }
 
 fn tmux(args: &[&str]) -> Result<String, TermError> {
-    let out = Command::new("tmux")
-        .args(args)
-        .output()
-        .map_err(|e| TermError::Other(e.to_string()))?;
+    let out = run("tmux", args)?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -247,6 +299,32 @@ impl TerminalBackend for SystemTerminals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_past_the_limit_is_killed_and_times_out() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let t = Instant::now();
+        let r = output_within(cmd, Duration::from_millis(100));
+        assert!(matches!(r, Err(TermError::Other(m)) if m == "timed out"));
+        assert!(t.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn child_within_the_limit_returns_its_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2"]);
+        let o = output_within(cmd, Duration::from_secs(5)).unwrap();
+        assert!(o.status.success());
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "out\n");
+        assert_eq!(String::from_utf8_lossy(&o.stderr), "err\n");
+    }
+
+    #[test]
+    fn missing_program_is_an_error() {
+        let cmd = Command::new("/nonexistent/agent-gc-test-binary");
+        assert!(output_within(cmd, Duration::from_secs(1)).is_err());
+    }
 
     #[test]
     fn tmux_pane_found_by_tty() {
