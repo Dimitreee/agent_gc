@@ -39,7 +39,12 @@ fn clean_without_confirmation_refuses() {
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--yes"));
+    assert!(
+        err.contains("switches off context sources unused for 30 days"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -132,4 +137,35 @@ fn restore_lists_and_restores() {
         2000
     );
     assert!(gc(&["restore"]).contains("nothing to restore"));
+}
+
+/// The session-start hook exits 0 and prints nothing on any error, a closed
+/// stdout included (Claude Code may stop reading before the hook writes).
+#[test]
+fn notice_hook_survives_a_closed_stdout() {
+    let home = tempfile::tempdir().unwrap();
+    agent_gc_core::gc::graveyard::Graveyard::new(home.path().join("data/graveyard"))
+        .put_source(
+            agent_gc_core::gc::graveyard::SourceRef {
+                install: "claude:~/.claude".into(),
+                id: "plugin:big@m".into(),
+                tokens: 19_000,
+            },
+            "big · 19k tokens",
+            agent_gc_core::gc::graveyard::TTL_SOURCE,
+        )
+        .unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("agent-gc"))
+        .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
+        .args(["notice", "--hook"])
+        .stdout(writer)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status:?}");
 }

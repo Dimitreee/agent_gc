@@ -48,6 +48,10 @@ pub struct Source {
     pub enabled: bool,
     pub toggleable: bool,
     pub flags: Vec<Flag>,
+    /// Newest transcript time, within the last 30 days, in which the source
+    /// was used; `None` when it was not used in that window.
+    #[serde(default)]
+    pub last_used: Option<DateTime<Utc>>,
 }
 
 impl Source {
@@ -78,6 +82,8 @@ pub enum GarbageKind {
     Worktree,
     WorktreePrune,
     FileHistory,
+    /// A plugin, skill, MCP server or hook Agent GC switched off.
+    ContextSource,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

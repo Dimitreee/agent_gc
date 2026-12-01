@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
 use crate::claude::measure;
+use crate::claude::source_heap::ContextSourceHeap;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::pacer::{self, PacerState};
 use crate::gc::{Collector, Generation, Heap, Snapshot};
-use crate::model::{GarbageItem, Installation, Source};
+use crate::model::{AgentKind, GarbageItem, Installation, Source};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
 use crate::worktrees;
@@ -45,13 +46,19 @@ pub struct CleanedSummary {
     /// Stopped at the tick budget: more is dead and waiting.
     #[serde(default)]
     pub more: bool,
+    /// Context sources switched off (each can be switched back on).
+    #[serde(default)]
+    pub sources: u32,
+    /// What those sources cost at the start of every session.
+    #[serde(default)]
+    pub tokens: u32,
 }
 
 impl CleanedSummary {
     /// Anything happened at all.
     pub fn touched(&self) -> bool {
         self.bytes + self.held > 0
-            || self.processes + self.worktrees + self.quarantined > 0
+            || self.processes + self.worktrees + self.quarantined + self.sources > 0
             || !self.errors.is_empty()
     }
 }
@@ -69,6 +76,8 @@ pub struct Report {
     pub garbage: Vec<GarbageItem>,
     pub cleaned_today: CleanedSummary,
     pub auto_clean_confirmed: bool,
+    #[serde(default)]
+    pub auto_switch_off_confirmed: bool,
     /// What the last automatic cleaning could not do, so it is not silent.
     #[serde(default)]
     pub clean_errors: Vec<String>,
@@ -161,6 +170,7 @@ impl Engine {
             garbage: self.garbage(),
             cleaned_today: self.cleaned_today(),
             auto_clean_confirmed: self.store.settings().auto_clean_confirmed,
+            auto_switch_off_confirmed: self.store.settings().auto_switch_off_confirmed,
             clean_errors: self.store.last_clean_errors(),
             restorable: self.graveyard().list(),
         }
@@ -235,8 +245,15 @@ impl Engine {
             heaps.push(Box::new(WorktreeRecordsHeap { repo: repo.clone() }));
             heaps.push(Box::new(WorktreeHeap { repo }));
         }
+        let may_switch_off = self.store.settings().auto_switch_off_confirmed;
         for (i, inst) in installs {
             heaps.extend(self.agents[i].heaps(&inst));
+            if may_switch_off && inst.agent == AgentKind::Claude {
+                heaps.push(Box::new(ContextSourceHeap {
+                    inst,
+                    store_root: self.store.root().to_path_buf(),
+                }));
+            }
         }
         heaps
     }
@@ -263,6 +280,8 @@ impl Engine {
             quarantined: old.quarantined + young.quarantined,
             held: old.held + young.held,
             more: old.more || young.more,
+            sources: old.sources + young.sources,
+            tokens: old.tokens + young.tokens,
             errors: [old.errors, young.errors].concat(),
         };
         let _ = self.store.set_last_clean_errors(&summary.errors);
@@ -361,6 +380,7 @@ impl Engine {
                         action: "reclaim".into(),
                         target: e.original.clone(),
                         bytes: e.bytes,
+                        tokens: 0,
                     });
                 }
                 Err(err) => errors.push(format!("{}: {err:#}", e.label)),
@@ -371,12 +391,21 @@ impl Engine {
 
     /// Put a graveyard entry back where it was.
     pub fn restore(&self, id: &str) -> Result<Entry> {
-        let e = self.graveyard().restore(id, self.procs.as_ref())?;
+        let graveyard = self.graveyard();
+        // A switched-off source goes back on first. When that fails the
+        // entry stays: the cause may be passing (settings being written, an
+        // installation not visible to this process), and an entry that can
+        // never be restored is removed by expiry.
+        if let Some(src) = graveyard.get(id)?.source {
+            self.set_enabled(&src.install, &src.id, true)?;
+        }
+        let e = graveyard.restore(id, self.procs.as_ref())?;
         self.store.journal(&JournalEntry {
             at: Utc::now(),
             action: "restore".into(),
             target: e.original.clone(),
             bytes: e.bytes,
+            tokens: 0,
         })?;
         Ok(e)
     }
@@ -384,8 +413,17 @@ impl Engine {
     pub fn confirm_auto_clean(&self) -> Result<CleanedSummary> {
         let mut settings = self.store.settings();
         settings.auto_clean_confirmed = true;
+        settings.auto_switch_off_confirmed = true;
         self.store.save_settings(&settings)?;
         self.clean_auto()
+    }
+
+    /// Consent to switching off unused context sources automatically, for
+    /// people who confirmed automatic mode before that existed.
+    pub fn confirm_auto_switch_off(&self) -> Result<()> {
+        let mut settings = self.store.settings();
+        settings.auto_switch_off_confirmed = true;
+        self.store.save_settings(&settings)
     }
 
     pub fn set_enabled(&self, install_id: &str, source_id: &str, on: bool) -> Result<()> {
@@ -395,6 +433,23 @@ impl Engine {
             .find(|(_, inst)| inst.id == install_id)
             .with_context(|| format!("no installation {install_id}"))?;
         self.agents[i].set_enabled(&inst, &self.store, source_id, on)
+    }
+
+    /// Cap what an installation may load at the start of a session: sources
+    /// over it are switched off, heaviest unused first. `None` removes the cap.
+    pub fn set_budget(&self, install_id: &str, tokens: Option<u32>) -> Result<()> {
+        anyhow::ensure!(
+            self.installs()
+                .iter()
+                .any(|(_, inst)| inst.id == install_id),
+            "no installation {install_id}"
+        );
+        let mut settings = self.store.settings();
+        match tokens {
+            Some(t) => settings.max_start_tokens.insert(install_id.to_string(), t),
+            None => settings.max_start_tokens.remove(install_id),
+        };
+        self.store.save_settings(&settings)
     }
 
     /// Switch off several sources of one installation, each on its own (every
@@ -423,6 +478,7 @@ impl Engine {
             action: action.into(),
             target: id.into(),
             bytes: 0,
+            tokens: 0,
         })
     }
 
@@ -450,6 +506,10 @@ impl Engine {
                     s.held += e.bytes;
                     s.worktrees += 1;
                     s.quarantined += 1;
+                }
+                "switch-off" => {
+                    s.sources += 1;
+                    s.tokens += e.tokens;
                 }
                 "stop" => {
                     s.processes += 1;
@@ -569,6 +629,172 @@ mod tests {
             .sources
             .iter()
             .any(|s| s.id == idle[0] && s.enabled));
+    }
+
+    /// Every source of the fixture installation first seen 60 days ago.
+    fn age_sources(e: &Engine) -> String {
+        let report = e.scan();
+        let inst = report.installs[0].install.id.clone();
+        for s in &report.installs[0].sources {
+            e.store
+                .set_first_seen(
+                    &format!("enabled:{inst}#{}", s.id),
+                    Utc::now() - chrono::Duration::days(60),
+                )
+                .unwrap();
+        }
+        inst
+    }
+
+    fn enabled_ids(e: &Engine) -> Vec<String> {
+        e.scan().installs[0]
+            .sources
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn restore_switches_source_back_on_and_spares_it() {
+        let f = build();
+        let e = engine(f._home.path());
+        let inst = age_sources(&e);
+        let before = enabled_ids(&e);
+        e.confirm_auto_clean().unwrap();
+        let off: Vec<_> = before
+            .iter()
+            .filter(|id| !enabled_ids(&e).contains(id))
+            .cloned()
+            .collect();
+        assert!(!off.is_empty(), "something was switched off");
+        let entry = e
+            .graveyard()
+            .list()
+            .into_iter()
+            .find(|g| g.source.is_some())
+            .unwrap();
+        let src = entry.source.clone().unwrap();
+        assert_eq!(src.install, inst);
+        assert!(!enabled_ids(&e).contains(&src.id));
+        e.restore(&entry.id).unwrap();
+        assert!(enabled_ids(&e).contains(&src.id));
+        assert!(e.graveyard().get(&entry.id).unwrap().spared);
+        e.collect(Generation::Old).unwrap();
+        e.collect(Generation::Young).unwrap();
+        assert!(enabled_ids(&e).contains(&src.id), "spared: not taken again");
+        let j = e
+            .store
+            .journal_since(Utc::now() - chrono::Duration::minutes(1));
+        assert!(j.iter().any(|x| x.action == "restore"));
+    }
+
+    #[test]
+    fn old_confirmation_does_not_switch_off_sources() {
+        let f = build();
+        let e = engine(f._home.path());
+        let before = {
+            age_sources(&e);
+            enabled_ids(&e)
+        };
+        e.store
+            .save_settings(&crate::store::Settings {
+                auto_clean_confirmed: true,
+                ..crate::store::Settings::default()
+            })
+            .unwrap();
+        e.collect(Generation::Old).unwrap();
+        assert_eq!(enabled_ids(&e), before, "no consent: nothing switched off");
+        assert!(e.next_due().is_some());
+        e.confirm_auto_switch_off().unwrap();
+        e.collect(Generation::Old).unwrap();
+        assert!(enabled_ids(&e).len() < before.len(), "consent given");
+    }
+
+    #[test]
+    fn confirm_auto_clean_grants_both() {
+        let f = build();
+        let e = engine(f._home.path());
+        let s = e.store.settings();
+        assert!(!s.auto_clean_confirmed && !s.auto_switch_off_confirmed);
+        e.confirm_auto_clean().unwrap();
+        let s = e.store.settings();
+        assert!(s.auto_clean_confirmed && s.auto_switch_off_confirmed);
+        assert!(e.scan().auto_switch_off_confirmed);
+    }
+
+    #[test]
+    fn failed_restore_of_source_keeps_entry() {
+        let f = build();
+        let e = engine(f._home.path());
+        let inst = age_sources(&e);
+        let entry = e
+            .graveyard()
+            .put_source(
+                crate::gc::graveyard::SourceRef {
+                    install: inst,
+                    id: "nonsense:gone".into(),
+                    tokens: 5,
+                },
+                "gone",
+                std::time::Duration::from_secs(3600),
+            )
+            .unwrap();
+        assert!(e.restore(&entry.id).is_err());
+        // Kept: the failure may be transient; expiry removes dead entries.
+        assert!(e.graveyard().get(&entry.id).is_ok(), "entry dropped");
+    }
+
+    #[test]
+    fn summary_counts_switched_off_sources_and_tokens() {
+        let f = build();
+        let e = engine(f._home.path());
+        age_sources(&e);
+        let s = e.confirm_auto_clean().unwrap();
+        let entries: Vec<_> = e
+            .graveyard()
+            .list()
+            .into_iter()
+            .filter_map(|g| g.source)
+            .collect();
+        assert!(!entries.is_empty());
+        assert_eq!(s.sources as usize, entries.len(), "{s:?}");
+        assert_eq!(s.tokens, entries.iter().map(|r| r.tokens).sum::<u32>());
+        assert!(s.tokens > 0);
+        assert_eq!(s.bytes, 0, "tokens are not bytes");
+        assert!(s.touched());
+        assert_eq!(s.quarantined, 0, "sources are not quarantined files");
+        let today = e.scan().cleaned_today;
+        assert_eq!(today.sources, s.sources);
+        assert_eq!(today.tokens, s.tokens);
+        assert_eq!(today.quarantined, 0);
+    }
+
+    #[test]
+    fn manual_toggle_is_not_an_automatic_switch_off() {
+        let f = build();
+        let e = engine(f._home.path());
+        let report = e.scan();
+        let inst = &report.installs[0];
+        e.set_enabled(&inst.install.id, "plugin:tiny@m", false)
+            .unwrap();
+        let today = e.scan().cleaned_today;
+        assert_eq!((today.sources, today.tokens), (0, 0));
+    }
+
+    #[test]
+    fn set_budget_stores_and_clears_by_installation() {
+        let f = build();
+        let e = engine(f._home.path());
+        let inst = e.scan().installs[0].install.id.clone();
+        e.set_budget(&inst, Some(40_000)).unwrap();
+        assert_eq!(
+            e.store.settings().max_start_tokens.get(&inst),
+            Some(&40_000)
+        );
+        e.set_budget(&inst, None).unwrap();
+        assert!(e.store.settings().max_start_tokens.is_empty());
+        assert!(e.set_budget("claude:nope", Some(1)).is_err());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
-import { firstOf, formatBytes, formatTokens, formatUntil, idleSources } from "./format";
+import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, needsSwitchOffConsent, nothingCleaned, restorableLabel, splitRestorable } from "./format";
 import type { Source } from "./api";
-import { dict, flagLabel, pickLanguage } from "./i18n";
+import { dict, flagLabel, pickLanguage, t } from "./i18n";
 
 describe("format", () => {
   test("idle sources: on, switchable and unused", () => {
@@ -37,6 +37,39 @@ describe("restorable list", () => {
   });
 });
 
+describe("automatic switch-off", () => {
+  const entry = { id: "e", kind: "ContextSource", original: "x", label: "meshy · 16k tokens", bytes: 0, at: "", expires: "", source: { install: "i", id: "meshy", tokens: 16000 } };
+  test("summary line", () => {
+    expect(t("en", "switchedOff", { n: 2, tokens: formatTokens(20000) })).toBe("switched off 2 · ≈20k");
+    expect(t("ru", "switchedOff", { n: 2, tokens: formatTokens(20000) })).toBe("выключено 2 · ≈20k");
+  });
+  test("switched-off sources get their own list, all of them, not capped with files", () => {
+    const files = [1, 2, 3, 4].map((i) => ({ ...entry, id: `f${i}`, kind: "TmpDir", source: null, label: `temp ${i}` }));
+    const srcs = [1, 2, 3, 4].map((i) => ({ ...entry, id: `s${i}` }));
+    const { switchedOff, other } = splitRestorable([files[0], srcs[0], files[1], srcs[1], srcs[2], files[2], srcs[3], files[3]]);
+    expect(switchedOff.map((e) => e.id)).toEqual(["s1", "s2", "s3", "s4"]);
+    expect(other.map((e) => e.id)).toEqual(["f1", "f2", "f3", "f4"]);
+  });
+  test("'nothing cleaned' only when no source was switched off either", () => {
+    const c = { bytes: 0, processes: 0, worktrees: 0, errors: [], quarantined: 0, held: 0, sources: 2, tokens: 20000 };
+    expect(nothingCleaned(c)).toBe(false);
+    expect(cleanedFiles(c)).toBe(false);
+    expect(nothingCleaned({ ...c, sources: 0 })).toBe(true);
+    expect(nothingCleaned({ ...c, sources: undefined })).toBe(true);
+    expect(cleanedFiles({ ...c, bytes: 5 })).toBe(true);
+  });
+  test("a source in the confirm list reads as a switch-off, not 0 B", () => {
+    const g = { kind: "ContextSource", id: "source:i#plugin:meshy@m", label: "meshy · 16k tokens", bytes: 0, auto: true };
+    expect(garbageRow(g, "en")).toEqual({ label: "switch off · meshy · 16k tokens", size: "" });
+    expect(garbageRow(g, "ru")).toEqual({ label: "выключить · meshy · 16k tokens", size: "" });
+    expect(garbageRow({ ...g, kind: "TmpDir", label: "temp files · s1", bytes: 2000 }, "en")).toEqual({ label: "temp files · s1", size: "2.0 KB" });
+  });
+  test("restorable source row shows name and tokens", () => {
+    expect(restorableLabel(entry)).toBe("meshy · 16k");
+    expect(restorableLabel({ ...entry, source: undefined, label: "temp files" })).toBe("temp files");
+  });
+});
+
 describe("i18n", () => {
   test("ru_has_all_keys", () => {
     expect(Object.keys(dict.ru).sort()).toEqual(Object.keys(dict.en).sort());
@@ -48,9 +81,22 @@ describe("i18n", () => {
     expect(flagLabel({ type: "loaded_while_disabled" }, "ru")).toBe("грузится, хотя выключен");
     expect(flagLabel({ type: "remote" }, "en")).toBe("remote");
   });
+  test("switch-off consent is asked only of people who confirmed before it existed", () => {
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: true, auto_switch_off_confirmed: false })).toBe(true);
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: true })).toBe(true);
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: true, auto_switch_off_confirmed: true })).toBe(false);
+    expect(needsSwitchOffConsent({ auto_clean_confirmed: false, auto_switch_off_confirmed: false })).toBe(false);
+    expect(dict.en.switchOffConsent).toMatch(/30 days/);
+  });
   test("language from locale", () => {
     expect(pickLanguage("ru-RU")).toBe("ru");
     expect(pickLanguage("en-GB")).toBe("en");
     expect(pickLanguage("de")).toBe("en");
+  });
+  test("the automatic-cleaning consent names switching off unused sources", () => {
+    expect(dict.en.cleanAutoHint).toMatch(/context sources/);
+    expect(dict.en.cleanAutoHint).toMatch(/30 days/);
+    expect(dict.ru.cleanAutoHint).toMatch(/источники контекста/);
+    expect(dict.ru.cleanAutoHint).toMatch(/30 дней/);
   });
 });

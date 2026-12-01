@@ -34,7 +34,7 @@ When an agent exits, its stdio MCP servers are re-parented to `launchd`/`init` a
 
 The two problems need different treatment:
 - **Leftovers** can be collected automatically, but only if the collector is provably conservative.
-- **Context sources** are the user's choices. The tool shows them, measures them and makes them easy to turn off, but never turns one off by itself.
+- **Context sources** are the user's choices. The tool shows them, measures them and makes them easy to turn off. Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Hooks are never switched off automatically, and the user can bring any source back in one step (§8).
 
 ## 2. Requirements
 
@@ -125,6 +125,7 @@ The heaps and their policies:
 | tmp | young | 3 d | – | yes | yes | only `<tmp_root>/-<project>/<session>`; `Live` if it holds git work |
 | orphaned helper | young | – | – | – | yes | no agent among its ancestors any more **and** either recorded while its agent lived (a direct child, or anywhere in the subtree of a configured MCP server) or itself or an ancestor runs a configured MCP command and was re-parented to init/launchd/systemd; launchers are compared by package (`npx -y X` ≡ `npm exec X`, `uvx X` ≡ `uv tool run X`); never pid 0/1 or an unreadable command line |
 | idle session | young | 24 h | – | – | **no** | shown with an *End* button, never ended automatically |
+| context source | old | 30 d | – | no | yes | plugins, skills and MCP servers (never hooks) of one installation, switched off by `set_enabled(false)` with a backup; `last_touch` is the later of the newest transcript that used it and the first time Agent GC saw it enabled, so a source installed yesterday is not "unused for 30 days"; sources that cost 0 tokens are skipped; `Live` while any agent runs or after the user brought it back (*spared*); `Unknown` if `settings.json` or the transcripts cannot be read or `cleanupPeriodDays` < 30; only after automatic mode is confirmed; the entry in the graveyard (kept 30 days, nothing on disk) is how it comes back |
 | plugin temp | old | 1 d | – | – | yes | interrupted installs (`temp_*`) |
 | plugin version | old | 7 d | 7 d | yes | yes | anchored by `installPath` in every installation's `installed_plugins.json` |
 | transcript | old | `cleanupPeriodDays` (≥ 1 d) | – | yes | yes | the agent's own retention setting |
@@ -211,7 +212,7 @@ sequenceDiagram
 - **File changes** under the temp root and the agent configuration directories (FSEvents / inotify) trigger a recomputation of deadlines after 30 s of quiet, at most every 5 minutes.
 - **Leftovers.** A collection that stops at its budget continues after 5 s.
 - **One collector.** Whoever holds `owner.lock` (flock) collects automatically; the service and the app take turns, and the other only reports. Each single collection, including a manual `agent-gc clean`, also holds `collect.lock`.
-- **Confirmation first.** Before the user confirms automatic cleaning once, there are no deadlines and nothing is collected.
+- **Confirmation first.** Before the user confirms automatic cleaning once, there are no deadlines and nothing is collected. That one-time confirmation (**Clean automatically** in the app or the TUI, `agent-gc clean --yes`, `agent-gc auto on`) is *automatic mode*: it covers the removals and the automatic switch-off of unused context sources alike, and every consent text names both.
 
 ## 8. Measuring the start of a session
 
@@ -231,6 +232,12 @@ The estimates are scaled down to the measured total when they would exceed it. S
 Turning a source off is reversible:
 - plugins and skills use the agent's own settings;
 - MCP servers and hooks are moved to a stash, and the config is edited atomically with a backup, retried if the agent wrote the file in between, with symlinks and key order preserved.
+
+Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Switching off sources needs its own confirmation (`auto_switch_off_confirmed`) for users who confirmed automatic mode before this version; without it the heap is not registered and takes nothing. This is the context-source heap of §4: it runs in the old generation, so a source is checked when its 30 days run out and in the daily old collection, never while an agent of the machine runs.
+- **Visible.** Each switch-off is a graveyard entry (installation, source, tokens). The app and the TUI list it with *Bring back*; `agent-gc scan` prints `switched off automatically: meshy (16k) · agent-gc restore <id>` per installation, and today's summary counts it (`switched off N · ≈Xk`).
+- **Undoable in one step.** `agent-gc restore <id>` switches the source back on and marks it *spared*: it is never taken automatically again, though the user can still switch it off by hand. When the 30 days of the entry expire, the source stays off and can be switched on from the source list.
+- **Budget.** `agent-gc budget <install-id> <tokens>|off` sets an optional start-up budget: only the heaviest unused sources are switched off, until the start cost fits.
+- **Notice (opt-in).** `agent-gc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 16k tokens). `agent-gc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
 
 ## 9. Evaluation
 
@@ -259,7 +266,7 @@ Turning a source off is reversible:
 - **Claude Code and Codex CLI.** Cursor and Gemini CLI fit the same model as additional modules. For Codex, Agent GC measures the start cost from the first model request of each interactive rollout, lists `AGENTS.md`, skills and MCP servers (switching servers with Codex's own `enabled = false`), and recognises its MCP helpers as orphans. Codex keeps sessions without a retention setting, so they are the user's history and are not collected.
 - **Agent memory is not collected.** That includes `memory/`, claude-mem and Codex memories: deleting a memory is irreversible, and its value cannot be judged by a rule.
 - **Orphan detection is deliberately narrow.** A process is taken only if Agent GC saw it under an agent (a direct child, or inside the subtree of a configured MCP server, which covers servers started through `npx` or `uvx`), or it runs a configured MCP command, or descends from one that was orphaned. Identity is pid plus start time, never a name pattern. Processes under the agent's shells (dev servers started through the Bash tool) are the user's and are never recorded. Each process is suspended and ended on its own, never through a process group. Helpers that fit none of this are left alone.
-- **Context sources are never switched off automatically.** Agent GC shows and measures them; the user decides.
+- **Context sources are switched off automatically only in a narrow case.** Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Hooks are excluded, because a hook's position in the list is its identity and it can hold a safety check. Nothing is switched off while any agent runs, when `settings.json` or the transcripts cannot be read, or when Claude Code keeps transcripts for fewer than 30 days (`cleanupPeriodDays` < 30), since non-use cannot then be proven. Sources installed or first seen less than 30 days ago are not unused, and anything in a repository (`CLAUDE.md`, repo skills, `.mcp.json`) is the team's and untouched. Codex is not covered yet.
 - **macOS and Linux only.**
 
 ## 11. Related work

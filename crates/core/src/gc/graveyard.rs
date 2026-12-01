@@ -23,6 +23,8 @@ use crate::procs::ProcessTable;
 pub const TTL_TEMP: Duration = Duration::from_secs(86400);
 pub const TTL_FILES: Duration = Duration::from_secs(7 * 86400);
 pub const TTL_PROCESS: Duration = Duration::from_secs(3600);
+/// A switched-off context source can be switched back on for a month.
+pub const TTL_SOURCE: Duration = Duration::from_secs(30 * 86400);
 /// When disk space is low, files stay at most this long.
 pub const TTL_DISK_LOW: Duration = Duration::from_secs(3600);
 /// The graveyard may hold at most this share of the free space.
@@ -48,6 +50,18 @@ pub struct Entry {
     /// For a process: pid and start time.
     #[serde(default)]
     pub pid: Option<(u32, u64)>,
+    /// For a context source Agent GC switched off: nothing lives on disk,
+    /// the entry is the record that lets the user switch it back on.
+    #[serde(default)]
+    pub source: Option<SourceRef>,
+}
+
+/// A context source (plugin, skill, MCP server, hook) in an installation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SourceRef {
+    pub install: String,
+    pub id: String,
+    pub tokens: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -181,7 +195,7 @@ impl Graveyard {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    fn drop_entry(&self, id: &str) -> Result<()> {
+    pub(crate) fn drop_entry(&self, id: &str) -> Result<()> {
         remove(&self.dir(id))
     }
 
@@ -211,6 +225,7 @@ impl Graveyard {
             locks: vec![],
             spared: false,
             pid: None,
+            source: None,
         };
         let mut e = e;
         e.locks = lock_under(path, repos);
@@ -262,6 +277,7 @@ impl Graveyard {
             locks: vec![],
             spared: false,
             pid: Some((pid, start_time)),
+            source: None,
         };
         fs::create_dir_all(self.dir(&e.id))?;
         self.save(&e)?;
@@ -270,6 +286,33 @@ impl Graveyard {
             bail!("cannot suspend process {pid}");
         }
         Ok(e)
+    }
+
+    /// Record a switched-off context source. Nothing is moved or stopped.
+    pub fn put_source(&self, r: SourceRef, label: &str, ttl: Duration) -> Result<Entry> {
+        fs::create_dir_all(&self.root)?;
+        let at = Utc::now();
+        let e = Entry {
+            id: new_id(),
+            kind: GarbageKind::ContextSource,
+            original: format!("source:{}#{}", r.install, r.id),
+            label: label.into(),
+            bytes: 0,
+            at,
+            expires: deadline(at, ttl),
+            locks: vec![],
+            spared: false,
+            pid: None,
+            source: Some(r),
+        };
+        fs::create_dir_all(self.dir(&e.id))?;
+        self.save(&e)?;
+        Ok(e)
+    }
+
+    /// One entry by id, spared or not.
+    pub fn get(&self, id: &str) -> Result<Entry> {
+        self.load(id)
     }
 
     /// What can be put back, newest first.
@@ -321,6 +364,13 @@ impl Graveyard {
             self.save(&e)?;
             return Ok(e);
         }
+        if e.source.is_some() {
+            // Switching it back on in the config is the caller's job; this
+            // keeps the record so the collector never takes it again.
+            e.spared = true;
+            self.save(&e)?;
+            return Ok(e);
+        }
         let original = Path::new(&e.original);
         if exists(original) {
             bail!("{} exists again; kept in the graveyard", original.display());
@@ -349,12 +399,15 @@ impl Graveyard {
         entries.reverse(); // oldest first
         let mut held: u64 = entries
             .iter()
-            .filter(|e| e.pid.is_none())
+            .filter(|e| e.pid.is_none() && e.source.is_none())
             .map(|e| e.bytes)
             .sum();
         let cap = free.map(|f| (f as f64 * MAX_SHARE_OF_FREE) as u64);
         let mut out = Vec::new();
         for e in entries {
+            if e.spared && e.source.is_some() {
+                continue; // the memory that it must not be collected again
+            }
             if e.spared {
                 // Dropped once the process it protects is gone.
                 let (pid, start) = e.pid.unwrap_or_default();
@@ -368,7 +421,7 @@ impl Graveyard {
                 }
                 continue;
             }
-            let file = e.pid.is_none();
+            let file = e.pid.is_none() && e.source.is_none();
             let due = e.expires <= now
                 || (file && disk_low && deadline(e.at, TTL_DISK_LOW) <= now)
                 || (file && cap.is_some_and(|c| held > c));
@@ -396,6 +449,7 @@ impl Graveyard {
                     end(procs, pid, start);
                 }
             }
+            None if e.source.is_some() => {}
             None => {
                 remove(&self.dir(&e.id).join("payload"))?;
                 // Best effort: the repository may be gone by now.
@@ -460,6 +514,54 @@ mod tests {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, body).unwrap();
         p
+    }
+
+    fn src() -> SourceRef {
+        SourceRef {
+            install: "claude:~/.claude".into(),
+            id: "plugin:x".into(),
+            tokens: 900,
+        }
+    }
+
+    #[test]
+    fn source_entry_restores_as_spared_and_stays_held() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let e = g.put_source(src(), "plugin x", TTL_SOURCE).unwrap();
+        assert_eq!(e.kind, GarbageKind::ContextSource);
+        assert_eq!(g.list().len(), 1);
+        let r = g.restore(&e.id, &SystemProcesses).unwrap();
+        assert!(r.spared);
+        assert!(g.list().is_empty());
+        assert!(g.held().contains("source:claude:~/.claude#plugin:x"));
+        assert!(g.get(&e.id).unwrap().spared);
+    }
+
+    #[test]
+    fn spared_source_entry_survives_expiry() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let e = g.put_source(src(), "plugin x", TTL_SOURCE).unwrap();
+        g.restore(&e.id, &SystemProcesses).unwrap();
+        let now = Utc::now() + chrono::Duration::days(400);
+        let done = g.expire(now, true, Some(0), &SystemProcesses);
+        assert!(done.is_empty());
+        assert!(g.held().contains("source:claude:~/.claude#plugin:x"));
+    }
+
+    #[test]
+    fn unspared_source_entry_expires_without_touching_disk() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let e = g.put_source(src(), "plugin x", TTL_SOURCE).unwrap();
+        assert!(g
+            .expire(Utc::now(), true, Some(0), &SystemProcesses)
+            .is_empty());
+        let done = g.expire(e.expires, false, None, &SystemProcesses);
+        assert_eq!(done.len(), 1);
+        assert!(done[0].1.is_ok());
+        assert!(g.held().is_empty());
     }
 
     #[test]

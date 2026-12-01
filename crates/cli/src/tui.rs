@@ -32,6 +32,8 @@ pub enum Action {
     Auto {
         on: bool,
     },
+    /// Allow automatic mode to switch off unused sources too.
+    AllowSwitchOff,
     /// Switch off every unused source of one installation.
     SwitchOff {
         install_id: String,
@@ -52,12 +54,14 @@ pub struct Screen {
     pub asking_auto: bool,
     /// Waiting for y/n before switching off every unused source.
     pub asking_off: bool,
+    /// Waiting for y/n on automatic switch-off, asked of people who
+    /// confirmed automatic mode before it could switch sources off.
+    pub asking_consent: bool,
 }
 
 impl Screen {
     pub fn new(report: Report) -> Screen {
         Screen {
-            report,
             install: 0,
             cursor: 0,
             asking: false,
@@ -65,6 +69,8 @@ impl Screen {
             auto: false,
             asking_auto: false,
             asking_off: false,
+            asking_consent: needs_switch_off_consent(&report),
+            report,
         }
     }
 
@@ -82,6 +88,16 @@ impl Screen {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.asking_consent {
+            self.asking_consent = false;
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => Action::AllowSwitchOff,
+                _ => {
+                    self.status = "Sources are not switched off automatically".into();
+                    Action::None
+                }
+            };
+        }
         if self.asking_auto {
             self.asking_auto = false;
             return match key.code {
@@ -211,11 +227,18 @@ impl Screen {
     }
 }
 
+/// Confirmed automatic mode before it could switch sources off: ask again.
+fn needs_switch_off_consent(r: &Report) -> bool {
+    r.auto_clean_confirmed && !r.auto_switch_off_confirmed
+}
+
 pub fn draw(f: &mut Frame, s: &Screen) {
+    let off = switched_off_lines(s, f.area().width.max(1) as usize);
+    let off_rows = off.len() as u16;
     let [head, list, foot] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(3),
-        Constraint::Length(4),
+        Constraint::Length(4 + off_rows),
     ])
     .areas(f.area());
     let dim = Style::new().add_modifier(Modifier::DIM);
@@ -309,7 +332,12 @@ pub fn draw(f: &mut Frame, s: &Screen) {
     let auto: Vec<_> = s.report.garbage.iter().filter(|g| g.auto).collect();
     let auto_bytes: u64 = auto.iter().map(|g| g.bytes).sum();
     let c = &s.report.cleaned_today;
-    let line1 = if s.asking_off {
+    let line1 = if s.asking_consent {
+        Line::styled(
+            "Automatic mode can now also switch off plugins, skills and MCP servers unused for 30 days (undo: u). Allow? y/n",
+            Style::new().fg(Color::Yellow),
+        )
+    } else if s.asking_off {
         let idle = s.idle();
         Line::styled(
             format!(
@@ -321,12 +349,12 @@ pub fn draw(f: &mut Frame, s: &Screen) {
         )
     } else if s.asking_auto {
         Line::styled(
-            "Clean in the background from now on, at login too? y/n",
+            "Clean, switch off unused sources in background, at login too? y/n",
             Style::new().fg(Color::Yellow),
         )
     } else if s.asking {
         Line::styled(
-            "Clean automatically from now on? y/n",
+            "Clean and switch off unused sources automatically from now on? y/n",
             Style::new().fg(Color::Yellow),
         )
     } else if !s.status.is_empty() {
@@ -342,9 +370,18 @@ pub fn draw(f: &mut Frame, s: &Screen) {
             crate::bytes(auto_bytes),
             auto.len()
         ))
-    } else if c.bytes > 0 || c.held > 0 || c.processes > 0 || c.worktrees > 0 {
+    } else if c.bytes > 0 || c.held > 0 || c.processes > 0 || c.worktrees > 0 || c.sources > 0 {
+        let off = if c.sources > 0 {
+            format!(
+                ", switched off {} · ≈{}",
+                c.sources,
+                crate::tokens(c.tokens)
+            )
+        } else {
+            String::new()
+        };
         Line::raw(format!(
-            "Cleaned today: {}, {} processes, {} worktrees{}",
+            "Cleaned today: {}, {} processes, {} worktrees{off}{}",
             crate::bytes(c.bytes + c.held),
             c.processes,
             c.worktrees,
@@ -363,10 +400,41 @@ pub fn draw(f: &mut Frame, s: &Screen) {
         ),
         dim,
     );
-    f.render_widget(
-        Paragraph::new(vec![Line::raw(""), line1, help, help2]),
-        foot,
-    );
+    let mut lines = vec![Line::raw(""), line1];
+    lines.extend(off.into_iter().map(Line::raw));
+    lines.extend([help, help2]);
+    f.render_widget(Paragraph::new(lines), foot);
+}
+
+/// Every context source Agent GC switched off, apart from files and
+/// helpers (easy to miss otherwise), packed into lines of `width`.
+fn switched_off_lines(s: &Screen, width: usize) -> Vec<String> {
+    let names: Vec<String> = s
+        .report
+        .restorable
+        .iter()
+        .filter_map(|e| {
+            let src = e.source.as_ref()?;
+            let name = e.label.rsplit_once(" · ").map_or(e.label.as_str(), |l| l.0);
+            Some(format!("{name} · {}", crate::tokens(src.tokens)))
+        })
+        .collect();
+    let mut lines: Vec<String> = vec![];
+    if names.is_empty() {
+        return lines;
+    }
+    let mut cur = "Switched off automatically:".to_string();
+    for (i, name) in names.iter().enumerate() {
+        let piece = format!(" {name}{}", if i + 1 < names.len() { "," } else { "" });
+        if cur.chars().count() + piece.chars().count() > width && !cur.trim().is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur = format!(" {}", piece.trim_start());
+        } else {
+            cur.push_str(&piece);
+        }
+    }
+    lines.push(cur);
+    lines
 }
 
 fn restorable(s: &Screen) -> String {
@@ -375,8 +443,20 @@ fn restorable(s: &Screen) -> String {
         Some(e) => format!(
             " · {} restorable, u puts back {}",
             s.report.restorable.len(),
-            e.label
+            restorable_label(e)
         ),
+    }
+}
+
+/// A context source reads "switched off · meshy · 16k"; anything else
+/// keeps its label.
+fn restorable_label(e: &agent_gc_core::gc::graveyard::Entry) -> String {
+    match &e.source {
+        Some(src) => {
+            let name = e.label.rsplit_once(" · ").map_or(e.label.as_str(), |l| l.0);
+            format!("switched off · {name} · {}", crate::tokens(src.tokens))
+        }
+        None => e.label.clone(),
     }
 }
 
@@ -454,6 +534,14 @@ pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
                             s.errors[0]
                         ),
                         Err(e) => format!("Cleaning failed: {e:#}"),
+                    };
+                    screen.replace(engine.scan());
+                    screen.status = msg;
+                }
+                Action::AllowSwitchOff => {
+                    let msg = match engine.confirm_auto_switch_off() {
+                        Ok(()) => "Unused sources will be switched off automatically".into(),
+                        Err(e) => format!("Could not save: {e:#}"),
                     };
                     screen.replace(engine.scan());
                     screen.status = msg;
@@ -546,6 +634,7 @@ mod tests {
             enabled,
             toggleable,
             flags: vec![],
+            last_used: None,
         }
     }
 
@@ -586,6 +675,7 @@ mod tests {
             }],
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: confirmed,
+            auto_switch_off_confirmed: confirmed,
             clean_errors: vec![],
             restorable: vec![],
         }
@@ -717,7 +807,9 @@ mod tests {
     fn render_shows_confirmation_question() {
         let mut s = Screen::new(report(false));
         s.on_key(key(KeyCode::Char('c')));
-        assert!(screen_text(&s).contains("Clean automatically from now on? y/n"));
+        assert!(
+            screen_text(&s).contains("switch off unused sources automatically from now on? y/n")
+        );
     }
 
     #[test]
@@ -736,6 +828,7 @@ mod tests {
             locks: vec![],
             spared: false,
             pid: None,
+            source: None,
         };
         s.report.restorable = vec![entry("new"), entry("old")];
         s.status.clear();
@@ -751,9 +844,89 @@ mod tests {
     }
 
     #[test]
+    fn context_source_restorable_row_reads_switched_off() {
+        let mut s = Screen::new(report(true));
+        s.report.restorable = vec![agent_gc_core::gc::graveyard::Entry {
+            id: "src1".into(),
+            kind: GarbageKind::ContextSource,
+            original: "source:claude:~/.claude-personal#meshy".into(),
+            label: "meshy · 16k tokens".into(),
+            bytes: 0,
+            at: agent_gc_core::chrono::Utc::now(),
+            expires: agent_gc_core::chrono::Utc::now(),
+            locks: vec![],
+            spared: false,
+            pid: None,
+            source: Some(agent_gc_core::gc::graveyard::SourceRef {
+                install: "claude:~/.claude-personal".into(),
+                id: "meshy".into(),
+                tokens: 16000,
+            }),
+        }];
+        assert!(
+            screen_text(&s).contains("switched off · meshy · 16k"),
+            "{}",
+            screen_text(&s)
+        );
+    }
+
+    #[test]
+    fn every_switched_off_source_is_listed_apart_from_files() {
+        let mut s = Screen::new(report(true));
+        let entry = |id: &str, tokens: Option<u32>| agent_gc_core::gc::graveyard::Entry {
+            id: id.into(),
+            kind: if tokens.is_some() {
+                GarbageKind::ContextSource
+            } else {
+                GarbageKind::TmpDir
+            },
+            original: format!("/x/{id}"),
+            label: match tokens {
+                Some(t) => format!("{id} · {}k tokens", t / 1000),
+                None => format!("temp files · {id}"),
+            },
+            bytes: 1,
+            at: agent_gc_core::chrono::Utc::now(),
+            expires: agent_gc_core::chrono::Utc::now(),
+            locks: vec![],
+            spared: false,
+            pid: None,
+            source: tokens.map(|t| agent_gc_core::gc::graveyard::SourceRef {
+                install: "claude:~/.claude".into(),
+                id: format!("plugin:{id}"),
+                tokens: t,
+            }),
+        };
+        s.report.restorable = vec![
+            entry("tmp1", None),
+            entry("meshy", Some(16000)),
+            entry("serena", Some(4000)),
+            entry("figma", Some(9000)),
+        ];
+        let text = screen_text(&s);
+        assert!(
+            text.contains("Switched off automatically: meshy · 16k, serena · 4k, figma · 9k"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cleaned_today_counts_switched_off_sources() {
+        let mut s = Screen::new(report(true));
+        s.report.cleaned_today.sources = 2;
+        s.report.cleaned_today.tokens = 20000;
+        assert!(
+            screen_text(&s).contains("switched off 2 · ≈20k"),
+            "{}",
+            screen_text(&s)
+        );
+    }
+
+    #[test]
     fn a_toggles_auto() {
         let mut s = Screen::new(report(true));
         assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert!(screen_text(&s).contains("switch off unused sources in background"));
         assert!(screen_text(&s).contains("at login too? y/n"));
         assert_eq!(s.on_key(key(KeyCode::Char('n'))), Action::None);
         assert!(screen_text(&s).contains("a auto:off"));
@@ -795,12 +968,33 @@ mod tests {
     }
 
     #[test]
+    fn switch_off_consent_is_asked_only_of_old_confirmations() {
+        let ask = |clean: bool, off: bool| {
+            let mut r = report(clean);
+            r.auto_switch_off_confirmed = off;
+            Screen::new(r).asking_consent
+        };
+        assert!(ask(true, false));
+        assert!(!ask(true, true));
+        assert!(!ask(false, false));
+        let mut r = report(true);
+        r.auto_switch_off_confirmed = false;
+        let mut s = Screen::new(r.clone());
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), Action::AllowSwitchOff);
+        assert!(!s.asking_consent);
+        let mut s = Screen::new(r);
+        assert_eq!(s.on_key(key(KeyCode::Char('n'))), Action::None);
+        assert!(!s.asking_consent);
+    }
+
+    #[test]
     fn empty_report_does_not_panic() {
         let mut s = Screen::new(Report {
             installs: vec![],
             garbage: vec![],
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: false,
+            auto_switch_off_confirmed: false,
             clean_errors: vec![],
             restorable: vec![],
         });

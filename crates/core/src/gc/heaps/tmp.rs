@@ -87,6 +87,7 @@ impl Heap for TmpHeap {
                 action: "delete".into(),
                 target: obj.id.clone(),
                 bytes,
+                tokens: 0,
             })?;
             Ok(Freed::now(bytes))
         };

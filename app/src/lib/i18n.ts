@@ -15,7 +15,9 @@ const en = {
   nothingCleaned: "Nothing to clean today",
   canClean: "Can clean {bytes}, {n} items",
   cleanAuto: "Clean automatically",
-  cleanAutoHint: "Temp files, interrupted installs, orphaned helpers and merged worktrees. Everything stays restorable for a while: temp files for a day, the rest for a week.",
+  switchOffConsent: "Automatic mode can now also switch off plugins, skills and MCP servers you haven't used in 30 days. You can bring any of them back. Allow?",
+  allow: "Allow",
+  cleanAutoHint: "Temp files, interrupted installs, orphaned helpers and merged worktrees; context sources (plugins, skills, MCP servers) unused for 30 days are switched off. Everything can be brought back for a while: temp files for a day, switched-off sources for 30 days, the rest for a week.",
   end: "End",
   idle: "Idle session",
   journal: "Today",
@@ -34,6 +36,11 @@ const en = {
   offUnusedAsk: "Switch off {n} sources not used in 30 days? Each can be switched back on.",
   yes: "Switch off",
   cancel: "Cancel",
+  switchedOff: "switched off {n} · ≈{tokens}",
+  switchedOffRow: "switched off",
+  switchedOffAuto: "Switched off automatically",
+  switchOffItem: "switch off",
+  bringBack: "Bring back",
 };
 
 const ru: typeof en = {
@@ -49,7 +56,9 @@ const ru: typeof en = {
   nothingCleaned: "Сегодня убирать нечего",
   canClean: "Можно убрать {bytes}, объектов: {n}",
   cleanAuto: "Убирать автоматически",
-  cleanAutoHint: "Временные файлы, прерванные установки, осиротевшие процессы и смёрженные worktree. Всё убранное какое-то время можно вернуть: временные файлы день, остальное неделю.",
+  switchOffConsent: "Автоматический режим теперь может и выключать плагины, скиллы и MCP-серверы, которыми вы не пользовались 30 дней. Любой из них можно вернуть. Разрешить?",
+  allow: "Разрешить",
+  cleanAutoHint: "Временные файлы, прерванные установки, осиротевшие процессы и смёрженные worktree; источники контекста (плагины, скиллы, MCP-серверы), не использованные 30 дней, выключаются. Всё какое-то время можно вернуть: временные файлы день, выключенные источники 30 дней, остальное неделю.",
   end: "Завершить",
   idle: "Висящая сессия",
   journal: "Сегодня",
@@ -68,6 +77,11 @@ const ru: typeof en = {
   offUnusedAsk: "Выключить {n} источников, не вызывавшихся 30 дней? Любой можно включить обратно.",
   yes: "Выключить",
   cancel: "Отмена",
+  switchedOff: "выключено {n} · ≈{tokens}",
+  switchedOffRow: "выключено",
+  switchedOffAuto: "Выключено автоматически",
+  switchOffItem: "выключить",
+  bringBack: "Вернуть",
 };
 
 export const dict = { en, ru };
