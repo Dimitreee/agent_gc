@@ -31,6 +31,15 @@ pub fn vim_mode(config_dir: &Path, home: &Path) -> bool {
         .is_some_and(|m| m == "vim")
 }
 
+/// Key strings as Claude Code compares them: case and spaces do not matter
+/// (`"Ctrl + S"` is `ctrl+s`).
+fn norm_key(k: &str) -> String {
+    k.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
 /// Which key stashes the prompt in the Chat context.
 pub fn stash_key(config_dir: &Path) -> StashKey {
     let Some(v) = std::fs::read(config_dir.join("keybindings.json"))
@@ -51,7 +60,7 @@ pub fn stash_key(config_dir: &Path) -> StashKey {
         };
         for (key, action) in map {
             let is_stash = action.as_str() == Some("chat:stash");
-            if key == "ctrl+s" {
+            if norm_key(key) == "ctrl+s" {
                 if !is_stash {
                     unbound = true;
                 }
@@ -152,6 +161,26 @@ mod tests {
             r#"{"bindings":[{"context":"Chat","bindings":{"ctrl+s":"chat:externalEditor"}}]}"#,
         );
         assert_eq!(stash_key(t.path()), StashKey::Unbound);
+    }
+
+    #[test]
+    fn key_names_are_normalized() {
+        let t = tempfile::tempdir().unwrap();
+        kb(
+            t.path(),
+            r#"{"bindings":[{"context":"Chat","bindings":{"Ctrl+S":null}}]}"#,
+        );
+        assert_eq!(stash_key(t.path()), StashKey::Unbound);
+        kb(
+            t.path(),
+            r#"{"bindings":[{"context":"Chat","bindings":{"Ctrl + S":"chat:externalEditor"}}]}"#,
+        );
+        assert_eq!(stash_key(t.path()), StashKey::Unbound);
+        kb(
+            t.path(),
+            r#"{"bindings":[{"context":"Chat","bindings":{"CTRL+S":"chat:stash"}}]}"#,
+        );
+        assert_eq!(stash_key(t.path()), StashKey::CtrlS);
     }
 
     #[test]
