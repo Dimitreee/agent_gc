@@ -49,6 +49,8 @@ pub struct Settings {
     /// session-start notice).
     #[serde(default)]
     pub notice_seen: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sched: crate::sched::SchedSettings,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -295,6 +297,15 @@ impl Store {
             .filter(|e| e.expires > Utc::now())
             .map(|e| e.value.clone())
     }
+    /// Every live entry whose key starts with `prefix`, from one read.
+    pub fn cache_prefixed(&self, prefix: &str) -> Vec<(String, Value)> {
+        let all: BTreeMap<String, CacheEntry> = self.read("cache.json");
+        let now = Utc::now();
+        all.into_iter()
+            .filter(|(k, e)| k.starts_with(prefix) && e.expires > now)
+            .map(|(k, e)| (k, e.value))
+            .collect()
+    }
     pub fn cache_put(&self, key: &str, value: Value, ttl: Duration) -> Result<()> {
         let mut all: BTreeMap<String, CacheEntry> = self.read("cache.json");
         let now = Utc::now();
@@ -438,5 +449,21 @@ mod tests {
         s.cache_put("b", json!(2), Duration::from_secs(0)).unwrap();
         assert_eq!(s.cache_get("a"), Some(json!(1)));
         assert_eq!(s.cache_get("b"), None);
+    }
+}
+
+#[cfg(test)]
+mod sched_settings_tests {
+    use super::*;
+
+    #[test]
+    fn settings_without_sched_get_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"auto_clean_confirmed":true}"#).unwrap();
+        assert_eq!(s.sched.window_warn_pct, 80);
+        assert_eq!(s.sched.same_err, (3, 4));
+        let p: Settings = serde_json::from_str(r#"{"sched":{"enabled":true}}"#).unwrap();
+        assert!(p.sched.enabled);
+        assert_eq!(p.sched.subagent_soft_tokens, 110_000);
+        assert_eq!(p.sched.subagent_hard_tokens, 230_000);
     }
 }

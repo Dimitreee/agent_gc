@@ -1,16 +1,48 @@
 name: CI
 
+# Runs only when something that is built, tested or shipped changes; a green
+# run on main publishes a release (release.yml), so docs-only changes must not
+# trigger it.
 on:
   push:
     branches: [main]
+    paths:
+      - 'crates/**'
+      - 'app/**'
+      - 'tests/**'
+      - 'npm/**'
+      - 'packaging/**'
+      - 'install.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
   pull_request:
+    paths:
+      - 'crates/**'
+      - 'app/**'
+      - 'tests/**'
+      - 'npm/**'
+      - 'packaging/**'
+      - 'install.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/release.yml'
+
+# A new push to a PR cancels its older run; runs on main are never cancelled.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-22.04]
+        os: [macos-15-intel, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -21,7 +53,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
       - name: Rust (from rust-toolchain.toml)
-        run: rustup show active-toolchain || rustup toolchain install
+        # Images ship different "stable" versions; always test on the current one.
+        run: rustup update --no-self-update stable && rustup show active-toolchain
       - uses: actions/setup-node@v4
         with:
           node-version: 22

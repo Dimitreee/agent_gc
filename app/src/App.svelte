@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type JournalEntry, type Report } from "./lib/api";
-  import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, needsSwitchOffConsent, nothingCleaned, restorableLabel, splitRestorable } from "./lib/format";
+  import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, needsSwitchOffConsent, nothingCleaned, restorableLabel, splitRestorable, repoBudgetRow } from "./lib/format";
   import { pickLanguage, t } from "./lib/i18n";
   import SourceRow from "./components/SourceRow.svelte";
 
@@ -133,6 +133,14 @@
       <footer>
         {#if report.clean_errors.length}
           <p class="error" title={report.clean_errors.join("\n")}>{t(lang, "cleanErrors", { n: report.clean_errors.length, first: report.clean_errors[0] })}</p>
+        {/if}
+        {#if report.repo_budgets?.length}
+          <p class="muted small">{t(lang, "overRepoBudget")}</p>
+          <ul class="garbage">
+            {#each report.repo_budgets as b (b.repo + b.install)}{@const row = repoBudgetRow(b)}
+              <li title={b.repo}><span>{row.label}</span><span class="muted">{row.line}</span></li>
+            {/each}
+          </ul>
         {/if}
         {#if needsSwitchOffConsent(report)}
           <p class="muted small">{t(lang, "switchOffConsent")}</p>

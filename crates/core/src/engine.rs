@@ -1,7 +1,7 @@
 //! Ties agents, cleanup, processes and worktrees into one scan / clean cycle.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -9,15 +9,18 @@ use chrono::{Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
-use crate::claude::measure;
+use crate::budget::{self, RepoBudget, RepoInstallBudget};
+use crate::claude::repo_sources::{self, McpApproval};
 use crate::claude::source_heap::ContextSourceHeap;
 use crate::claude::sources::{claude_json, mcp_command_line, mcp_scopes, read_json};
+use crate::claude::{measure, sources};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::pacer::{self, PacerState};
 use crate::gc::{Collector, Generation, Heap, Snapshot};
-use crate::model::{AgentKind, GarbageItem, Installation, Source};
+use crate::mcp_probe::Probing;
+use crate::model::{AgentKind, GarbageItem, Installation, Scope, Source, SourceKind};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
 use crate::worktrees;
@@ -84,9 +87,52 @@ pub struct Report {
     /// What can still be put back, newest first.
     #[serde(default)]
     pub restorable: Vec<Entry>,
+    /// Repositories seen in the last 30 days whose budget file says they start
+    /// over budget, one line per installation.
+    #[serde(default)]
+    pub repo_budgets: Vec<RepoBudgetLine>,
+}
+
+/// One over-budget repository as the tray shows it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RepoBudgetLine {
+    pub repo: PathBuf,
+    pub install: String,
+    pub line: String,
 }
 
 pub const TREND_WEEKS: usize = 8;
+const FOLDER_CWDS_TTL: std::time::Duration = std::time::Duration::from_secs(31 * 86400);
+
+fn folder_cwds_key(config_dir: &Path) -> String {
+    format!("project-cwds:{}", config_dir.display())
+}
+
+/// Does the machine source `id` load in sessions inside `repo`? An MCP
+/// server configured for one project folder (`mcp:<folder>:<name>`) loads
+/// only there: kept when the folder is the repository or inside it.
+fn loads_in(id: &str, repo: &Path) -> bool {
+    let Some(rest) = id.strip_prefix("mcp:") else {
+        return true;
+    };
+    if rest.starts_with("global:") {
+        return true;
+    }
+    let Some((folder, _)) = rest.rsplit_once(':') else {
+        return true;
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let folder = Path::new(folder);
+    folder.starts_with(repo) || canon(folder).starts_with(canon(repo))
+}
+
+/// How a repo budget sizes the machine sources.
+enum Pass<'a> {
+    /// Fully, reusing sources already computed (by installation id).
+    Full(Option<&'a HashMap<String, Vec<Source>>>),
+    /// For the session-start hook: see [`Engine::repo_budget_at_start`].
+    Cheap,
+}
 const PACER: &str = "pacer.json";
 
 /// What [`Engine::switch_off`] did.
@@ -114,13 +160,18 @@ pub fn data_dir_for(env: &HashMap<String, String>) -> Option<PathBuf> {
     }
 }
 
+/// [`data_dir_for`], erroring when there is no platform data directory.
+pub fn data_dir(env: &HashMap<String, String>) -> Result<PathBuf> {
+    data_dir_for(env).context("no data directory")
+}
+
 impl Engine {
     /// The real machine: $HOME, process environment, system processes and trash.
     /// `AGENT_GC_DATA_DIR` overrides where Agent GC keeps its own data.
     pub fn system() -> Result<Engine> {
         let home = dirs::home_dir().context("no home directory")?;
         let env: HashMap<String, String> = std::env::vars().collect();
-        let data = data_dir_for(&env).context("no data directory")?;
+        let data = data_dir(&env)?;
         Ok(Engine {
             home,
             env,
@@ -147,6 +198,12 @@ impl Engine {
     }
 
     pub fn scan(&self) -> Report {
+        self.scan_here(None).0
+    }
+
+    /// The scan, plus the repo budget of the repository containing `here`,
+    /// with every installation's sources sized once for both.
+    pub fn scan_here(&self, here: Option<&Path>) -> (Report, Option<RepoBudget>) {
         let now = Utc::now();
         let mut installs: Vec<InstallReport> = self
             .installs()
@@ -169,7 +226,13 @@ impl Engine {
                 .cmp(&a.headline)
                 .then(a.install.label.cmp(&b.install.label))
         });
-        Report {
+        let known: HashMap<String, Vec<Source>> = installs
+            .iter()
+            .map(|r| (r.install.id.clone(), r.sources.clone()))
+            .collect();
+        let here = here
+            .and_then(|p| self.repo_budget_in(p, self.claude_installs(), Pass::Full(Some(&known))));
+        let report = Report {
             installs,
             garbage: self.garbage(),
             cleaned_today: self.cleaned_today(),
@@ -177,7 +240,207 @@ impl Engine {
             auto_switch_off_confirmed: self.store.settings().auto_switch_off_confirmed,
             clean_errors: self.store.last_clean_errors(),
             restorable: self.graveyard().list(),
+            repo_budgets: self.over_budget_repos(&known),
+        };
+        (report, here)
+    }
+
+    /// Repositories seen in recent transcripts that have a budget file and are
+    /// over it. The budget file is read first: most repos have none, and only
+    /// those that do get their transcripts measured. `known`: the machine
+    /// sources already sized, by installation id.
+    fn over_budget_repos(&self, known: &HashMap<String, Vec<Source>>) -> Vec<RepoBudgetLine> {
+        let now = std::time::SystemTime::now();
+        let mut roots: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut repos: Vec<PathBuf> = Vec::new();
+        let claude = self.claude_installs();
+        for (_, inst) in &claude {
+            for cwd in measure::recent_cwds(&inst.config_dir, now, 30) {
+                let root = roots
+                    .entry(cwd.clone())
+                    .or_insert_with(|| budget::repo_root(&cwd));
+                if let Some(r) = root {
+                    if !repos.contains(r) {
+                        repos.push(r.clone());
+                    }
+                }
+            }
         }
+        repos.sort();
+        let mut out = Vec::new();
+        for repo in repos {
+            let budget::BudgetFile::Budget(limit) = budget::read_budget(&repo) else {
+                continue;
+            };
+            let Some(rb) = self.repo_budget_in(&repo, claude.clone(), Pass::Full(Some(known)))
+            else {
+                continue;
+            };
+            for i in rb.installs.iter().filter(|i| i.over) {
+                if let Some(line) = budget::budget_line(i, limit) {
+                    out.push(RepoBudgetLine {
+                        repo: repo.clone(),
+                        install: i.label.clone(),
+                        line,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Start-cost report for the repository containing `path`, for every
+    /// Claude installation; `None` when `path` is not inside one. Machine
+    /// sources are sized fully: MCP servers not probed yet are started.
+    pub fn repo_budget(&self, path: &Path) -> Option<RepoBudget> {
+        self.repo_budget_in(path, self.claude_installs(), Pass::Full(None))
+    }
+
+    /// The same for the one installation at `config_dir`, cheaply enough for
+    /// every session start: no MCP server is started (cached probe results
+    /// only), and only the repository's own transcripts of that installation
+    /// are read (project folders not named like the repository only when
+    /// already known to hold its sessions).
+    pub fn repo_budget_at_start(&self, path: &Path, config_dir: &Path) -> Option<RepoBudget> {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let want = canon(config_dir);
+        let installs = self
+            .claude_installs()
+            .into_iter()
+            .filter(|(_, i)| canon(&i.config_dir) == want)
+            .collect();
+        self.repo_budget_in(path, installs, Pass::Cheap)
+    }
+
+    fn claude_installs(&self) -> Vec<(usize, Installation)> {
+        self.installs()
+            .into_iter()
+            .filter(|(_, inst)| inst.agent == AgentKind::Claude)
+            .collect()
+    }
+
+    /// Which project folders' sessions ran where, as learnt before. With
+    /// `peek`, folders not known yet are looked into (and the answer kept).
+    fn folder_cwds(&self, config_dir: &Path, peek: bool) -> measure::FolderCwds {
+        let known = self
+            .store
+            .cache_get(&folder_cwds_key(config_dir))
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        measure::FolderCwds {
+            known,
+            peek,
+            changed: false,
+        }
+    }
+
+    fn repo_budget_in(
+        &self,
+        path: &Path,
+        installs: Vec<(usize, Installation)>,
+        pass: Pass,
+    ) -> Option<RepoBudget> {
+        let repo = budget::repo_root(path)?;
+        let file = budget::read_budget(&repo);
+        let limit = match file {
+            budget::BudgetFile::Budget(n) => Some(n),
+            _ => None,
+        };
+        let full = matches!(pass, Pass::Full(_));
+        // Each installation approves the repository's .mcp.json servers on
+        // its own; a server listed loads in at least one of them.
+        let approvals: Vec<McpApproval> = if installs.is_empty() {
+            vec![McpApproval::read(&repo, None)]
+        } else {
+            installs
+                .iter()
+                .map(|(_, inst)| McpApproval::read(&repo, Some(&inst.config_dir)))
+                .collect()
+        };
+        let probing = if full {
+            Probing::Start(&self.store)
+        } else {
+            Probing::cached(&self.store)
+        };
+        let repo_sources = repo_sources::repo_sources(&repo, &probing, &|name| {
+            approvals.iter().any(|a| a.loads(name))
+        });
+        let now = Utc::now();
+        let installs = installs
+            .into_iter()
+            .zip(approvals)
+            .map(|((i, inst), approval)| {
+                let repo_part: u32 = repo_sources
+                    .iter()
+                    .filter(|s| s.kind != SourceKind::McpServer || approval.loads(&s.name))
+                    .map(|s| s.tokens)
+                    .sum();
+                let mut cwds = self.folder_cwds(&inst.config_dir, full);
+                let files = measure::repo_transcripts(&inst.config_dir, &repo, &mut cwds);
+                if cwds.changed {
+                    let _ = self.store.cache_put(
+                        &folder_cwds_key(&inst.config_dir),
+                        serde_json::to_value(&cwds.known).unwrap_or_default(),
+                        FOLDER_CWDS_TTL,
+                    );
+                }
+                let ms = measure::measurements_of(&files);
+                let measured = measure::repo_headline(&ms, now);
+                let all = match pass {
+                    Pass::Full(Some(known)) if known.contains_key(&inst.id) => {
+                        known[&inst.id].clone()
+                    }
+                    Pass::Full(_) => self.agents[i].sources(&inst, &self.store),
+                    Pass::Cheap => {
+                        sources::sources_with(
+                            &inst,
+                            &self.store,
+                            sources::Depth::Cheap { recent: &files },
+                        )
+                        .0
+                    }
+                };
+                let mut machine: Vec<Source> = all
+                    .into_iter()
+                    .filter(|s| {
+                        s.scope == Scope::Machine
+                            && s.enabled
+                            && s.id != "other"
+                            && s.tokens > 0
+                            && loads_in(&s.id, &repo)
+                    })
+                    .collect();
+                machine.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
+                let heaviest_machine = machine
+                    .into_iter()
+                    .take(3)
+                    .map(|s| {
+                        (
+                            budget::machine_source_label(&s.name, &inst.config_dir, &self.home),
+                            s.tokens,
+                        )
+                    })
+                    .collect();
+                RepoInstallBudget {
+                    install_id: inst.id,
+                    label: inst.label,
+                    config_dir: inst.config_dir,
+                    measured,
+                    repo_part,
+                    machine_part: measured.map(|m| m.saturating_sub(repo_part)),
+                    heaviest_machine,
+                    over: matches!((measured, limit), (Some(m), Some(l)) if m > l),
+                    newest_session: ms.iter().map(|m| m.at).filter(|at| *at <= now).max(),
+                    recent_window: measure::recent_window(&ms, now),
+                }
+            })
+            .collect();
+        Some(RepoBudget {
+            repo,
+            budget: file,
+            installs,
+            repo_sources,
+        })
     }
 
     pub fn tmp_root(&self) -> PathBuf {
@@ -292,6 +555,27 @@ impl Engine {
         Ok(summary)
     }
 
+    /// Best effort: drop scheduler journals of sessions that are gone and old.
+    fn prune_sched_journals(&self) {
+        let mut live = std::collections::HashSet::new();
+        for (_, inst) in self.installs() {
+            if inst.agent != AgentKind::Claude {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(inst.config_dir.join("sessions")) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let v = read_json(&e.path());
+                if let Some(id) = v.get("sessionId").and_then(|x| x.as_str()) {
+                    live.insert(id.to_string());
+                }
+            }
+        }
+        let dir = crate::sched::sched_dir(self.store.root());
+        crate::sched::journal::prune_stale(&dir, &live, Utc::now());
+    }
+
     /// Collect one generation, and finish graveyard entries whose time is up.
     pub fn collect(&self, generation: Generation) -> Result<CleanedSummary> {
         if !self.store.settings().auto_clean_confirmed {
@@ -308,6 +592,7 @@ impl Engine {
         );
         // Every collection: a suspended helper is ended on time, the cap holds.
         summary.errors.extend(self.expire_graveyard());
+        self.prune_sched_journals();
         let mut pacer: PacerState = self.store.read(PACER);
         match generation {
             Generation::Young => pacer.last_young = Some(Utc::now()),
@@ -584,6 +869,390 @@ mod tests {
         set_mtime(&d.join("out.txt"), t);
         set_mtime(&d, t);
         d
+    }
+
+    #[test]
+    fn not_in_a_repo_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        assert!(e.repo_budget(&d.path().join("nowhere")).is_none());
+        assert!(e.repo_budget(d.path()).is_none());
+    }
+
+    #[test]
+    fn report_lists_over_budget_repos_only() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let cfg = home.join(".claude");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(4000)).unwrap();
+        let mk = |name: &str, budget: Option<u32>| {
+            let repo = d.path().join(name);
+            fs::create_dir_all(repo.join(".git")).unwrap();
+            if let Some(b) = budget {
+                fs::write(
+                    repo.join(".agent-gc.toml"),
+                    format!("[budget]\nmax_start_tokens = {b}\n"),
+                )
+                .unwrap();
+            }
+            let proj = cfg
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo));
+            fs::create_dir_all(&proj).unwrap();
+            let user = serde_json::json!({"type":"user","cwd":repo});
+            let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+                "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+                "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+            fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+            repo
+        };
+        let over = mk("over", Some(5000));
+        mk("under", Some(20000));
+        mk("nofile", None);
+        let r = engine(&home).scan();
+        assert_eq!(r.repo_budgets.len(), 1, "{:?}", r.repo_budgets);
+        assert_eq!(r.repo_budgets[0].repo, over);
+        assert!(r.repo_budgets[0].line.starts_with("repo budget: 9k of 5k"));
+        assert!(!r.repo_budgets[0].install.is_empty());
+    }
+
+    #[test]
+    fn two_installations_share_repo_part_differ_in_machine_part() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+        fs::write(
+            repo.join(".agent-gc.toml"),
+            "[budget]\nmax_start_tokens = 5000\n",
+        )
+        .unwrap();
+        for (name, claude_md, start) in [("a", 4000, 4000u32), ("b", 12000, 9000)] {
+            let cfg = home.join(format!(".claude-{name}"));
+            let proj = cfg
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo));
+            fs::create_dir_all(&proj).unwrap();
+            fs::write(cfg.join("CLAUDE.md"), "m".repeat(claude_md)).unwrap();
+            let user = serde_json::json!({"type":"user","cwd":repo});
+            let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+                "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+                "message":{"usage":{"input_tokens":start,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+            fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+        }
+        let e = engine(&home);
+        let r = e.repo_budget(&repo.join("src")).unwrap();
+        assert_eq!(r.repo, repo);
+        assert_eq!(r.budget, crate::budget::BudgetFile::Budget(5000));
+        assert!(!r.repo_sources.is_empty());
+        assert_eq!(r.installs.len(), 2);
+        let repo_sum: u32 = r.repo_sources.iter().map(|s| s.tokens).sum();
+        let a = r.installs.iter().find(|i| i.label.ends_with("-a")).unwrap();
+        let b = r.installs.iter().find(|i| i.label.ends_with("-b")).unwrap();
+        assert_eq!(a.repo_part, repo_sum);
+        assert_eq!(b.repo_part, repo_sum);
+        assert_eq!(a.measured, Some(4000));
+        assert_eq!(b.measured, Some(9000));
+        assert_eq!(a.machine_part, Some(4000 - repo_sum));
+        assert_eq!(b.machine_part, Some(9000 - repo_sum));
+        assert!(!a.over && b.over);
+        assert!(a.config_dir.ends_with(".claude-a"));
+        assert!(b.heaviest_machine.len() <= 3);
+        assert!(b
+            .heaviest_machine
+            .iter()
+            .all(|(n, _)| n != "system & other"));
+        assert!(b
+            .heaviest_machine
+            .iter()
+            .any(|(n, _)| n == "~/.claude-b/CLAUDE.md"));
+        assert!(b.heaviest_machine.iter().all(|(n, _)| n != "CLAUDE.md"));
+    }
+
+    /// A repo with one 9k session in `home/.claude-a`, plus things the
+    /// session-start path must leave alone: a slow MCP server that leaves a
+    /// marker when started, a transcript of another project and one of
+    /// another installation, both named pipes (reading one blocks).
+    #[cfg(unix)]
+    fn hook_fixture(d: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        use crate::claude::measure::tests::fifo;
+        let home = d.join("home");
+        let repo = d.join("app");
+        let marker = d.join("started");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+        let slow = serde_json::json!({"command": "bash",
+            "args": ["-c", format!("touch '{}'; sleep 5", marker.display())]});
+        fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"repo-slow": slow}}).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"enableAllProjectMcpServers": true}"#,
+        )
+        .unwrap();
+        let cfg = home.join(".claude-a");
+        let proj = cfg
+            .join("projects")
+            .join(crate::claude::measure::encode_project_dir(&repo));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(12000)).unwrap();
+        fs::write(
+            cfg.join(".claude.json"),
+            serde_json::json!({"mcpServers": {"slow": slow}}).to_string(),
+        )
+        .unwrap();
+        let user = serde_json::json!({"type":"user","cwd":repo});
+        let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+            "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+            "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+        fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+        fifo(&cfg.join("projects/-elsewhere/x.jsonl"));
+        let other = home.join(".claude-b");
+        fs::create_dir_all(other.join("projects/p")).unwrap();
+        fs::write(
+            other.join("projects/p/ok.jsonl"),
+            format!("{user}\n{asst}\n"),
+        )
+        .unwrap();
+        fifo(
+            &other
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo))
+                .join("y.jsonl"),
+        );
+        (home, repo, cfg, marker)
+    }
+
+    #[test]
+    fn repo_part_counts_mcp_servers_the_installation_approved() {
+        use crate::claude::sources::fixture::fixture_path;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+        fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"db":
+                {"command": fixture_path("fake_mcp.sh"), "args": []}}})
+            .to_string(),
+        )
+        .unwrap();
+        for name in ["a", "b"] {
+            let cfg = home.join(format!(".claude-{name}"));
+            fs::create_dir_all(cfg.join("projects/p")).unwrap();
+            fs::write(cfg.join("projects/p/s.jsonl"), "{}\n").unwrap();
+        }
+        fs::write(
+            home.join(".claude-a/.claude.json"),
+            serde_json::json!({"projects": {repo.display().to_string():
+                {"enabledMcpjsonServers": ["db"]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let r = engine(&home).repo_budget(&repo).unwrap();
+        let db = r
+            .repo_sources
+            .iter()
+            .find(|s| s.id == "repo:mcp:db")
+            .unwrap();
+        assert!(db.tokens > 0);
+        let a = r.installs.iter().find(|i| i.label.ends_with("-a")).unwrap();
+        let b = r.installs.iter().find(|i| i.label.ends_with("-b")).unwrap();
+        assert_eq!(a.repo_part, b.repo_part + db.tokens);
+    }
+
+    #[test]
+    fn relative_repo_server_counts_in_repo_part_and_at_start() {
+        use crate::claude::sources::fixture::write_server;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        let tools = r#"[{"name":"q","description":"query","inputSchema":{"type":"object"}}]"#;
+        write_server(&repo, tools, &d.path().join("started"));
+        fs::write(
+            repo.join(".mcp.json"),
+            r#"{"mcpServers":{"local":{"command":"./srv.sh"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"enableAllProjectMcpServers": true}"#,
+        )
+        .unwrap();
+        let cfg = home.join(".claude-a");
+        fs::create_dir_all(cfg.join("projects/p")).unwrap();
+        fs::write(cfg.join("projects/p/s.jsonl"), "{}\n").unwrap();
+        let schema = crate::claude::sources::estimate_tokens_n(
+            serde_json::from_str::<serde_json::Value>(tools)
+                .unwrap()
+                .to_string()
+                .chars()
+                .count(),
+        );
+        let e = engine(&home);
+        let r = e.repo_budget(&repo).unwrap();
+        let s = r
+            .repo_sources
+            .iter()
+            .find(|s| s.id == "repo:mcp:local")
+            .unwrap();
+        assert!(s.flags.is_empty(), "{s:?}");
+        assert_eq!(s.tokens, schema);
+        assert_eq!(r.installs[0].repo_part, schema);
+        // The session-start hook (cache only) finds the same result.
+        let r = e.repo_budget_at_start(&repo, &cfg).unwrap();
+        let s = r
+            .repo_sources
+            .iter()
+            .find(|s| s.id == "repo:mcp:local")
+            .unwrap();
+        assert_eq!(s.tokens, schema);
+    }
+
+    /// Delegates to Claude Code, counting how often the sources are sized.
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Agent for Counting {
+        fn discover(&self, home: &Path, env: &HashMap<String, String>) -> Vec<Installation> {
+            ClaudeAgent.discover(home, env)
+        }
+        fn measured(&self, inst: &Installation) -> Vec<crate::model::Measurement> {
+            ClaudeAgent.measured(inst)
+        }
+        fn sources(&self, inst: &Installation, store: &Store) -> Vec<Source> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ClaudeAgent.sources(inst, store)
+        }
+        fn set_enabled(&self, i: &Installation, s: &Store, id: &str, on: bool) -> Result<()> {
+            ClaudeAgent.set_enabled(i, s, id, on)
+        }
+    }
+
+    #[test]
+    fn scan_sizes_each_installation_once() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let cfg = home.join(".claude");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(4000)).unwrap();
+        let mut repos = Vec::new();
+        for (name, b) in [("over", 5000), ("under", 20000), ("third", 1000)] {
+            let repo = d.path().join(name);
+            fs::create_dir_all(repo.join(".git")).unwrap();
+            fs::write(
+                repo.join(".agent-gc.toml"),
+                format!("[budget]\nmax_start_tokens = {b}\n"),
+            )
+            .unwrap();
+            let proj = cfg
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo));
+            fs::create_dir_all(&proj).unwrap();
+            let user = serde_json::json!({"type":"user","cwd":repo});
+            let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+                "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+                "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+            fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+            repos.push(repo);
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut e = engine(&home);
+        e.agents = vec![Box::new(Counting(count.clone()))];
+        let (r, here) = e.scan_here(Some(&repos[1]));
+        assert_eq!(r.repo_budgets.len(), 2, "{:?}", r.repo_budgets);
+        let here = here.unwrap();
+        assert_eq!(here.repo, repos[1]);
+        assert_eq!(here.installs[0].measured, Some(9000));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn project_servers_load_only_in_their_folder() {
+        let repo = Path::new("/w/app");
+        assert!(loads_in("mcp:global:x", repo));
+        assert!(loads_in("plugin:a@b", repo));
+        assert!(loads_in("instructions:CLAUDE.md", repo));
+        assert!(loads_in("mcp:/w/app:x", repo));
+        assert!(loads_in("mcp:/w/app/sub:x", repo));
+        assert!(!loads_in("mcp:/w/app-old:x", repo));
+        assert!(!loads_in("mcp:/w:x", repo));
+        assert!(!loads_in("mcp:/elsewhere:x", repo));
+    }
+
+    #[test]
+    fn heaviest_machine_skips_other_projects_servers_and_zeroes() {
+        use crate::claude::sources::fixture::fixture_path;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let cfg = home.join(".claude-a");
+        let proj = cfg
+            .join("projects")
+            .join(crate::claude::measure::encode_project_dir(&repo));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(12000)).unwrap();
+        let fake =
+            |arg: &str| serde_json::json!({"command": fixture_path("fake_mcp.sh"), "args": [arg]});
+        fs::write(
+            cfg.join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {"remote": {"type": "http", "url": "https://x"}},
+                "projects": {
+                    "/elsewhere/other": {"mcpServers": {"theirs": fake("1")}},
+                    repo.join("sub").display().to_string(): {"mcpServers": {"ours": fake("2")}}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let user = serde_json::json!({"type":"user","cwd":repo});
+        let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+            "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+            "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+        fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+        let r = engine(&home).repo_budget(&repo).unwrap();
+        let names: Vec<&str> = r.installs[0]
+            .heaviest_machine
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(names.iter().any(|n| n.starts_with("ours")), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("theirs")), "{names:?}");
+        assert!(!names.iter().any(|n| n.starts_with("remote")), "{names:?}");
+        assert!(r.installs[0].heaviest_machine.iter().all(|(_, t)| *t > 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_start_budget_is_cheap() {
+        use crate::claude::measure::tests::within;
+        let d = tempfile::tempdir().unwrap();
+        let (home, repo, cfg, marker) = hook_fixture(d.path());
+        let start = std::time::Instant::now();
+        let r = within(8, move || engine(&home).repo_budget_at_start(&repo, &cfg)).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!marker.exists(), "an MCP server was started");
+        assert_eq!(r.installs.len(), 1);
+        assert_eq!(r.installs[0].measured, Some(9000));
+        assert!(r.installs[0]
+            .heaviest_machine
+            .iter()
+            .any(|(n, _)| n.ends_with(".claude-a/CLAUDE.md")));
     }
 
     #[test]

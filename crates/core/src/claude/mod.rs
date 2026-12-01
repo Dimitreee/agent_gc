@@ -1,7 +1,9 @@
 //! Claude Code module.
 
 pub mod discover;
+pub mod hooks_install;
 pub mod measure;
+pub mod repo_sources;
 pub mod source_heap;
 pub mod sources;
 pub mod toggle;

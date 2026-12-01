@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod budget;
 pub mod claude;
 pub mod cleanup;
 pub mod codex;
@@ -9,6 +10,7 @@ pub mod live;
 pub mod mcp_probe;
 pub mod model;
 pub mod procs;
+pub mod sched;
 pub mod store;
 #[cfg(test)]
 mod testchild;

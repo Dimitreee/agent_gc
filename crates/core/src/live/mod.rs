@@ -325,6 +325,9 @@ mod tests {
         more: Mutex<u32>,
         /// What the engine would do: nothing before confirmation.
         confirmed: bool,
+        /// Like the engine: collecting a generation whose deadline has
+        /// passed moves that deadline far ahead.
+        advance_due: bool,
     }
     impl Fake {
         fn new(due: Option<Due>) -> Arc<Fake> {
@@ -334,6 +337,7 @@ mod tests {
                 due: Mutex::new(due),
                 more: Mutex::new(0),
                 confirmed: true,
+                advance_due: false,
             })
         }
         fn log(&self) -> Vec<String> {
@@ -355,6 +359,12 @@ mod tests {
                 return Ok(CleanedSummary::default());
             }
             self.log.lock().unwrap().push(format!("{g:?}"));
+            if self.advance_due {
+                let mut due = self.due.lock().unwrap();
+                if matches!(*due, Some(d) if d.generation == g && d.at <= SystemTime::now()) {
+                    *due = far();
+                }
+            }
             let mut more = self.more.lock().unwrap();
             let s = CleanedSummary {
                 more: *more > 0,
@@ -424,17 +434,19 @@ mod tests {
 
     #[test]
     fn deadline_runs_its_generation_once() {
-        let host = Fake::new(Some(Due {
-            at: SystemTime::now() + Duration::from_millis(200),
-            generation: Generation::Young,
-        }));
-        let h = host.clone();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
-            *h.due.lock().unwrap() = far();
+        // No timer thread: on a slow runner it fired late, the deadline
+        // was still in the past and ran a third time.
+        let host = Arc::new(Fake {
+            advance_due: true,
+            ..Arc::try_unwrap(Fake::new(Some(Due {
+                at: SystemTime::now() + Duration::from_millis(200),
+                generation: Generation::Young,
+            })))
+            .ok()
+            .unwrap()
         });
         run_for(host.clone(), Duration::from_millis(600));
-        t.join().unwrap();
+        // Catch-up, then the deadline once.
         assert_eq!(host.log(), ["Young", "Young"]);
     }
 

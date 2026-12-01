@@ -38,6 +38,16 @@ pub enum Flag {
     Remote,
 }
 
+/// Whose context a source is: one machine's own, or the repository's (shared
+/// by the team; Agent GC measures it but never switches it off).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    #[default]
+    Machine,
+    Repo,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Source {
     pub id: String,
@@ -52,6 +62,8 @@ pub struct Source {
     /// was used; `None` when it was not used in that window.
     #[serde(default)]
     pub last_used: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub scope: Scope,
 }
 
 impl Source {

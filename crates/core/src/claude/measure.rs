@@ -1,8 +1,8 @@
 //! Real session start cost from Claude Code transcripts.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
@@ -220,6 +220,195 @@ pub fn measure_dir(config_dir: &Path) -> Vec<Measurement> {
         .collect()
 }
 
+/// Claude Code's directory name for a working directory: every character
+/// outside `[A-Za-z0-9]` becomes `-`.
+pub fn encode_project_dir(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The `cwd` of the first transcript line that records one.
+fn transcript_cwd(path: &Path) -> Option<PathBuf> {
+    const MAX_LINES: usize = 50;
+    const MAX_BYTES: u64 = 64 * 1024;
+    let file = fs::File::open(path).ok()?;
+    BufReader::new(file.take(MAX_BYTES))
+        .lines()
+        .map_while(|l| l.ok())
+        .take(MAX_LINES)
+        .filter(|l| l.contains("\"cwd\""))
+        .find_map(|l| {
+            let v: Value = serde_json::from_str(&l).ok()?;
+            v["cwd"].as_str().map(PathBuf::from)
+        })
+}
+
+/// The working directories of sessions active in the last `days` days: one
+/// per project folder, from its newest recent transcript.
+pub fn recent_cwds(config_dir: &Path, now: std::time::SystemTime, days: u64) -> Vec<PathBuf> {
+    let cutoff = now - std::time::Duration::from_secs(days * 86400);
+    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for project in projects.filter_map(|e| e.ok()) {
+        let Ok(files) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        let newest = files
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .filter(|(t, _)| *t >= cutoff)
+            .max();
+        if let Some(cwd) = newest.and_then(|(_, p)| transcript_cwd(&p)) {
+            if !out.contains(&cwd) {
+                out.push(cwd);
+            }
+        }
+    }
+    out
+}
+
+/// Start-cost measurements of the sessions that ran in `repo` or inside it
+/// (see [`repo_transcripts`]), peeking into unknown folders.
+pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
+    measurements_of(&repo_transcripts(
+        config_dir,
+        repo,
+        &mut FolderCwds::peeking(),
+    ))
+}
+
+/// Where the sessions of project folders not named like the repository ran,
+/// so such a folder is looked into once, not at every session start.
+#[derive(Clone, Debug, Default)]
+pub struct FolderCwds {
+    /// Folder name -> the `cwd` its first transcript records.
+    pub known: BTreeMap<String, PathBuf>,
+    /// Open one transcript of a folder not in `known` to learn its `cwd`.
+    pub peek: bool,
+    /// `known` gained an entry.
+    pub changed: bool,
+}
+
+impl FolderCwds {
+    pub fn peeking() -> FolderCwds {
+        FolderCwds {
+            peek: true,
+            ..Default::default()
+        }
+    }
+    pub fn cache_only(known: BTreeMap<String, PathBuf>) -> FolderCwds {
+        FolderCwds {
+            known,
+            ..Default::default()
+        }
+    }
+}
+
+/// The transcripts of the sessions that ran in `repo` or inside it. Project
+/// folders named like the repo are listed, and so are others whose `cwd` (in
+/// `cwds`, else from one peeked transcript when `cwds.peek`) is inside it;
+/// each transcript's own `cwd` decides membership (by path components, so
+/// `/w/app-old` is not inside `/w/app`).
+pub fn repo_transcripts(config_dir: &Path, repo: &Path, cwds: &mut FolderCwds) -> Vec<PathBuf> {
+    // Claude Code shortens very long folder names and appends a hash, so only
+    // the first 180 characters are reliable; the transcript's cwd decides.
+    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let repo_real = canon(repo);
+    let prefixes: Vec<String> = [repo, repo_real.as_path()]
+        .iter()
+        .map(|p| encode_project_dir(p).chars().take(180).collect())
+        .collect();
+    let inside_cwd = |c: &Path| c.starts_with(repo) || canon(c).starts_with(&repo_real);
+    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for project in projects.filter_map(|e| e.ok()) {
+        let name = project.file_name().to_string_lossy().to_string();
+        let named_like_repo = prefixes.iter().any(|p| name.starts_with(p.as_str()));
+        // A folder not named like the repo (a renamed or odd spelling) is
+        // still ours when its sessions ran inside it: known, or learnt from
+        // its first transcript (one file per folder, at most).
+        if !named_like_repo {
+            let cwd = match cwds.known.get(&name) {
+                Some(c) => Some(c.clone()),
+                None if cwds.peek => {
+                    let first = fs::read_dir(project.path()).ok().and_then(|files| {
+                        files
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                            .min()
+                    });
+                    let cwd = first.and_then(|f| transcript_cwd(&f));
+                    if let Some(c) = &cwd {
+                        cwds.known.insert(name.clone(), c.clone());
+                        cwds.changed = true;
+                    }
+                    cwd
+                }
+                None => None,
+            };
+            if !cwd.as_deref().is_some_and(inside_cwd) {
+                continue;
+            }
+        }
+        let Ok(files) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = files
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .collect();
+        files.sort();
+        out.extend(
+            files
+                .into_iter()
+                .filter(|p| transcript_cwd(p).as_deref().is_some_and(inside_cwd)),
+        );
+    }
+    out
+}
+
+/// Start-cost measurements of these transcripts.
+pub fn measurements_of(files: &[PathBuf]) -> Vec<Measurement> {
+    files
+        .iter()
+        .filter_map(|p| fs::File::open(p).ok())
+        .filter_map(|f| start_cost(BufReader::new(f)))
+        .map(|(session_id, at, start_tokens)| Measurement {
+            session_id,
+            at,
+            start_tokens,
+        })
+        .collect()
+}
+
+/// A repository's typical start cost: the 7-day median, or the median of its
+/// newest 10 sessions when fewer than 3 fall in the window.
+pub fn repo_headline(ms: &[Measurement], now: DateTime<Utc>) -> Option<u32> {
+    if recent_window(ms, now) {
+        return headline(ms, now);
+    }
+    let mut newest: Vec<&Measurement> = ms.iter().filter(|m| m.at <= now).collect();
+    newest.sort_by_key(|m| std::cmp::Reverse(m.at));
+    median(newest.iter().take(10).map(|m| m.start_tokens).collect())
+}
+
+/// At least 3 sessions in the last 7 days: [`repo_headline`] is their median.
+pub fn recent_window(ms: &[Measurement], now: DateTime<Utc>) -> bool {
+    ms.iter()
+        .filter(|m| m.at > now - Duration::days(7) && m.at <= now)
+        .count()
+        >= 3
+}
+
 fn median(mut v: Vec<u32>) -> Option<u32> {
     if v.is_empty() {
         return None;
@@ -234,7 +423,7 @@ fn median(mut v: Vec<u32>) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::io::Cursor;
 
@@ -359,5 +548,229 @@ mod tests {
         let out = hook_outputs(Cursor::new(success("PostToolUse", json)));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].text, "lint: 2 warnings");
+    }
+
+    #[test]
+    fn encodes_like_claude_code() {
+        assert_eq!(
+            encode_project_dir(Path::new("/Users/a/Personal")),
+            "-Users-a-Personal"
+        );
+        assert_eq!(encode_project_dir(Path::new("/w/my.app")), "-w-my-app");
+    }
+
+    fn write_session(config: &Path, dir: &str, file: &str, cwd: &str, session: &str, at: &str) {
+        let d = config.join("projects").join(dir);
+        fs::create_dir_all(&d).unwrap();
+        let text = format!(
+            "{}\n{}\n",
+            serde_json::json!({"type":"user","cwd":cwd}),
+            ASSISTANT
+                .replace("\"s1\"", &format!("\"{session}\""))
+                .replace("2026-11-30T10:34:10.781Z", at)
+        );
+        fs::write(d.join(file), text).unwrap();
+    }
+
+    #[test]
+    fn subdirectory_sessions_count_sibling_prefix_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        let t = "2026-11-30T10:00:00Z";
+        write_session(c, "-w-app", "a.jsonl", "/w/app", "root", t);
+        write_session(c, "-w-app-sub", "b.jsonl", "/w/app/sub", "sub", t);
+        write_session(c, "-w-app-old", "c.jsonl", "/w/app-old", "old", t);
+        let mut ids: Vec<String> = repo_measurements(c, Path::new("/w/app"))
+            .into_iter()
+            .map(|m| m.session_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["root", "sub"]);
+    }
+
+    #[test]
+    fn repo_headline_falls_back_to_last_ten() {
+        let now = Utc::now();
+        assert_eq!(repo_headline(&[], now), None);
+        let recent = [m(1, 10, now), m(2, 30, now)];
+        // fewer than 3 in the window: median of the newest ten overall
+        let mut ms: Vec<Measurement> = recent.to_vec();
+        for i in 0..12 {
+            ms.push(m(10 + i, 100 + i as u32, now));
+        }
+        // newest ten: 10, 30, then 100..=107 -> sorted median of 10 values
+        assert_eq!(repo_headline(&ms, now), Some(102));
+        let three = [m(1, 10, now), m(2, 30, now), m(3, 20, now), m(20, 999, now)];
+        assert_eq!(repo_headline(&three, now), Some(20));
+    }
+
+    fn ids(ms: Vec<Measurement>) -> Vec<String> {
+        let mut v: Vec<String> = ms.into_iter().map(|m| m.session_id).collect();
+        v.sort();
+        v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_repo_matches_real_path_sessions_and_vice_versa() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(tmp.path()).unwrap().join("real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        let link = real.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let config = tmp.path().join("cfg");
+        let t = "2026-11-30T10:00:00Z";
+        let real_s = real.to_string_lossy().to_string();
+        let link_s = link.to_string_lossy().to_string();
+        write_session(
+            &config,
+            &encode_project_dir(&real),
+            "a.jsonl",
+            &real_s,
+            "viaReal",
+            t,
+        );
+        write_session(
+            &config,
+            &encode_project_dir(&link),
+            "b.jsonl",
+            &link_s,
+            "viaLink",
+            t,
+        );
+        assert_eq!(
+            ids(repo_measurements(&config, &link)),
+            ["viaLink", "viaReal"]
+        );
+        assert_eq!(
+            ids(repo_measurements(&config, &real)),
+            ["viaLink", "viaReal"]
+        );
+    }
+
+    #[test]
+    fn long_repo_paths_match_truncated_folder_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        let base = format!("/w/{}", "a".repeat(190));
+        let repo = format!("{base}/x");
+        let other = format!("{base}/y");
+        let folder = format!("{}-h4sh", &encode_project_dir(Path::new(&repo))[..180]);
+        let t = "2026-11-30T10:00:00Z";
+        write_session(c, &folder, "a.jsonl", &repo, "mine", t);
+        write_session(c, &folder, "b.jsonl", &other, "theirs", t);
+        assert_eq!(ids(repo_measurements(c, Path::new(&repo))), ["mine"]);
+    }
+
+    fn raw_session(config: &Path, dir: &str, file: &str, head: &[String], session: &str) {
+        let d = config.join("projects").join(dir);
+        fs::create_dir_all(&d).unwrap();
+        let mut text = head.join("\n");
+        text.push('\n');
+        text.push_str(&ASSISTANT.replace("\"s1\"", &format!("\"{session}\"")));
+        text.push('\n');
+        fs::write(d.join(file), text).unwrap();
+    }
+
+    fn cwd_line(cwd: &str) -> String {
+        serde_json::json!({"type":"user","cwd":cwd}).to_string()
+    }
+
+    #[test]
+    fn cwd_search_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        let mut late: Vec<String> = (0..100).map(|_| r#"{"type":"x"}"#.to_string()).collect();
+        late.push(cwd_line("/w/app"));
+        raw_session(c, "-w-app", "late.jsonl", &late, "late");
+        raw_session(c, "-w-app", "early.jsonl", &[cwd_line("/w/app")], "early");
+        assert_eq!(ids(repo_measurements(c, Path::new("/w/app"))), ["early"]);
+    }
+
+    /// A named pipe: opening it for reading blocks until a writer comes, so a
+    /// test that must not read a file makes it one.
+    #[cfg(unix)]
+    pub(crate) fn fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `f` on a thread; panics when it has not finished in `secs`.
+    pub(crate) fn within<T: Send + 'static>(
+        secs: u64,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("blocked: it opened a file it must not read")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn peek_opens_one_file_per_unrelated_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path().to_path_buf();
+        let none = [r#"{"type":"x"}"#.to_string()];
+        raw_session(&c, "elsewhere", "a.jsonl", &none, "a");
+        fifo(&c.join("projects/elsewhere/b.jsonl"));
+        raw_session(&c, "renamed", "a.jsonl", &[cwd_line("/w/app/sub")], "r");
+        let got = within(5, move || ids(repo_measurements(&c, Path::new("/w/app"))));
+        assert_eq!(got, ["r"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_only_peek_reads_no_unrelated_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path().to_path_buf();
+        raw_session(&c, "-w-app", "a.jsonl", &[cwd_line("/w/app")], "a");
+        raw_session(&c, "renamed", "b.jsonl", &[cwd_line("/w/app/sub")], "b");
+        // A full look learns where each folder's sessions ran.
+        let mut cwds = FolderCwds::peeking();
+        let all = repo_transcripts(&c, Path::new("/w/app"), &mut cwds);
+        assert_eq!(all.len(), 2);
+        assert!(cwds.changed);
+        // Cache only: a folder it does not know is not opened at all.
+        fifo(&c.join("projects/unknown/x.jsonl"));
+        let mut cached = FolderCwds::cache_only(cwds.known.clone());
+        let got = within(5, move || {
+            let files = repo_transcripts(&c, Path::new("/w/app"), &mut cached);
+            ids(measurements_of(&files))
+        });
+        assert_eq!(got, ["a", "b"]);
+    }
+
+    #[test]
+    fn unrelated_folder_name_is_found_by_cwd() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path();
+        raw_session(c, "renamed", "a.jsonl", &[cwd_line("/w/app")], "a");
+        raw_session(c, "other", "b.jsonl", &[cwd_line("/w/app-old")], "b");
+        assert_eq!(ids(repo_measurements(c, Path::new("/w/app"))), ["a"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleted_cwd_under_symlinked_repo_still_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(tmp.path()).unwrap().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = real.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let gone = format!("{}/gone/sub", link.display());
+        let config = tmp.path().join("cfg");
+        raw_session(
+            &config,
+            &encode_project_dir(&link),
+            "a.jsonl",
+            &[cwd_line(&gone)],
+            "a",
+        );
+        assert_eq!(ids(repo_measurements(&config, &link)), ["a"]);
     }
 }
