@@ -20,7 +20,8 @@ pub struct Snapshot {
     pub seven_day: Option<Window>,
 }
 
-/// None when `rate_limits` is absent or null (or not available).
+/// None when `rate_limits` is absent or null (or not available). Numbers may
+/// be integers or floats.
 pub fn parse_status_input(json: &serde_json::Value) -> Option<(Option<Window>, Option<Window>)> {
     if json.get("rate_limits_available") == Some(&serde_json::Value::Bool(false)) {
         return None;
@@ -33,7 +34,11 @@ pub fn parse_status_input(json: &serde_json::Value) -> Option<(Option<Window>, O
         let w = rl.get(k)?;
         Some(Window {
             used_percentage: w.get("used_percentage")?.as_f64()?,
-            resets_at: w.get("resets_at")?.as_i64()?,
+            resets_at: {
+                let r = w.get("resets_at")?;
+                r.as_i64()
+                    .or_else(|| r.as_f64().filter(|f| f.is_finite()).map(|f| f as i64))?
+            },
         })
     };
     let (five, seven) = (win("five_hour"), win("seven_day"));
@@ -256,6 +261,14 @@ mod tests {
         let (f, s) = parse_status_input(&v).unwrap();
         assert_eq!(f, Some(win(42.5, 1796160000)));
         assert_eq!(s, Some(win(18.0, 1796500000)));
+    }
+
+    #[test]
+    fn parses_float_reset_and_int_percentage() {
+        let v = json!({"rate_limits":{"five_hour":{"used_percentage":42,"resets_at":1796160000.0},"seven_day":{"used_percentage":18.5,"resets_at":1796500000.7}}});
+        let (f, s) = parse_status_input(&v).unwrap();
+        assert_eq!(f, Some(win(42.0, 1796160000)));
+        assert_eq!(s, Some(win(18.5, 1796500000)));
     }
 
     #[test]
