@@ -565,11 +565,8 @@ mod tests {
         assert_eq!(g.list(), [b]);
     }
 
-    fn sleeper() -> (std::process::Child, u64) {
-        let child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+    fn sleeper() -> (crate::testchild::TestChild, u64) {
+        let child = crate::testchild::sleep();
         let start = SystemProcesses
             .list()
             .into_iter()
@@ -579,8 +576,15 @@ mod tests {
         (child, start)
     }
 
+    /// Whether the process shows as stopped within 2 s.
     fn stopped(pid: u32) -> bool {
-        is_stopped(pid)
+        (0..20).any(|_| {
+            let s = is_stopped(pid);
+            if !s {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            s
+        })
     }
 
     /// Wait for the child at most 10 s; never hang the test run.
@@ -608,7 +612,7 @@ mod tests {
         assert!(stopped(child.id()));
         g.restore(&e.id, &SystemProcesses).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!stopped(child.id()));
+        assert!(!is_stopped(child.id()));
         assert!(child.try_wait().unwrap().is_none(), "still running");
         child.kill().unwrap();
         wait_bounded(&mut child);

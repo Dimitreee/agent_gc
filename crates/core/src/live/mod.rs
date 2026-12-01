@@ -379,10 +379,7 @@ mod tests {
 
     #[test]
     fn agent_exit_triggers_young_after_grace() {
-        let mut agent = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut agent = crate::testchild::sleep();
         let host = Fake::new(far());
         *host.agents.lock().unwrap() = vec![agent.id()];
         let stop = Arc::new(AtomicBool::new(false));

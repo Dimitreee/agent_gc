@@ -228,10 +228,7 @@ mod tests {
 
     #[test]
     fn exit_is_noticed() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::testchild::sleep();
         let pid = child.id();
         let mut w = ExitWatcher::new().unwrap();
         w.set(&[pid]);
@@ -250,10 +247,7 @@ mod tests {
 
     #[test]
     fn pid_dropped_from_the_list_counts_as_exit() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::testchild::sleep();
         let pid = child.id();
         let mut w = ExitWatcher::new().unwrap();
         w.set(&[pid]);
@@ -267,10 +261,7 @@ mod tests {
 
     #[test]
     fn a_listed_dead_pid_is_reported_once() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::testchild::sleep();
         let pid = child.id();
         child.kill().unwrap();
         child.wait().unwrap();
@@ -284,10 +275,7 @@ mod tests {
 
     #[test]
     fn vanished_pid_counts_as_exit() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::testchild::sleep();
         let pid = child.id();
         child.kill().unwrap();
         child.wait().unwrap();

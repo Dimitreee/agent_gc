@@ -143,10 +143,7 @@ mod tests {
 
     #[test]
     fn terminate_refuses_pid_reuse() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child = crate::testchild::sleep();
         let pid = child.id();
         let real = SystemProcesses
             .list()
