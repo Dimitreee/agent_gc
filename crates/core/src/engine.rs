@@ -189,6 +189,12 @@ impl Engine {
     }
 
     pub fn scan(&self) -> Report {
+        self.scan_here(None).0
+    }
+
+    /// The scan, plus the repo budget of the repository containing `here`,
+    /// with every installation's sources sized once for both.
+    pub fn scan_here(&self, here: Option<&Path>) -> (Report, Option<RepoBudget>) {
         let now = Utc::now();
         let mut installs: Vec<InstallReport> = self
             .installs()
@@ -211,7 +217,13 @@ impl Engine {
                 .cmp(&a.headline)
                 .then(a.install.label.cmp(&b.install.label))
         });
-        Report {
+        let known: HashMap<String, Vec<Source>> = installs
+            .iter()
+            .map(|r| (r.install.id.clone(), r.sources.clone()))
+            .collect();
+        let here = here
+            .and_then(|p| self.repo_budget_in(p, self.claude_installs(), Pass::Full(Some(&known))));
+        let report = Report {
             installs,
             garbage: self.garbage(),
             cleaned_today: self.cleaned_today(),
@@ -219,21 +231,21 @@ impl Engine {
             auto_switch_off_confirmed: self.store.settings().auto_switch_off_confirmed,
             clean_errors: self.store.last_clean_errors(),
             restorable: self.graveyard().list(),
-            repo_budgets: self.over_budget_repos(),
-        }
+            repo_budgets: self.over_budget_repos(&known),
+        };
+        (report, here)
     }
 
     /// Repositories seen in recent transcripts that have a budget file and are
     /// over it. The budget file is read first: most repos have none, and only
-    /// those that do get their transcripts measured.
-    fn over_budget_repos(&self) -> Vec<RepoBudgetLine> {
+    /// those that do get their transcripts measured. `known`: the machine
+    /// sources already sized, by installation id.
+    fn over_budget_repos(&self, known: &HashMap<String, Vec<Source>>) -> Vec<RepoBudgetLine> {
         let now = std::time::SystemTime::now();
         let mut roots: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         let mut repos: Vec<PathBuf> = Vec::new();
-        for (_, inst) in self.installs() {
-            if inst.agent != AgentKind::Claude {
-                continue;
-            }
+        let claude = self.claude_installs();
+        for (_, inst) in &claude {
             for cwd in measure::recent_cwds(&inst.config_dir, now, 30) {
                 let root = roots
                     .entry(cwd.clone())
@@ -251,7 +263,8 @@ impl Engine {
             let budget::BudgetFile::Budget(limit) = budget::read_budget(&repo) else {
                 continue;
             };
-            let Some(rb) = self.repo_budget(&repo) else {
+            let Some(rb) = self.repo_budget_in(&repo, claude.clone(), Pass::Full(Some(known)))
+            else {
                 continue;
             };
             for i in rb.installs.iter().filter(|i| i.over) {
@@ -1034,6 +1047,62 @@ mod tests {
         let a = r.installs.iter().find(|i| i.label.ends_with("-a")).unwrap();
         let b = r.installs.iter().find(|i| i.label.ends_with("-b")).unwrap();
         assert_eq!(a.repo_part, b.repo_part + db.tokens);
+    }
+
+    /// Delegates to Claude Code, counting how often the sources are sized.
+    struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Agent for Counting {
+        fn discover(&self, home: &Path, env: &HashMap<String, String>) -> Vec<Installation> {
+            ClaudeAgent.discover(home, env)
+        }
+        fn measured(&self, inst: &Installation) -> Vec<crate::model::Measurement> {
+            ClaudeAgent.measured(inst)
+        }
+        fn sources(&self, inst: &Installation, store: &Store) -> Vec<Source> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ClaudeAgent.sources(inst, store)
+        }
+        fn set_enabled(&self, i: &Installation, s: &Store, id: &str, on: bool) -> Result<()> {
+            ClaudeAgent.set_enabled(i, s, id, on)
+        }
+    }
+
+    #[test]
+    fn scan_sizes_each_installation_once() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let cfg = home.join(".claude");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(4000)).unwrap();
+        let mut repos = Vec::new();
+        for (name, b) in [("over", 5000), ("under", 20000), ("third", 1000)] {
+            let repo = d.path().join(name);
+            fs::create_dir_all(repo.join(".git")).unwrap();
+            fs::write(
+                repo.join(".agent-gc.toml"),
+                format!("[budget]\nmax_start_tokens = {b}\n"),
+            )
+            .unwrap();
+            let proj = cfg
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo));
+            fs::create_dir_all(&proj).unwrap();
+            let user = serde_json::json!({"type":"user","cwd":repo});
+            let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+                "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+                "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+            fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+            repos.push(repo);
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut e = engine(&home);
+        e.agents = vec![Box::new(Counting(count.clone()))];
+        let (r, here) = e.scan_here(Some(&repos[1]));
+        assert_eq!(r.repo_budgets.len(), 2, "{:?}", r.repo_budgets);
+        let here = here.unwrap();
+        assert_eq!(here.repo, repos[1]);
+        assert_eq!(here.installs[0].measured, Some(9000));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

@@ -48,11 +48,19 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&engine),
         None | Some("scan") => {
-            let report = engine.scan();
             if has("--json") {
+                let report = engine.scan();
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
+            // The repo budget of the current directory is sized together
+            // with the scan, never a second time.
+            let here = std::env::current_dir()
+                .ok()
+                .and_then(|d| agent_gc_core::budget::repo_root(&d));
+            let file = here.as_deref().map(agent_gc_core::budget::read_budget);
+            let budgeted = matches!(file, Some(agent_gc_core::budget::BudgetFile::Budget(_)));
+            let (report, here_budget) = engine.scan_here(here.as_deref().filter(|_| budgeted));
             for inst in &report.installs {
                 let cost = inst
                     .headline
@@ -75,7 +83,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 println!();
             }
-            print_repo_budget_lines(&engine);
+            print_repo_budget_lines(file.as_ref(), here_budget.as_ref());
             print_garbage(&report.garbage);
             if let Some(line) = switch_off_consent_line(&report) {
                 println!("{line}");
@@ -413,21 +421,19 @@ fn garbage_line(g: &GarbageItem) -> String {
 
 /// The scan's repo-budget lines: nothing unless the current directory is in a
 /// repository with a budget file (a missing file costs one file read).
-fn print_repo_budget_lines(engine: &Engine) {
-    use agent_gc_core::budget::{budget_line, read_budget, repo_root, BudgetFile};
-    let Some(repo) = std::env::current_dir().ok().and_then(|d| repo_root(&d)) else {
-        return;
-    };
-    match read_budget(&repo) {
-        BudgetFile::Missing => {}
-        BudgetFile::Bad(why) => println!("repo budget file unreadable: {why}"),
-        BudgetFile::Budget(limit) => {
-            if let Some(rb) = engine.repo_budget(&repo) {
-                for line in rb.installs.iter().filter_map(|i| budget_line(i, limit)) {
-                    println!("{line}");
-                }
+fn print_repo_budget_lines(
+    file: Option<&agent_gc_core::budget::BudgetFile>,
+    rb: Option<&agent_gc_core::budget::RepoBudget>,
+) {
+    use agent_gc_core::budget::{budget_line, BudgetFile};
+    match (file, rb) {
+        (Some(BudgetFile::Bad(why)), _) => println!("repo budget file unreadable: {why}"),
+        (Some(BudgetFile::Budget(limit)), Some(rb)) => {
+            for line in rb.installs.iter().filter_map(|i| budget_line(i, *limit)) {
+                println!("{line}");
             }
         }
+        _ => {}
     }
 }
 
