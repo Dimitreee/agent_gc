@@ -392,7 +392,7 @@ impl Graveyard {
                     .into_iter()
                     .find(|p| p.pid == pid && p.start_time == start);
                 // Resumed by someone, or gone: not ours to end any more.
-                if same.is_some_and(|p| p.stopped) {
+                if same.is_some_and(|p| p.stopped || is_stopped(pid)) {
                     end(procs, pid, start);
                 }
             }
@@ -407,6 +407,19 @@ impl Graveyard {
         }
         self.drop_entry(&e.id)
     }
+}
+
+/// Whether `ps` shows the process as stopped (state T). A second opinion
+/// for systems where the process table does not report the state.
+pub fn is_stopped(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim_start()
+                .starts_with('T')
+        })
 }
 
 /// SIGTERM, wake it so it can handle the signal, then SIGKILL after 5 s.
@@ -567,11 +580,20 @@ mod tests {
     }
 
     fn stopped(pid: u32) -> bool {
-        SystemProcesses
-            .list()
-            .into_iter()
-            .find(|p| p.pid == pid)
-            .is_some_and(|p| p.stopped)
+        is_stopped(pid)
+    }
+
+    /// Wait for the child at most 10 s; never hang the test run.
+    fn wait_bounded(child: &mut std::process::Child) -> std::process::ExitStatus {
+        for _ in 0..100 {
+            if let Some(s) = child.try_wait().unwrap() {
+                return s;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("child {} did not end in 10 s", child.id());
     }
 
     #[test]
@@ -589,7 +611,7 @@ mod tests {
         assert!(!stopped(child.id()));
         assert!(child.try_wait().unwrap().is_none(), "still running");
         child.kill().unwrap();
-        child.wait().unwrap();
+        wait_bounded(&mut child);
     }
 
     #[test]
@@ -603,7 +625,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let done = g.expire(e.expires, false, None, &SystemProcesses);
         assert_eq!(done.len(), 1);
-        let status = child.wait().unwrap();
+        let status = wait_bounded(&mut child);
         assert!(!status.success());
         assert!(g.list().is_empty());
     }
@@ -623,7 +645,7 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none(), "was killed");
         assert!(g.list().is_empty(), "entry is dropped");
         child.kill().unwrap();
-        child.wait().unwrap();
+        wait_bounded(&mut child);
     }
 
     #[test]
@@ -717,7 +739,7 @@ mod tests {
             "a spared process is never ended"
         );
         child.kill().unwrap();
-        child.wait().unwrap();
+        wait_bounded(&mut child);
         // Once it is gone, the record goes too.
         g.expire(e.expires, false, None, &SystemProcesses);
         assert!(!g.held().contains(&e.original));
