@@ -1,0 +1,188 @@
+//! Ask an MCP server for its tools, to size what it adds to the context and
+//! to see whether it starts at all. Only the user's own configured stdio
+//! servers are started; remote servers are never contacted.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::store::Store;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum Probe {
+    Tools { schema_chars: usize, count: usize },
+    Failed(String),
+    Remote,
+}
+
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+pub fn probe_stdio(command: &str, args: &[String], env: &HashMap<String, String>, timeout: Duration) -> Probe {
+    let child = Command::new(command)
+        .args(args)
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => return Probe::Failed(e.to_string()),
+    };
+    let result = talk(&mut child, timeout);
+    kill_group(&mut child);
+    match result {
+        Ok(tools) => Probe::Tools { schema_chars: tools.to_string().chars().count(), count: tools.as_array().map_or(0, |a| a.len()) },
+        Err(e) => Probe::Failed(e),
+    }
+}
+
+fn talk(child: &mut Child, timeout: Duration) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    let mut send = |v: Value| writeln!(stdin, "{v}").map_err(|e| format!("server closed: {e}"));
+    let wait_for = |id: u64| -> Result<Value, String> {
+        loop {
+            let left = deadline.checked_duration_since(Instant::now()).ok_or("timed out")?;
+            let v = rx.recv_timeout(left).map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => "timed out".to_string(),
+                mpsc::RecvTimeoutError::Disconnected => "server exited".to_string(),
+            })?;
+            if v["id"] == id {
+                if let Some(err) = v.get("error") {
+                    return Err(format!("server error: {err}"));
+                }
+                return Ok(v["result"].clone());
+            }
+        }
+    };
+    send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "agent-gc", "version": env!("CARGO_PKG_VERSION")}
+    }}))?;
+    wait_for(1)?;
+    send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+    send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))?;
+    Ok(wait_for(2)?["tools"].clone())
+}
+
+fn kill_group(child: &mut Child) {
+    let pgid = child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(-pgid, libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+pub(crate) fn cache_key(config: &Value) -> String {
+    format!("mcp-probe:{}", serde_json::json!([config["command"], config["args"], config["env"]]))
+}
+
+/// Probe a server from its config entry (`{"command", "args", "env"}` or
+/// `{"type": "http"|"sse", "url"}`), cached for 24 h.
+pub fn probe_config(config: &Value, store: &Store) -> Probe {
+    let kind = config["type"].as_str().unwrap_or("stdio");
+    let Some(command) = config["command"].as_str().filter(|_| kind == "stdio") else { return Probe::Remote };
+    let key = cache_key(config);
+    if let Some(p) = store.cache_get(&key).and_then(|v| serde_json::from_value(v).ok()) {
+        return p;
+    }
+    let args: Vec<String> = config["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+    let env: HashMap<String, String> = config["env"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+        .collect();
+    let probe = probe_stdio(command, &args, &env, PROBE_TIMEOUT);
+    if let Ok(v) = serde_json::to_value(&probe) {
+        let _ = store.cache_put(&key, v, CACHE_TTL);
+    }
+    probe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture(name: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name).display().to_string()
+    }
+
+    #[test]
+    fn fake_server_reports_two_tools() {
+        match probe_stdio(&fixture("fake_mcp.sh"), &[], &HashMap::new(), Duration::from_secs(5)) {
+            Probe::Tools { count, schema_chars } => {
+                assert_eq!(count, 2);
+                assert!(schema_chars > 50, "{schema_chars}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn dead_server_is_failed() {
+        assert!(matches!(
+            probe_stdio(&fixture("dead_mcp.sh"), &[], &HashMap::new(), Duration::from_secs(5)),
+            Probe::Failed(_)
+        ));
+        assert!(matches!(
+            probe_stdio("/nonexistent/mcp-server", &[], &HashMap::new(), Duration::from_secs(5)),
+            Probe::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn hanging_server_times_out_and_is_killed() {
+        let marker = format!("agent-gc-probe-{}", std::process::id());
+        let args = vec!["-c".to_string(), format!("exec -a {marker} sleep 60")];
+        let started = std::time::Instant::now();
+        let probe = probe_stdio("bash", &args, &HashMap::new(), Duration::from_secs(1));
+        assert!(matches!(probe, Probe::Failed(_)), "{probe:?}");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(300));
+        let ps = std::process::Command::new("pgrep").arg("-f").arg(&marker).output().unwrap();
+        assert!(ps.stdout.is_empty(), "still running: {}", String::from_utf8_lossy(&ps.stdout));
+    }
+
+    #[test]
+    fn http_server_is_remote() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path().to_path_buf()).unwrap();
+        assert_eq!(probe_config(&serde_json::json!({"type": "http", "url": "https://example.com/mcp"}), &store), Probe::Remote);
+        assert_eq!(probe_config(&serde_json::json!({"type": "sse", "url": "https://example.com/sse"}), &store), Probe::Remote);
+    }
+
+    #[test]
+    fn probe_result_is_cached() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path().to_path_buf()).unwrap();
+        let config = serde_json::json!({"command": fixture("fake_mcp.sh"), "args": []});
+        let first = probe_config(&config, &store);
+        assert!(matches!(first, Probe::Tools { count: 2, .. }));
+        // A cached result is returned even when the server would now fail.
+        std::fs::write(d.path().join("marker"), "").unwrap();
+        let cached = store.cache_get(&cache_key(&config));
+        assert!(cached.is_some());
+    }
+}

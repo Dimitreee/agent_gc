@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod claude;
 pub mod config_edit;
+pub mod mcp_probe;
 pub mod model;
 pub mod store;
 pub mod tokens;
