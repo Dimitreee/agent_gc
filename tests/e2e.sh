@@ -9,7 +9,7 @@ rm -rf "$ROOT"; mkdir -p "$ROOT"
 export HOME=$ROOT/home AGENT_GC_DATA_DIR=$ROOT/data CLAUDE_CODE_TMPDIR=$ROOT/home/tmp
 unset CLAUDE_CONFIG_DIR
 mkdir -p "$HOME" "$AGENT_GC_DATA_DIR"
-PASS=0 FAIL=0
+PASS=0 FAIL=0 SKIP=0
 ok() { echo "  PASS $1"; PASS=$((PASS+1)); }
 bad() { echo "  FAIL $1"; FAIL=$((FAIL+1)); }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
@@ -144,7 +144,13 @@ echo "== automatic switch-off of unused context sources"
 # needs a machine without a real one (the fake agents above are gone by now).
 REAL_AGENTS=$(ps -axo command= | awk -v r="$ROOT" 'index($0, r) == 0 { n = split($1, a, "/"); if (a[n] == "claude" || a[n] == "codex") c++ } END { print c + 0 }')
 if [ "$REAL_AGENTS" -gt 0 ]; then
-  echo "  SKIP $REAL_AGENTS real agent(s) are running: nothing is switched off while one runs"
+  # CI machines have no real agent: a skip there would hide a broken scenario.
+  if [ -n "${CI:-}" ]; then
+    bad "automatic switch-off scenario skipped in CI ($REAL_AGENTS real agent(s) running)"
+  else
+    echo "  SKIP $REAL_AGENTS real agent(s) are running: nothing is switched off while one runs"
+    SKIP=$((SKIP+1))
+  fi
 else
 # A second, separate home: one used skill, two unused ones (first seen 60 days
 # ago), automatic mode confirmed, an agent that exits.
@@ -191,7 +197,8 @@ RID=$("$BIN" restore | awk '/idle1/ {print $1}' | head -1)
 "$BIN" restore "$RID" >/dev/null
 check "restore switches it back on" '[ "$(src_on skill:idle1)" = True ]'
 old_pass
-check "a restored source is not taken by the next old collection" '[ "$(src_on skill:idle1)" = True ] && [ "$(src_on skill:used)" = True ]'
+# idle2 still off proves this collection ran (it did not just skip everything).
+check "a restored source is not taken by the next old collection" '[ "$(src_on skill:idle1)" = True ] && [ "$(src_on skill:used)" = True ] && [ "$(src_on skill:idle2)" = False ]'
 kill "$D3" 2>/dev/null; wait "$D3" 2>/dev/null
 export HOME=$HOME_BAK AGENT_GC_DATA_DIR=$DATA_BAK
 C=$HOME/.claude
@@ -228,5 +235,5 @@ check "TUI asks before switching off unused" 'grep -qE "Switch off [0-9]+ unused
 check "TUI quits cleanly" '! pgrep -f "$BIN$" >/dev/null'
 
 echo
-echo "passed $PASS, failed $FAIL"
+echo "passed $PASS, failed $FAIL, skipped $SKIP"
 [ "$FAIL" -eq 0 ]
