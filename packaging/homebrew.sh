@@ -54,7 +54,7 @@ cask "agent-gc-app" do
   desc "Menu bar app that trims what coding agents load before you type"
   homepage "$repo"
 
-  depends_on macos: ">= :big_sur"
+  depends_on macos: :big_sur
 
   app "Agent GC.app"
 

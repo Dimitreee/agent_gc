@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type JournalEntry, type Report } from "./lib/api";
-  import { firstOf, formatBytes, formatTokens, formatUntil } from "./lib/format";
+  import { firstOf, formatBytes, formatTokens, formatUntil, idleSources } from "./lib/format";
   import { pickLanguage, t } from "./lib/i18n";
   import SourceRow from "./components/SourceRow.svelte";
 
@@ -14,11 +14,14 @@
   let toggled = $state(false);
   let expanded = $state(false);
   let showGarbage = $state(false);
+  let askingOff = $state(false);
   let journal = $state<JournalEntry[] | null>(null);
   let error = $state<string | null>(null);
 
   const install = $derived(report?.installs.find((i) => i.install.id === selected) ?? report?.installs[0] ?? null);
   const sources = $derived(install?.sources ?? []);
+  const idleList = $derived(idleSources(sources));
+  const idleTokens = $derived(idleList.reduce((n, s) => n + s.tokens, 0));
   const visible = $derived(expanded ? sources : sources.slice(0, FIRST));
   const idle = $derived(report?.garbage.filter((g) => g.kind === "IdleSession") ?? []);
   const auto = $derived(report?.garbage.filter((g) => g.auto) ?? []);
@@ -42,6 +45,14 @@
     if (!install) return;
     toggled = true;
     run(() => api.setEnabled(install.install.id, sourceId, on));
+  }
+
+  function switchOffUnused() {
+    if (!install) return;
+    const id = install.install.id;
+    askingOff = false;
+    toggled = true;
+    run(() => api.switchOffUnused(id));
   }
 
   function end(id: string) {
@@ -71,7 +82,7 @@
   {:else}
     <header>
       {#if report && report.installs.length > 1}
-        <select bind:value={selected} onchange={() => (expanded = false)}>
+        <select bind:value={selected} onchange={() => { expanded = false; askingOff = false; }}>
           {#each report.installs as i}<option value={i.install.id}>{i.install.agent} · {i.install.label}</option>{/each}
         </select>
       {:else}
@@ -101,6 +112,13 @@
         {/each}
         {#if sources.length > FIRST}
           <button class="link" onclick={() => (expanded = !expanded)}>{expanded ? t(lang, "less") : t(lang, "more", { n: sources.length - FIRST })}</button>
+        {/if}
+        {#if idleList.length}
+          {#if askingOff}
+            <div class="ask"><p class="small">{t(lang, "offUnusedAsk", { n: idleList.length })}</p><button class="primary" disabled={busy} onclick={switchOffUnused}>{t(lang, "yes")}</button> <button class="link" onclick={() => (askingOff = false)}>{t(lang, "cancel")}</button></div>
+          {:else}
+            <button class="link" disabled={busy} onclick={() => (askingOff = true)}>{t(lang, "offUnused", { n: idleList.length, tokens: formatTokens(idleTokens) })}</button>
+          {/if}
         {/if}
         {#if toggled}<p class="muted small">{t(lang, "takesEffect")}</p>{/if}
       </section>

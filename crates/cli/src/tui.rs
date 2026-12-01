@@ -32,6 +32,11 @@ pub enum Action {
     Auto {
         on: bool,
     },
+    /// Switch off every unused source of one installation.
+    SwitchOff {
+        install_id: String,
+        source_ids: Vec<String>,
+    },
 }
 
 pub struct Screen {
@@ -45,6 +50,8 @@ pub struct Screen {
     pub auto: bool,
     /// Waiting for y/n before switching auto mode on.
     pub asking_auto: bool,
+    /// Waiting for y/n before switching off every unused source.
+    pub asking_off: bool,
 }
 
 impl Screen {
@@ -57,7 +64,13 @@ impl Screen {
             status: String::new(),
             auto: false,
             asking_auto: false,
+            asking_off: false,
         }
+    }
+
+    /// Sources of the shown installation that `o` would switch off.
+    pub fn idle(&self) -> Vec<&Source> {
+        self.sources().iter().filter(|s| s.idle()).collect()
     }
 
     pub fn sources(&self) -> &[Source] {
@@ -77,6 +90,26 @@ impl Screen {
                 }
                 _ => {
                     self.status = "Auto mode stays off".into();
+                    Action::None
+                }
+            };
+        }
+        if self.asking_off {
+            self.asking_off = false;
+            let install_id = self
+                .report
+                .installs
+                .get(self.install)
+                .map(|i| i.install.id.clone());
+            return match (key.code, install_id) {
+                (KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter, Some(install_id)) => {
+                    Action::SwitchOff {
+                        install_id,
+                        source_ids: self.idle().iter().map(|s| s.id.clone()).collect(),
+                    }
+                }
+                _ => {
+                    self.status = "Nothing switched off".into();
                     Action::None
                 }
             };
@@ -141,6 +174,14 @@ impl Screen {
                 self.asking_auto = true;
                 Action::None
             }
+            KeyCode::Char('o') => {
+                if self.idle().is_empty() {
+                    self.status = "Nothing unused to switch off".into();
+                } else {
+                    self.asking_off = true;
+                }
+                Action::None
+            }
             KeyCode::Char('u') => match self.report.restorable.first() {
                 Some(e) => Action::Restore { id: e.id.clone() },
                 None => {
@@ -174,7 +215,7 @@ pub fn draw(f: &mut Frame, s: &Screen) {
     let [head, list, foot] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(3),
-        Constraint::Length(3),
+        Constraint::Length(4),
     ])
     .areas(f.area());
     let dim = Style::new().add_modifier(Modifier::DIM);
@@ -268,7 +309,17 @@ pub fn draw(f: &mut Frame, s: &Screen) {
     let auto: Vec<_> = s.report.garbage.iter().filter(|g| g.auto).collect();
     let auto_bytes: u64 = auto.iter().map(|g| g.bytes).sum();
     let c = &s.report.cleaned_today;
-    let line1 = if s.asking_auto {
+    let line1 = if s.asking_off {
+        let idle = s.idle();
+        Line::styled(
+            format!(
+                "Switch off {} unused (≈{})? y/n",
+                idle.len(),
+                crate::tokens(idle.iter().map(|x| x.tokens).sum())
+            ),
+            Style::new().fg(Color::Yellow),
+        )
+    } else if s.asking_auto {
         Line::styled(
             "Clean in the background from now on, at login too? y/n",
             Style::new().fg(Color::Yellow),
@@ -304,14 +355,18 @@ pub fn draw(f: &mut Frame, s: &Screen) {
     } else {
         Line::styled("Nothing to clean today", dim)
     };
-    let help = Line::styled(
+    let help = Line::styled("↑↓ space on/off  o unused off  tab install", dim);
+    let help2 = Line::styled(
         format!(
-            "↑↓ space on/off  tab install  c clean  u undo  a auto:{}  r  q quit",
+            "c clean  u undo  a auto:{}  r rescan  q quit",
             if s.auto { "on" } else { "off" }
         ),
         dim,
     );
-    f.render_widget(Paragraph::new(vec![Line::raw(""), line1, help]), foot);
+    f.render_widget(
+        Paragraph::new(vec![Line::raw(""), line1, help, help2]),
+        foot,
+    );
 }
 
 fn restorable(s: &Screen) -> String {
@@ -399,6 +454,26 @@ pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
                             s.errors[0]
                         ),
                         Err(e) => format!("Cleaning failed: {e:#}"),
+                    };
+                    screen.replace(engine.scan());
+                    screen.status = msg;
+                }
+                Action::SwitchOff {
+                    install_id,
+                    source_ids,
+                } => {
+                    busy(&mut screen, "Saving…", &mut terminal)?;
+                    let r = engine.switch_off(&install_id, &source_ids);
+                    let msg = match r.errors.first() {
+                        None => format!(
+                            "Switched off {}; space turns any back on — takes effect in new sessions",
+                            r.done.len()
+                        ),
+                        Some(e) => format!(
+                            "Switched off {}; could not {}: {e}",
+                            r.done.len(),
+                            r.errors.len()
+                        ),
                     };
                     screen.replace(engine.scan());
                     screen.status = msg;
@@ -632,6 +707,7 @@ mod tests {
             "Can clean 6.7 MB, 1 items",
             "q quit",
             "tab install",
+            "o unused off",
         ] {
             assert!(text.contains(want), "missing {want:?} in\n{text}");
         }
@@ -687,6 +763,34 @@ mod tests {
         assert_eq!(
             s.on_key(key(KeyCode::Char('a'))),
             Action::Auto { on: false }
+        );
+    }
+
+    #[test]
+    fn o_switches_off_every_unused_source_after_asking() {
+        let mut s = Screen::new(report(true));
+        assert_eq!(s.on_key(key(KeyCode::Char('o'))), Action::None);
+        assert_eq!(s.status, "Nothing unused to switch off");
+        let unused = vec![Flag::Unused { days: 30 }];
+        s.report.installs[0].sources[0].flags = unused.clone(); // meshy, on
+        s.report.installs[0].sources[1].flags = unused.clone(); // ccg, already off
+        s.report.installs[0].sources[2].flags = unused; // fixed row
+        s.status.clear();
+        assert_eq!(s.on_key(key(KeyCode::Char('o'))), Action::None);
+        assert!(
+            screen_text(&s).contains("Switch off 1 unused (≈14k)? y/n"),
+            "{}",
+            screen_text(&s)
+        );
+        assert_eq!(s.on_key(key(KeyCode::Char('n'))), Action::None);
+        assert_eq!(s.status, "Nothing switched off");
+        s.on_key(key(KeyCode::Char('o')));
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('y'))),
+            Action::SwitchOff {
+                install_id: "claude:~/.claude-personal".into(),
+                source_ids: vec!["meshy".into()],
+            }
         );
     }
 

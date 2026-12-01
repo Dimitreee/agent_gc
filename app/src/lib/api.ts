@@ -31,6 +31,7 @@ export const api = {
   report: () => invoke<Report>("get_report"),
   rescan: () => invoke<Report>("rescan"),
   setEnabled: (installId: string, sourceId: string, on: boolean) => invoke<Report>("set_enabled", { installId, sourceId, on }),
+  switchOffUnused: (installId: string) => invoke<Report>("switch_off_unused", { installId }),
   confirmAutoClean: () => invoke<Report>("confirm_auto_clean"),
   terminate: (pid: number, startTime: number) => invoke<Report>("terminate_session", { pid, startTime }),
   restore: (id: string) => invoke<Report>("restore", { id }),

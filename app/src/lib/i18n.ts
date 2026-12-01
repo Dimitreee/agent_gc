@@ -30,6 +30,10 @@ const en = {
   until: "until {t}",
   andMore: "and {n} more",
   heldBack: "{bytes} still on disk until then",
+  offUnused: "Switch off unused: {n}, ≈{tokens}",
+  offUnusedAsk: "Switch off {n} sources not used in 30 days? Each can be switched back on.",
+  yes: "Switch off",
+  cancel: "Cancel",
 };
 
 const ru: typeof en = {
@@ -60,6 +64,10 @@ const ru: typeof en = {
   until: "до {t}",
   andMore: "и ещё {n}",
   heldBack: "{bytes} пока ещё на диске",
+  offUnused: "Выключить неиспользуемое: {n}, ≈{tokens}",
+  offUnusedAsk: "Выключить {n} источников, не вызывавшихся 30 дней? Любой можно включить обратно.",
+  yes: "Выключить",
+  cancel: "Отмена",
 };
 
 export const dict = { en, ru };

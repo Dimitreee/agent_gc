@@ -50,6 +50,16 @@ pub struct Source {
     pub flags: Vec<Flag>,
 }
 
+impl Source {
+    /// Switched on, switchable, and not used in the last 30 days: what
+    /// "switch off unused" takes.
+    pub fn idle(&self) -> bool {
+        self.enabled
+            && self.toggleable
+            && self.flags.iter().any(|f| matches!(f, Flag::Unused { .. }))
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Measurement {
     pub session_id: String,

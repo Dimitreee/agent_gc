@@ -9,7 +9,9 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off";
+
+use anyhow::Context as _;
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -141,6 +143,37 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 "off" => false,
                 _ => anyhow::bail!(USAGE),
             };
+            if source == "unused" {
+                anyhow::ensure!(!on, "only `unused off`: switch sources back on one by one");
+                let report = engine.scan();
+                let inst = report
+                    .installs
+                    .iter()
+                    .find(|i| i.install.id == *install)
+                    .with_context(|| format!("no installation {install}"))?;
+                let ids: Vec<String> = inst
+                    .sources
+                    .iter()
+                    .filter(|s| s.idle())
+                    .map(|s| s.id.clone())
+                    .collect();
+                let r = engine.switch_off(install, &ids);
+                for id in &r.done {
+                    println!("off  {id}");
+                }
+                for e in &r.errors {
+                    eprintln!("could not switch off {e}");
+                }
+                println!(
+                    "{} switched off in {install}; takes effect in new sessions. Back on: agent-gc toggle {install} <source-id> on",
+                    r.done.len()
+                );
+                return if r.errors.is_empty() {
+                    Ok(())
+                } else {
+                    anyhow::bail!("{} could not be switched off", r.errors.len())
+                };
+            }
             engine.set_enabled(install, source, on)?;
             println!("{source} is {state} in {install}; takes effect in new sessions");
             Ok(())

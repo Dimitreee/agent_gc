@@ -1,3 +1,5 @@
+import type { Source } from "./api";
+
 export function formatTokens(t: number): string {
   return t >= 1000 ? `${Math.round(t / 1000)}k` : String(t);
 }
@@ -21,4 +23,9 @@ export function formatUntil(iso: string, now: Date, lang: string): string {
 /** The newest `n` entries, and how many more there are. */
 export function firstOf<T>(items: T[], n: number): { shown: T[]; rest: number } {
   return { shown: items.slice(0, n), rest: Math.max(0, items.length - n) };
+}
+
+/** Switched on, switchable and unused: what "switch off unused" takes. */
+export function idleSources(sources: Source[]): Source[] {
+  return sources.filter((s) => s.enabled && s.toggleable && s.flags.some((f) => f.type === "unused"));
 }
