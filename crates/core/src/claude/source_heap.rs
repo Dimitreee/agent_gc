@@ -422,6 +422,22 @@ mod tests {
     }
 
     #[test]
+    fn plugin_used_only_inside_a_subagent_is_not_dead() {
+        let f = fixture();
+        seen_days_ago(&f.inst, &f.store, "plugin:tiny@m", 60);
+        let id = oid(&f.inst, "plugin:tiny@m");
+        assert!(dead(&f, snap(vec![])).contains(&id));
+        let dir = f
+            .inst
+            .config_dir
+            .join("projects/-work-app/2d6eec29-5401-41dd-9768-b2cb6b20deb3/subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let call = serde_json::json!({"isSidechain": true, "agentId": "a1", "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "mcp__plugin_tiny_t__go", "input": {}}]}});
+        fs::write(dir.join("agent-a1.jsonl"), format!("{call}\n")).unwrap();
+        assert!(!dead(&f, snap(vec![])).contains(&id));
+    }
+
+    #[test]
     fn recently_installed_unused_plugin_is_alive() {
         let f = fixture();
         installed_days_ago(&f, "tiny@m", 60);

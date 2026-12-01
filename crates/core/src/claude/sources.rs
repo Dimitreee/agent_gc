@@ -661,8 +661,9 @@ fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
 /// Prefix marking a hook command among the used names.
 const HOOK_PREFIX: &str = "hook-command:";
 
-/// Skill names, slash commands, `mcp__<server>` prefixes and ran hook
-/// commands (prefixed `hook-command:`) seen in transcripts of the last
+/// Skill names, slash commands, subagent types, `mcp__<server>` prefixes and
+/// ran hook commands (prefixed `hook-command:`) seen in transcripts
+/// (subagents' included) of the last
 /// UNUSED_DAYS days, each with the newest transcript time that used it.
 /// Per-file results are cached by size and mtime.
 fn last_used(cfg: &Path, store: &Store) -> HashMap<String, SystemTime> {
@@ -674,7 +675,7 @@ fn last_used(cfg: &Path, store: &Store) -> HashMap<String, SystemTime> {
         .unwrap_or_default();
     let mut index = BTreeMap::new();
     let mut used: HashMap<String, SystemTime> = HashMap::new();
-    for path in measure::transcripts(cfg) {
+    for path in measure::usage_transcripts(cfg) {
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
@@ -684,9 +685,9 @@ fn last_used(cfg: &Path, store: &Store) -> HashMap<String, SystemTime> {
         if modified < cutoff {
             continue;
         }
-        // "v2": entries now include hook commands.
+        // "v3": entries now include subagent types.
         let stamp = format!(
-            "v2:{}:{}",
+            "v3:{}:{}",
             meta.len(),
             modified
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -739,6 +740,11 @@ fn names_in(lines: impl BufRead) -> Vec<String> {
                 let name = item["name"].as_str().unwrap_or_default();
                 if name == "Skill" {
                     if let Some(s) = item["input"]["skill"].as_str() {
+                        out.insert(s.to_string());
+                    }
+                } else if name == "Agent" || name == "Task" {
+                    // `<plugin>:<agent>` for a plugin's agent.
+                    if let Some(s) = item["input"]["subagent_type"].as_str() {
                         out.insert(s.to_string());
                     }
                 } else if let Some(rest) = name.strip_prefix("mcp__") {
@@ -1045,6 +1051,64 @@ mod tests {
         assert!(!ccg.flags.iter().any(|fl| matches!(fl, Flag::Unused { .. })));
         let age = age_days(ccg.last_used.expect("hook ran"));
         assert!((age - 2.0).abs() < 0.01, "age {age}");
+    }
+
+    /// A subagent transcript as Claude Code writes it:
+    /// `projects/<project>/<session>/subagents/agent-<id>.jsonl`.
+    fn subagent_transcript(cfg: &Path, session: &str, lines: &[Value]) {
+        let dir = cfg
+            .join("projects/-work-app")
+            .join(session)
+            .join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("agent-a13721bc326010c3b.jsonl"),
+            lines
+                .iter()
+                .map(|l| l.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn mcp_used_only_inside_a_subagent_is_used() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let call = serde_json::json!({"parentUuid": "p1", "isSidechain": true, "agentId": "a13721bc326010c3b", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "mcp__gopls__find", "input": {}, "caller": {"type": "direct"}}]}});
+        subagent_transcript(cfg, "2d6eec29-5401-41dd-9768-b2cb6b20deb3", &[call]);
+        let list = sources(&f.inst, &f.store);
+        let gopls = by_id(&list, "mcp:/work/app:gopls");
+        assert!(gopls.last_used.is_some(), "subagent call not seen");
+        assert!(!gopls
+            .flags
+            .iter()
+            .any(|fl| matches!(fl, Flag::Unused { .. })));
+    }
+
+    #[test]
+    fn plugin_agent_used_through_subagent_type_is_used() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        for tool in ["Agent", "Task"] {
+            let call = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": tool, "input": {"subagent_type": "tiny:helper", "prompt": "x"}}]}});
+            transcript(cfg, "s1.jsonl", &[call], 1);
+            let list = sources(&f.inst, &f.store);
+            assert!(
+                by_id(&list, "plugin:tiny@m").last_used.is_some(),
+                "{tool} subagent_type not counted"
+            );
+        }
+    }
+
+    #[test]
+    fn start_cost_list_stays_top_level() {
+        let f = build();
+        let call = serde_json::json!({"type": "assistant", "isSidechain": true, "sessionId": "s9", "timestamp": Utc::now().to_rfc3339(), "message": {"usage": {"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}});
+        subagent_transcript(&f.inst.config_dir, "s9", &[call]);
+        assert!(measure::transcripts(&f.inst.config_dir)
+            .iter()
+            .all(|p| !p.to_string_lossy().contains("subagents")));
     }
 
     #[test]

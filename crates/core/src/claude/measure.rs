@@ -160,6 +160,43 @@ pub fn transcripts(config_dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Every transcript that can show a source in use: the top-level session
+/// transcripts plus the subagent ones Claude Code writes beside them, in
+/// `<config>/projects/<project>/<session>/subagents/*.jsonl`. A subagent's
+/// tool calls appear only in its own file.
+pub fn usage_transcripts(config_dir: &Path) -> Vec<PathBuf> {
+    let jsonl = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+            .collect()
+    };
+    let mut out = Vec::new();
+    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
+        return out;
+    };
+    for project in projects.filter_map(|e| e.ok()) {
+        let Ok(entries) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.extension().is_some_and(|x| x == "jsonl") {
+                out.push(path);
+            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let subagents = path.join("subagents");
+                if subagents.is_dir() {
+                    out.extend(jsonl(&subagents));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn measure_dir(config_dir: &Path) -> Vec<Measurement> {
     transcripts(config_dir)
         .into_iter()
