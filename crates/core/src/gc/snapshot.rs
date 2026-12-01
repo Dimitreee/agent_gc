@@ -26,6 +26,10 @@ pub struct Snapshot {
     pub mcp_commands: Vec<String>,
     pub repos: Vec<PathBuf>,
     pub tmp_root: PathBuf,
+    /// Little free space: free disk now rather than quarantine.
+    pub disk_low: bool,
+    /// Originals already in the graveyard; never collected twice.
+    pub held: HashSet<String>,
 }
 
 impl Snapshot {
@@ -42,6 +46,8 @@ impl Snapshot {
             mcp_commands: vec![],
             repos: vec![],
             tmp_root: PathBuf::new(),
+            disk_low: false,
+            held: HashSet::new(),
         }
     }
 

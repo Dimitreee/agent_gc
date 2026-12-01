@@ -24,7 +24,7 @@ pub const TTL_TEMP: Duration = Duration::from_secs(86400);
 pub const TTL_FILES: Duration = Duration::from_secs(7 * 86400);
 pub const TTL_PROCESS: Duration = Duration::from_secs(3600);
 /// When disk space is low, files stay at most this long.
-pub const TTL_DISK_LOW: Duration = Duration::from_secs(86400);
+pub const TTL_DISK_LOW: Duration = Duration::from_secs(3600);
 /// The graveyard may hold at most this share of the free space.
 pub const MAX_SHARE_OF_FREE: f64 = 0.10;
 
@@ -38,12 +38,56 @@ pub struct Entry {
     pub bytes: u64,
     pub at: DateTime<Utc>,
     pub expires: DateTime<Utc>,
-    /// For a worktree: its repository, pruned once the entry expires.
+    /// Worktrees inside the payload, locked while it is here so that no
+    /// `git worktree prune` (ours or git gc's) drops their records.
     #[serde(default)]
-    pub repo: Option<PathBuf>,
+    pub locks: Vec<Lock>,
+    /// A process the user put back: never taken again while it runs.
+    #[serde(default)]
+    pub spared: bool,
     /// For a process: pid and start time.
     #[serde(default)]
     pub pid: Option<(u32, u64)>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Lock {
+    pub repo: PathBuf,
+    pub worktree: PathBuf,
+}
+
+const LOCK_REASON: &str = "agent-gc graveyard";
+
+fn unlock(locks: &[Lock]) {
+    for l in locks {
+        let _ = crate::worktrees::git(
+            &l.repo,
+            &["worktree", "unlock", &l.worktree.display().to_string()],
+        );
+    }
+}
+
+/// Lock every unlocked worktree of `repos` at or below `path`.
+fn lock_under(path: &Path, repos: &[PathBuf]) -> Vec<Lock> {
+    let base = crate::gc::canonical_lenient(path);
+    let mut out = Vec::new();
+    for repo in repos {
+        for w in crate::worktrees::list(repo) {
+            if w.main || w.locked || !w.path.starts_with(&base) {
+                continue;
+            }
+            let wt = w.path.display().to_string();
+            if crate::worktrees::git(repo, &["worktree", "lock", "--reason", LOCK_REASON, &wt])
+                .is_ok()
+            {
+                out.push(Lock {
+                    repo: repo.clone(),
+                    worktree: w.path,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -149,7 +193,7 @@ impl Graveyard {
         path: &Path,
         label: &str,
         ttl: Duration,
-        repo: Option<PathBuf>,
+        repos: &[PathBuf],
     ) -> Result<Entry, PutError> {
         fs::create_dir_all(&self.root).map_err(anyhow::Error::from)?;
         if !(self.same_device)(path, &self.root) {
@@ -164,18 +208,28 @@ impl Graveyard {
             bytes: size_of(path),
             at,
             expires: deadline(at, ttl),
-            repo,
+            locks: vec![],
+            spared: false,
             pid: None,
         };
+        let mut e = e;
+        e.locks = lock_under(path, repos);
         let dir = self.dir(&e.id);
-        fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
+        let undo = |e: &Entry| {
+            let _ = remove(&dir);
+            unlock(&e.locks);
+        };
+        if let Err(err) = fs::create_dir_all(&dir) {
+            undo(&e);
+            return Err(anyhow::Error::from(err).into());
+        }
         // The manifest first: a payload without one would be lost to restore.
         if let Err(err) = self.save(&e) {
-            let _ = remove(&dir);
+            undo(&e);
             return Err(err.into());
         }
         if let Err(err) = fs::rename(path, dir.join("payload")) {
-            let _ = remove(&dir);
+            undo(&e);
             if err.raw_os_error() == Some(libc::EXDEV) {
                 return Err(PutError::CrossDevice);
             }
@@ -205,7 +259,8 @@ impl Graveyard {
             bytes,
             at,
             expires: deadline(at, ttl),
-            repo: None,
+            locks: vec![],
+            spared: false,
             pid: Some((pid, start_time)),
         };
         fs::create_dir_all(self.dir(&e.id))?;
@@ -217,8 +272,18 @@ impl Graveyard {
         Ok(e)
     }
 
-    /// Newest first.
+    /// What can be put back, newest first.
     pub fn list(&self) -> Vec<Entry> {
+        self.all().into_iter().filter(|e| !e.spared).collect()
+    }
+
+    /// Originals of every entry, spared processes included: none of them
+    /// may be collected again.
+    pub fn held(&self) -> std::collections::HashSet<String> {
+        self.all().into_iter().map(|e| e.original).collect()
+    }
+
+    fn all(&self) -> Vec<Entry> {
         let mut out: Vec<Entry> = fs::read_dir(&self.root)
             .map(|it| {
                 it.filter_map(|d| d.ok())
@@ -232,7 +297,10 @@ impl Graveyard {
 
     /// Put it back where it was. Refuses when something else is there now.
     pub fn restore(&self, id: &str, procs: &dyn ProcessTable) -> Result<Entry> {
-        let e = self.load(id)?;
+        let mut e = self.load(id)?;
+        if e.spared {
+            bail!("no such entry: {id}");
+        }
         if let Some((pid, start)) = e.pid {
             let alive = procs
                 .list()
@@ -243,17 +311,21 @@ impl Graveyard {
                 bail!("process {pid} is no longer running");
             }
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
-        } else {
-            let original = Path::new(&e.original);
-            if exists(original) {
-                bail!("{} exists again; kept in the graveyard", original.display());
-            }
-            if let Some(parent) = original.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::rename(self.dir(id).join("payload"), original)
-                .with_context(|| format!("restoring {}", original.display()))?;
+            // Keep a record so the same process is not taken again.
+            e.spared = true;
+            self.save(&e)?;
+            return Ok(e);
         }
+        let original = Path::new(&e.original);
+        if exists(original) {
+            bail!("{} exists again; kept in the graveyard", original.display());
+        }
+        if let Some(parent) = original.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(self.dir(id).join("payload"), original)
+            .with_context(|| format!("restoring {}", original.display()))?;
+        unlock(&e.locks);
         self.drop_entry(id)?;
         Ok(e)
     }
@@ -268,7 +340,7 @@ impl Graveyard {
         free: Option<u64>,
         procs: &dyn ProcessTable,
     ) -> Vec<(Entry, Result<()>)> {
-        let mut entries = self.list();
+        let mut entries = self.all();
         entries.reverse(); // oldest first
         let mut held: u64 = entries
             .iter()
@@ -278,6 +350,19 @@ impl Graveyard {
         let cap = free.map(|f| (f as f64 * MAX_SHARE_OF_FREE) as u64);
         let mut out = Vec::new();
         for e in entries {
+            if e.spared {
+                // Dropped once the process it protects is gone.
+                let (pid, start) = e.pid.unwrap_or_default();
+                if !procs
+                    .list()
+                    .iter()
+                    .any(|p| p.pid == pid && p.start_time == start)
+                {
+                    let id = e.id.clone();
+                    out.push((e, self.drop_entry(&id)));
+                }
+                continue;
+            }
             let file = e.pid.is_none();
             let due = e.expires <= now
                 || (file && disk_low && deadline(e.at, TTL_DISK_LOW) <= now)
@@ -308,8 +393,10 @@ impl Graveyard {
             }
             None => {
                 remove(&self.dir(&e.id).join("payload"))?;
-                if let Some(repo) = &e.repo {
-                    crate::worktrees::git(repo, &["worktree", "prune"])?;
+                // Best effort: the repository may be gone by now.
+                unlock(&e.locks);
+                for l in &e.locks {
+                    let _ = crate::worktrees::git(&l.repo, &["worktree", "prune"]);
                 }
             }
         }
@@ -366,7 +453,7 @@ mod tests {
         let dir = d.path().join("session");
         file(&dir, "a/out.txt", "hello");
         let e = g
-            .put_path(GarbageKind::TmpDir, &dir, "temp", TTL_TEMP, None)
+            .put_path(GarbageKind::TmpDir, &dir, "temp", TTL_TEMP, &[])
             .unwrap();
         assert!(!dir.exists());
         assert_eq!(e.bytes, 5);
@@ -382,7 +469,7 @@ mod tests {
         let g = yard(d.path());
         let f = file(d.path(), "t.jsonl", "old");
         let e = g
-            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None)
+            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, &[])
             .unwrap();
         fs::write(&f, "new").unwrap();
         assert!(g.restore(&e.id, &SystemProcesses).is_err());
@@ -396,7 +483,7 @@ mod tests {
         let g = yard(d.path());
         let f = file(d.path(), "t.jsonl", "x");
         let g = Graveyard::cross_device(g.root.clone());
-        let r = g.put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None);
+        let r = g.put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, &[]);
         assert!(matches!(r, Err(PutError::CrossDevice)));
         assert!(f.exists(), "nothing is moved");
         assert!(g.list().is_empty());
@@ -408,7 +495,7 @@ mod tests {
         let g = yard(d.path());
         let f = file(d.path(), "t.jsonl", "x");
         let e = g
-            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None)
+            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, &[])
             .unwrap();
         let none = g.expire(Utc::now(), false, None, &SystemProcesses);
         assert!(none.is_empty());
@@ -425,9 +512,9 @@ mod tests {
         let g = yard(d.path());
         let f = file(d.path(), "t.jsonl", "x");
         let e = g
-            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None)
+            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, &[])
             .unwrap();
-        let later = e.at + chrono::Duration::days(1);
+        let later = e.at + chrono::Duration::hours(1);
         assert!(g.expire(later, false, None, &SystemProcesses).is_empty());
         assert_eq!(g.expire(later, true, None, &SystemProcesses).len(), 1);
     }
@@ -442,7 +529,7 @@ mod tests {
                 &file(d.path(), "a", &"x".repeat(60)),
                 "a",
                 TTL_FILES,
-                None,
+                &[],
             )
             .unwrap();
         let b = g
@@ -451,7 +538,7 @@ mod tests {
                 &file(d.path(), "b", &"x".repeat(60)),
                 "b",
                 TTL_FILES,
-                None,
+                &[],
             )
             .unwrap();
         // 1000 bytes free: the graveyard may hold 100; it holds 120.
@@ -535,6 +622,103 @@ mod tests {
     }
 
     #[test]
+    fn quarantined_worktree_survives_prune_and_restores() {
+        use crate::worktrees::tests::{age_worktree, repo};
+        use crate::worktrees::{git, list};
+        let (d, repo, wt) = repo();
+        age_worktree(&wt, 4);
+        let g = yard(d.path());
+        let e = g
+            .put_path(
+                GarbageKind::Worktree,
+                &wt,
+                "wt",
+                TTL_FILES,
+                std::slice::from_ref(&repo),
+            )
+            .unwrap();
+        // Anyone (a later collection, git gc) prunes while it is quarantined.
+        git(&repo, &["worktree", "prune"]).unwrap();
+        g.restore(&e.id, &SystemProcesses).unwrap();
+        assert!(
+            git(&wt, &["status", "--porcelain"]).is_ok(),
+            "restored worktree is broken"
+        );
+        assert!(list(&repo).iter().all(|w| !w.prunable && !w.locked));
+    }
+
+    #[test]
+    fn worktrees_inside_a_quarantined_dir_are_kept_whole() {
+        use crate::worktrees::tests::{repo, run};
+        use crate::worktrees::{git, list};
+        let (d, repo, _) = repo();
+        let session = d.path().join("session");
+        let inner = session.join("scratchpad/wt2");
+        run(
+            &repo,
+            &["worktree", "add", "-q", "-b", "w2", inner.to_str().unwrap()],
+        );
+        let g = yard(d.path());
+        let e = g
+            .put_path(
+                GarbageKind::TmpDir,
+                &session,
+                "s",
+                TTL_TEMP,
+                std::slice::from_ref(&repo),
+            )
+            .unwrap();
+        git(&repo, &["worktree", "prune"]).unwrap();
+        g.restore(&e.id, &SystemProcesses).unwrap();
+        assert!(git(&inner, &["status", "--porcelain"]).is_ok());
+        assert!(list(&repo).iter().all(|w| !w.locked));
+    }
+
+    #[test]
+    fn worktree_entry_of_a_deleted_repo_still_expires() {
+        use crate::worktrees::tests::{age_worktree, repo};
+        let (d, repo, wt) = repo();
+        age_worktree(&wt, 4);
+        let g = yard(d.path());
+        let e = g
+            .put_path(
+                GarbageKind::Worktree,
+                &wt,
+                "wt",
+                TTL_FILES,
+                std::slice::from_ref(&repo),
+            )
+            .unwrap();
+        fs::remove_dir_all(&repo).unwrap();
+        let done = g.expire(e.expires, false, None, &SystemProcesses);
+        assert!(done[0].1.is_ok(), "{:?}", done[0].1);
+        assert!(g.list().is_empty());
+    }
+
+    #[test]
+    fn restored_process_is_spared_not_listed() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let (mut child, start) = sleeper();
+        let e = g
+            .put_process(child.id(), start, "sleep", 0, TTL_PROCESS)
+            .unwrap();
+        g.restore(&e.id, &SystemProcesses).unwrap();
+        assert!(g.list().is_empty(), "nothing left to put back");
+        assert!(g.held().contains(&e.original), "but it is not taken again");
+        g.expire(e.expires, false, None, &SystemProcesses);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "a spared process is never ended"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Once it is gone, the record goes too.
+        g.expire(e.expires, false, None, &SystemProcesses);
+        assert!(!g.held().contains(&e.original));
+    }
+
+    #[test]
     fn worktree_restore_round_trip() {
         use crate::worktrees::list;
         use crate::worktrees::tests::{age_worktree, repo};
@@ -547,7 +731,7 @@ mod tests {
                 &wt,
                 "wt",
                 TTL_FILES,
-                Some(repo.clone()),
+                std::slice::from_ref(&repo),
             )
             .unwrap();
         assert!(!wt.exists());
@@ -564,7 +748,7 @@ mod tests {
                 &wt,
                 "wt",
                 TTL_FILES,
-                Some(repo.clone()),
+                std::slice::from_ref(&repo),
             )
             .unwrap();
         g.expire(e.expires, false, None, &SystemProcesses);

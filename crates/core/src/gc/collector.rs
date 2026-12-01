@@ -121,8 +121,13 @@ impl<'a> Collector<'a> {
                 graveyard,
             };
             match heap.reclaim(&now, &env) {
-                Ok(bytes) => {
-                    summary.bytes += bytes;
+                Ok(freed) => {
+                    if freed.held {
+                        summary.held += freed.bytes;
+                        summary.quarantined += 1;
+                    } else {
+                        summary.bytes += freed.bytes;
+                    }
                     match now.kind {
                         GarbageKind::OrphanProcess => summary.processes += 1,
                         GarbageKind::Worktree | GarbageKind::WorktreePrune => {

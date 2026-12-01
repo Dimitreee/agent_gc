@@ -21,7 +21,7 @@ use chrono::Utc;
 
 use crate::cleanup::size_of;
 use crate::gc::graveyard::PutError;
-use crate::gc::{Object, ReclaimEnv};
+use crate::gc::{Freed, Object, ReclaimEnv};
 use crate::store::JournalEntry;
 
 /// Quarantine a file object for `ttl`; on another filesystem, `fallback`.
@@ -29,21 +29,21 @@ pub(crate) fn quarantine(
     obj: &Object,
     env: &ReclaimEnv,
     ttl: Duration,
-    repo: Option<PathBuf>,
-    fallback: impl FnOnce() -> Result<u64>,
-) -> Result<u64> {
+    repos: &[PathBuf],
+    fallback: impl FnOnce() -> Result<Freed>,
+) -> Result<Freed> {
     let path = Path::new(&obj.id);
     if fs::symlink_metadata(path).is_err() {
-        return Ok(0);
+        return Ok(Freed::default());
     }
-    let action = if repo.is_some() {
+    let action = if obj.kind == crate::model::GarbageKind::Worktree {
         "quarantine-worktree"
     } else {
         "quarantine"
     };
     match env
         .graveyard
-        .put_path(obj.kind, path, &obj.label, ttl, repo)
+        .put_path(obj.kind, path, &obj.label, ttl, repos)
     {
         Ok(e) => {
             env.store.journal(&JournalEntry {
@@ -52,7 +52,7 @@ pub(crate) fn quarantine(
                 target: obj.id.clone(),
                 bytes: e.bytes,
             })?;
-            Ok(e.bytes)
+            Ok(Freed::held(e.bytes))
         }
         Err(PutError::CrossDevice) => fallback(),
         Err(PutError::Io(e)) => Err(e),
@@ -61,15 +61,15 @@ pub(crate) fn quarantine(
 
 /// Quarantine a file object, or move it to the trash when it lives on
 /// another filesystem.
-pub(crate) fn quarantine_or_trash(obj: &Object, env: &ReclaimEnv, ttl: Duration) -> Result<u64> {
-    quarantine(obj, env, ttl, None, || trash_reclaim(obj, env))
+pub(crate) fn quarantine_or_trash(obj: &Object, env: &ReclaimEnv, ttl: Duration) -> Result<Freed> {
+    quarantine(obj, env, ttl, &[], || trash_reclaim(obj, env))
 }
 
 /// Move a file object to the trash and journal it; bytes freed.
-pub(crate) fn trash_reclaim(obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+pub(crate) fn trash_reclaim(obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
     let path = Path::new(&obj.id);
     if !path.exists() {
-        return Ok(0);
+        return Ok(Freed::default());
     }
     let bytes = size_of(path);
     env.trasher.trash(path)?;
@@ -79,5 +79,5 @@ pub(crate) fn trash_reclaim(obj: &Object, env: &ReclaimEnv) -> Result<u64> {
         target: obj.id.clone(),
         bytes,
     })?;
-    Ok(bytes)
+    Ok(Freed::now(bytes))
 }

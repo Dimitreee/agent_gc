@@ -10,7 +10,8 @@ use crate::cleanup::size_of;
 use crate::gc::graveyard::TTL_FILES;
 use crate::gc::heaps::quarantine;
 use crate::gc::{
-    canonical_lenient, Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot,
+    canonical_lenient, Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv,
+    Snapshot,
 };
 use crate::model::GarbageKind;
 use crate::store::JournalEntry;
@@ -87,17 +88,17 @@ impl Heap for WorktreeHeap {
         Some(self.object(&w, default_ref(&self.repo()).as_deref()))
     }
     /// Into the graveyard, not `git worktree remove`: ignored files (.env,
-    /// local data) stay recoverable, and the worktree record is pruned only
-    /// when the entry expires, so a restored worktree is whole again.
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+    /// local data) stay recoverable, and the worktree is locked while it is
+    /// there, so no prune drops its record and a restored worktree is whole.
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         let repo = self.repo();
-        quarantine(obj, env, TTL_FILES, Some(repo.clone()), || {
+        quarantine(obj, env, TTL_FILES, std::slice::from_ref(&repo), || {
             let path = Path::new(&obj.id);
             let bytes = size_of(path);
             env.trasher.trash(path)?;
             git(&repo, &["worktree", "prune"])?;
             journal(env, &obj.id, bytes)?;
-            Ok(bytes)
+            Ok(Freed::now(bytes))
         })
     }
 }
@@ -142,10 +143,10 @@ impl Heap for WorktreeRecordsHeap {
     fn refresh(&self, _: &Object, _: &Snapshot) -> Option<Object> {
         self.object()
     }
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         git(Path::new(&obj.id), &["worktree", "prune"])?;
         journal(env, &obj.id, 0)?;
-        Ok(0)
+        Ok(Freed::default())
     }
 }
 

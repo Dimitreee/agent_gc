@@ -105,6 +105,23 @@ pub struct ReclaimEnv<'a> {
     pub graveyard: &'a graveyard::Graveyard,
 }
 
+/// What reclaiming one object did.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Freed {
+    pub bytes: u64,
+    /// Moved to the graveyard: still on disk, restorable for a while.
+    pub held: bool,
+}
+
+impl Freed {
+    pub fn now(bytes: u64) -> Freed {
+        Freed { bytes, held: false }
+    }
+    pub fn held(bytes: u64) -> Freed {
+        Freed { bytes, held: true }
+    }
+}
+
 /// One kind of garbage.
 pub trait Heap: Send + Sync {
     fn kind(&self) -> GarbageKind;
@@ -114,8 +131,8 @@ pub trait Heap: Send + Sync {
     fn enumerate(&self, snap: &Snapshot) -> Vec<Object>;
     /// Barrier: the object's facts as they are now; `None` once it is gone.
     fn refresh(&self, obj: &Object, snap: &Snapshot) -> Option<Object>;
-    /// Act on a dead object; returns the bytes it freed.
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64>;
+    /// Act on a dead object.
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed>;
 }
 
 impl Object {

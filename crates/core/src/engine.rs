@@ -36,9 +36,12 @@ pub struct CleanedSummary {
     pub processes: u32,
     pub worktrees: u32,
     pub errors: Vec<String>,
-    /// Of those, still restorable from the graveyard.
+    /// Objects moved to the graveyard: still restorable for a while.
     #[serde(default)]
     pub quarantined: u32,
+    /// Bytes those objects still take; `bytes` counts only freed space.
+    #[serde(default)]
+    pub held: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -156,6 +159,8 @@ impl Engine {
         s.installs = installs;
         s.registry = registry;
         s.tmp_root = self.tmp_root();
+        s.disk_low = self.disk_low();
+        s.held = self.graveyard().held();
         s.set_procs(table);
         s
     }
@@ -201,14 +206,14 @@ impl Engine {
             processes: old.processes + young.processes,
             worktrees: old.worktrees + young.worktrees,
             quarantined: old.quarantined + young.quarantined,
+            held: old.held + young.held,
             errors: [old.errors, young.errors].concat(),
         };
         let _ = self.store.set_last_clean_errors(&summary.errors);
         Ok(summary)
     }
 
-    /// Collect one generation. An old collection also finishes graveyard
-    /// entries whose time is up.
+    /// Collect one generation, and finish graveyard entries whose time is up.
     pub fn collect(&self, generation: Generation) -> Result<CleanedSummary> {
         if !self.store.settings().auto_clean_confirmed {
             return Ok(CleanedSummary::default());
@@ -221,9 +226,8 @@ impl Engine {
             self.procs.as_ref(),
             &graveyard,
         );
-        if generation == Generation::Old {
-            summary.errors.extend(self.expire_graveyard());
-        }
+        // Every collection: a suspended helper is ended on time, the cap holds.
+        summary.errors.extend(self.expire_graveyard());
         let mut pacer: PacerState = self.store.read(PACER);
         match generation {
             Generation::Young => pacer.last_young = Some(Utc::now()),
@@ -337,11 +341,11 @@ impl Engine {
                 }
                 "kill" => s.processes += 1,
                 "quarantine" => {
-                    s.bytes += e.bytes;
+                    s.held += e.bytes;
                     s.quarantined += 1;
                 }
                 "quarantine-worktree" => {
-                    s.bytes += e.bytes;
+                    s.held += e.bytes;
                     s.worktrees += 1;
                     s.quarantined += 1;
                 }
@@ -448,10 +452,10 @@ mod tests {
         let s = old_session(home, "s1");
         let e = engine(home);
         let summary = e.confirm_auto_clean().unwrap();
-        assert!(summary.bytes >= 2000, "{summary:?}");
+        assert!(summary.held >= 2000, "{summary:?}");
         assert!(!s.exists());
         assert!(e.store.settings().auto_clean_confirmed);
-        assert!(e.scan().cleaned_today.bytes >= 2000);
+        assert!(e.scan().cleaned_today.held >= 2000);
     }
 
     #[test]
@@ -536,6 +540,40 @@ mod tests {
         assert_eq!(e.pending(), Some(Generation::Young));
         e.collect(Generation::Young).unwrap();
         assert_eq!(e.pending(), None);
+    }
+
+    #[test]
+    fn young_collection_finishes_expired_entries() {
+        let f = build();
+        let e = engine(f._home.path());
+        e.confirm_auto_clean().unwrap();
+        let file = f._home.path().join("old.txt");
+        fs::write(&file, "x").unwrap();
+        e.graveyard()
+            .put_path(
+                GarbageKind::Transcript,
+                &file,
+                "old",
+                std::time::Duration::ZERO,
+                &[],
+            )
+            .unwrap();
+        e.collect(Generation::Young).unwrap();
+        assert!(e.graveyard().list().is_empty());
+    }
+
+    #[test]
+    fn freed_and_held_bytes_are_counted_apart() {
+        let f = build();
+        let home = f._home.path();
+        old_session(home, "s1");
+        let e = engine(home);
+        let s = e.confirm_auto_clean().unwrap();
+        assert_eq!(s.bytes, 0, "{s:?}");
+        assert!(s.held >= 2000, "{s:?}");
+        let today = e.scan().cleaned_today;
+        assert_eq!(today.bytes, 0);
+        assert!(today.held >= 2000);
     }
 
     #[test]

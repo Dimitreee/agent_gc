@@ -29,6 +29,7 @@ const en = {
   restore: "Put back",
   until: "until {t}",
   andMore: "and {n} more",
+  heldBack: "{bytes} still on disk until then",
 };
 
 const ru: typeof en = {
@@ -58,6 +59,7 @@ const ru: typeof en = {
   restore: "Вернуть",
   until: "до {t}",
   andMore: "и ещё {n}",
+  heldBack: "{bytes} пока ещё на диске",
 };
 
 export const dict = { en, ru };

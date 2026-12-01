@@ -86,13 +86,17 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 anyhow::bail!("automatic cleaning is not confirmed yet; review `agent-gc clean --dry-run`, then run `agent-gc clean --yes`");
             };
             println!(
-                "cleaned {}, {} processes, {} worktrees",
+                "freed {}, {} processes, {} worktrees",
                 bytes(summary.bytes),
                 summary.processes,
                 summary.worktrees
             );
-            if !engine.graveyard().list().is_empty() {
-                println!("restorable for a while: agent-gc restore");
+            if summary.quarantined > 0 {
+                println!(
+                    "{} items ({}) kept for a while so they can be put back: agent-gc restore",
+                    summary.quarantined,
+                    bytes(summary.held)
+                );
             }
             for e in &summary.errors {
                 eprintln!("  skipped: {e}");

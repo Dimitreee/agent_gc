@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 
 use crate::gc::graveyard::TTL_PROCESS;
-use crate::gc::{Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
+use crate::gc::{Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::{GarbageKind, Installation};
 use crate::procs::{is_agent, is_orphaned, Proc, IDLE_AFTER};
 use crate::store::JournalEntry;
@@ -59,7 +59,9 @@ impl OrphanHeap {
                 .mcp_commands
                 .iter()
                 .any(|c| c.trim() == p.cmdline.trim());
-        (!is_agent(p) && is_orphaned(&snap.procs, p) && known).then(|| {
+        let id = format!("{}:{}", p.pid, p.start_time);
+        let held = snap.held.contains(&id);
+        (!is_agent(p) && is_orphaned(&snap.procs, p) && known && !held).then(|| {
             process(
                 GarbageKind::OrphanProcess,
                 p,
@@ -89,7 +91,7 @@ impl Heap for OrphanHeap {
     fn refresh(&self, obj: &Object, snap: &Snapshot) -> Option<Object> {
         Self::object(snap, find(snap, &obj.id)?)
     }
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         let (pid, start) = obj.id.split_once(':').context("bad process id")?;
         env.graveyard.put_process(
             pid.parse()?,
@@ -104,7 +106,7 @@ impl Heap for OrphanHeap {
             target: obj.id.clone(),
             bytes: 0,
         })?;
-        Ok(0)
+        Ok(Freed::held(0))
     }
 }
 
@@ -168,7 +170,7 @@ impl Heap for IdleSessionHeap {
     fn refresh(&self, obj: &Object, snap: &Snapshot) -> Option<Object> {
         self.object(snap, find(snap, &obj.id)?)
     }
-    fn reclaim(&self, _: &Object, _: &ReclaimEnv) -> Result<u64> {
+    fn reclaim(&self, _: &Object, _: &ReclaimEnv) -> Result<Freed> {
         bail!("sessions are ended by hand")
     }
 }
@@ -329,6 +331,15 @@ mod tests {
         ];
         assert!(is_agent(&t[0]) && is_agent(&t[1]));
         assert!(orphans(&t, &reg, &["claude".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn quarantined_or_spared_orphan_is_not_taken_again() {
+        let t = [p(200, 1, "npx -y @bitbonsai/mcpvault /vault", 9)];
+        let mcp = ["npx -y @bitbonsai/mcpvault /vault".to_string()];
+        let mut s = snap(&t, &ProcessRegistry::default(), &mcp);
+        s.held.insert("200:9".into());
+        assert!(garbage_of(OrphanHeap, s).is_empty());
     }
 
     #[test]

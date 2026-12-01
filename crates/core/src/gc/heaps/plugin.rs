@@ -10,7 +10,8 @@ use crate::cleanup::{children, newest_mtime, size_of, PLUGIN_TEMP_AGE, PLUGIN_VE
 use crate::gc::graveyard::{TTL_FILES, TTL_TEMP};
 use crate::gc::heaps::quarantine_or_trash;
 use crate::gc::{
-    canonical_lenient, Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot,
+    canonical_lenient, Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv,
+    Snapshot,
 };
 use crate::model::GarbageKind;
 
@@ -75,7 +76,7 @@ impl Heap for PluginTempHeap {
         let p = Path::new(&obj.id);
         p.is_dir().then(|| Self::object(p))
     }
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         quarantine_or_trash(obj, env, TTL_TEMP)
     }
 }
@@ -141,7 +142,7 @@ impl Heap for PluginVersionHeap {
         let p = Path::new(&obj.id);
         p.is_dir().then(|| Self::object(p))
     }
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         quarantine_or_trash(obj, env, TTL_FILES)
     }
 }

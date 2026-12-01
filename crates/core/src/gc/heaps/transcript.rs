@@ -9,7 +9,7 @@ use crate::claude::sources::read_json;
 use crate::cleanup::{newest_mtime, size_of, DEFAULT_CLEANUP_PERIOD_DAYS};
 use crate::gc::graveyard::TTL_FILES;
 use crate::gc::heaps::quarantine_or_trash;
-use crate::gc::{Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
+use crate::gc::{Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::GarbageKind;
 
 pub struct TranscriptHeap {
@@ -62,7 +62,7 @@ impl Heap for TranscriptHeap {
         let p = Path::new(&obj.id);
         p.is_file().then(|| Self::object(p))
     }
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         quarantine_or_trash(obj, env, TTL_FILES)
     }
 }
@@ -135,14 +135,20 @@ mod tests {
         };
         let g = graveyard(root.path());
         let obj = TranscriptHeap::object(&file);
-        assert_eq!(h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap(), 5);
+        assert_eq!(
+            h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap(),
+            Freed::held(5)
+        );
         assert!(!file.exists());
         assert_eq!(g.list().len(), 1);
         assert!(trash.0.borrow().is_empty());
         // On another filesystem: to the system trash instead.
         fs::write(&file, "12345").unwrap();
         let far = crate::gc::graveyard::Graveyard::cross_device(root.path().join("graveyard"));
-        assert_eq!(h.reclaim(&obj, &env(&store, &trash, &s, &far)).unwrap(), 5);
+        assert_eq!(
+            h.reclaim(&obj, &env(&store, &trash, &s, &far)).unwrap(),
+            Freed::now(5)
+        );
         assert_eq!(*trash.0.borrow(), vec![file]);
         let actions: Vec<_> = store
             .journal_since(chrono::Utc::now() - chrono::Duration::minutes(1))

@@ -259,10 +259,10 @@ pub fn draw(f: &mut Frame, s: &Screen) {
             crate::bytes(auto_bytes),
             auto.len()
         ))
-    } else if c.bytes > 0 || c.processes > 0 || c.worktrees > 0 {
+    } else if c.bytes > 0 || c.held > 0 || c.processes > 0 || c.worktrees > 0 {
         Line::raw(format!(
             "Cleaned today: {}, {} processes, {} worktrees{}",
-            crate::bytes(c.bytes),
+            crate::bytes(c.bytes + c.held),
             c.processes,
             c.worktrees,
             restorable(s)
@@ -349,8 +349,9 @@ pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
                     };
                     let msg = match result {
                         Ok(s) if s.errors.is_empty() => format!(
-                            "Cleaned {}, {} processes, {} worktrees",
+                            "Freed {}, kept {} to put back (u), {} processes, {} worktrees",
                             crate::bytes(s.bytes),
+                            crate::bytes(s.held),
                             s.processes,
                             s.worktrees
                         ),
@@ -594,7 +595,8 @@ mod tests {
             bytes: 1,
             at: agent_gc_core::chrono::Utc::now(),
             expires: agent_gc_core::chrono::Utc::now(),
-            repo: None,
+            locks: vec![],
+            spared: false,
             pid: None,
         };
         s.report.restorable = vec![entry("new"), entry("old")];

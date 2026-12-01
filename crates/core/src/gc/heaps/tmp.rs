@@ -9,7 +9,7 @@ use chrono::Utc;
 use crate::cleanup::{children, newest_mtime, size_of, TMP_IDLE};
 use crate::gc::graveyard::TTL_TEMP;
 use crate::gc::heaps::quarantine;
-use crate::gc::{Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
+use crate::gc::{Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::GarbageKind;
 use crate::store::JournalEntry;
 use crate::worktrees;
@@ -74,10 +74,10 @@ impl Heap for TmpHeap {
         let path = Path::new(&obj.id);
         (path.is_dir() && !path.is_symlink()).then(|| self.object(path))
     }
-    /// Into the graveyard; on another filesystem (Linux /tmp on tmpfs)
-    /// deleted right away, as temp files are.
-    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
-        quarantine(obj, env, TTL_TEMP, None, || {
+    /// Into the graveyard; deleted right away when the disk is low or the
+    /// dir is on another filesystem (Linux /tmp on tmpfs).
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
+        let delete = || {
             let path = Path::new(&obj.id);
             let bytes = size_of(path);
             fs::remove_dir_all(path)?;
@@ -88,8 +88,12 @@ impl Heap for TmpHeap {
                 target: obj.id.clone(),
                 bytes,
             })?;
-            Ok(bytes)
-        })
+            Ok(Freed::now(bytes))
+        };
+        if env.snap.disk_low {
+            return delete();
+        }
+        quarantine(obj, env, TTL_TEMP, &env.snap.repos, delete)
     }
 }
 
@@ -189,13 +193,29 @@ mod tests {
         let h = heap(root.path());
         let s = snap(vec![]);
         let obj = h.enumerate(&s).remove(0);
-        let bytes = h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap();
-        assert!(bytes >= 1000);
+        let freed = h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap();
+        assert!(freed.bytes >= 1000 && freed.held, "{freed:?}");
         assert!(!tmp.exists());
         assert_eq!(g.list().len(), 1);
         let j = store.journal_since(Utc::now() - chrono::Duration::minutes(1));
         assert_eq!(j.len(), 1);
         assert_eq!(j[0].action, "quarantine");
+    }
+
+    #[test]
+    fn tmp_is_deleted_right_away_when_disk_is_low() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, trash) = store_and_trash(root.path());
+        let g = graveyard(root.path());
+        let tmp = session(root.path(), "gone", 5);
+        let h = heap(root.path());
+        let mut s = snap(vec![]);
+        s.disk_low = true;
+        let obj = h.enumerate(&s).remove(0);
+        let freed = h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap();
+        assert!(!tmp.exists());
+        assert!(!freed.held && freed.bytes >= 1000);
+        assert!(g.list().is_empty());
     }
 
     #[test]

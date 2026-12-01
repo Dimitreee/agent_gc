@@ -120,15 +120,15 @@
             <ul class="garbage">{#each auto as g}<li><span title={g.id}>{g.label}</span><span>{formatBytes(g.bytes)}</span></li>{/each}</ul>
           {/if}
           <button class="primary" disabled={busy} onclick={() => run(api.confirmAutoClean)}>{t(lang, "cleanAuto")}</button>
-        {:else if cleaned && (cleaned.bytes || cleaned.processes || cleaned.worktrees)}
+        {:else if cleaned && (cleaned.bytes || cleaned.held || cleaned.processes || cleaned.worktrees)}
           <button class="link" onclick={openJournal}>
-            ✓ {t(lang, "cleanedToday", { bytes: formatBytes(cleaned.bytes) })}{cleaned.processes ? `, ${t(lang, "processes", { n: cleaned.processes })}` : ""}{cleaned.worktrees ? `, ${t(lang, "worktrees", { n: cleaned.worktrees })}` : ""}
+            ✓ {t(lang, "cleanedToday", { bytes: formatBytes(cleaned.bytes + cleaned.held) })}{cleaned.processes ? `, ${t(lang, "processes", { n: cleaned.processes })}` : ""}{cleaned.worktrees ? `, ${t(lang, "worktrees", { n: cleaned.worktrees })}` : ""}
           </button>
         {:else}
           <span class="muted small">{t(lang, "nothingCleaned")}</span>
         {/if}
         {#if back.shown.length}
-          <p class="muted small">{t(lang, "restorable")}</p>
+          <p class="muted small">{t(lang, "restorable")}{cleaned?.held ? ` · ${t(lang, "heldBack", { bytes: formatBytes(cleaned.held) })}` : ""}</p>
           <ul class="garbage">
             {#each back.shown as e (e.id)}
               <li><span title={e.original}>{e.label}</span><span class="muted">{t(lang, "until", { t: formatUntil(e.expires, new Date(), lang) })}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "restore")}</button></li>
