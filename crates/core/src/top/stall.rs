@@ -15,8 +15,11 @@ pub enum Stall {
     Subagent {
         id: String,
         agent_type: String,
-        last_write_secs: u64,
+        /// `None` when the subagent has not written anything yet.
+        last_write_secs: Option<u64>,
         stalled: bool,
+        /// What a stalled subagent itself is waiting on.
+        waiting: Option<String>,
     },
     HookOrMcp {
         what: String,
@@ -75,7 +78,7 @@ pub fn diagnose(
     row: &SessionRow,
     children: &[&ProcInfo],
     hook_cmds: &[String],
-    mcp_cmds: &[String],
+    mcp_cmds: &[(String, String)],
     threshold: Duration,
     now: DateTime<Utc>,
 ) -> Option<Stall> {
@@ -105,7 +108,7 @@ pub fn diagnose_with(
     row: &SessionRow,
     children: &[&ProcInfo],
     hook_cmds: &[String],
-    mcp_cmds: &[String],
+    mcp_cmds: &[(String, String)],
     threshold: Duration,
     now: DateTime<Utc>,
     idle: &IdleTracker,
@@ -120,20 +123,38 @@ pub fn diagnose_with(
     }
     let pending = row.stats.pending_tool.as_ref();
 
-    // Subagent: the most recently written unfinished one.
+    // Subagent: the pending call is an Agent/Task, or an unfinished subagent
+    // wrote during the current silence; the most recently written one wins.
+    let agent_call = pending.is_some_and(|t| matches!(t.name.as_str(), "Agent" | "Task"));
     let mut all = Vec::new();
     flatten(&row.agents, &mut all);
     let running = all
         .into_iter()
         .filter(|a| !a.finished)
+        .filter(|a| agent_call || a.stats.last_activity.is_some_and(|t| t >= last))
         .max_by_key(|a| a.stats.last_activity);
     if let Some(a) = running {
-        let write = a.stats.last_activity.map_or(0, |t| secs_between(now, t));
+        let write = a.stats.last_activity.map(|t| secs_between(now, t));
+        let stalled = write.is_some_and(|w| w >= threshold.as_secs());
+        let waiting = stalled.then(|| match a.stats.pending_tool.as_ref() {
+            Some(t) => Stall::Tool {
+                name: t.name.clone(),
+                summary: t.summary.clone(),
+                secs: secs_between(now, t.at),
+                child: None,
+            }
+            .to_string(),
+            None => format!(
+                "no local activity ({})",
+                short_duration(write.unwrap_or_default())
+            ),
+        });
         return Some(Stall::Subagent {
             id: a.id.chars().take(8).collect(),
             agent_type: a.agent_type.clone(),
             last_write_secs: write,
-            stalled: write >= threshold.as_secs(),
+            stalled,
+            waiting,
         });
     }
 
@@ -146,9 +167,12 @@ pub fn diagnose_with(
                 what: format!("hook running: {cmd}"),
             });
         }
-        if mcp_cmds.iter().any(|m| same_command(m, &p.proc.cmdline)) {
+        if let Some((name, _)) = mcp_cmds
+            .iter()
+            .find(|(_, c)| same_command(c, &p.proc.cmdline))
+        {
             return Some(Stall::HookOrMcp {
-                what: format!("MCP {} busy", p.proc.name),
+                what: format!("MCP {name} busy"),
             });
         }
     }
@@ -196,14 +220,21 @@ impl fmt::Display for Stall {
                 agent_type,
                 last_write_secs,
                 stalled,
+                waiting,
             } => {
-                write!(
-                    f,
-                    "subagent {id} ({agent_type}): last write {} ago",
-                    short_duration(*last_write_secs)
-                )?;
+                match last_write_secs {
+                    Some(s) => write!(
+                        f,
+                        "subagent {id} ({agent_type}): last write {} ago",
+                        short_duration(*s)
+                    )?,
+                    None => write!(f, "subagent {id} ({agent_type}): no writes yet")?,
+                }
                 if *stalled {
                     write!(f, ", also stalled")?;
+                    if let Some(w) = waiting {
+                        write!(f, ": {w}")?;
+                    }
                 }
                 Ok(())
             }
@@ -221,7 +252,8 @@ impl fmt::Display for Stall {
                 write!(f, " ({})", short_duration(*secs))?;
                 if let Some(c) = child {
                     match c.cpu {
-                        Some(cpu) => write!(f, " \u{b7} child {} {:.0}% CPU", c.name, cpu)?,
+                        Some(cpu) if cpu < 1.0 => write!(f, " \u{b7} child {} <1% CPU", c.name)?,
+                        Some(cpu) => write!(f, " \u{b7} child {} {}% CPU", c.name, cpu.floor())?,
                         None => write!(f, " \u{b7} child {} CPU ?", c.name)?,
                     }
                     if c.idle_input_suspect {
@@ -347,8 +379,9 @@ mod tests {
             Some(Stall::Subagent {
                 id: "a95598f5".into(),
                 agent_type: "general-purpose".into(),
-                last_write_secs: 10,
+                last_write_secs: Some(10),
                 stalled: false,
+                waiting: None,
             })
         );
         // an unfinished subagent counts without a pending Agent tool; most recent wins
@@ -388,11 +421,11 @@ mod tests {
         // MCP busy
         let kids = [child(2, "node", "node /m/server.js", 1000, Some(30.0))];
         let refs: Vec<&ProcInfo> = kids.iter().collect();
-        let mcps = vec!["node /m/server.js".to_string()];
+        let mcps = vec![("docs".to_string(), "node /m/server.js".to_string())];
         assert_eq!(
             diagnose(&r, &refs, &[], &mcps, TH, now()),
             Some(Stall::HookOrMcp {
-                what: "MCP node busy".into()
+                what: "MCP docs busy".into()
             })
         );
         // quiet hook child (cpu <= 1%) is not reported
@@ -503,8 +536,9 @@ mod tests {
         let s = Stall::Subagent {
             id: "a95598f5".into(),
             agent_type: "general-purpose".into(),
-            last_write_secs: 10,
+            last_write_secs: Some(10),
             stalled: false,
+            waiting: None,
         };
         assert_eq!(
             s.to_string(),
@@ -522,7 +556,7 @@ mod tests {
         };
         assert_eq!(
             t.to_string(),
-            "Bash: cargo test --workspace (8m) \u{b7} child cargo 0% CPU, may be waiting for input"
+            "Bash: cargo test --workspace (8m) \u{b7} child cargo <1% CPU, may be waiting for input"
         );
         let t = Stall::Tool {
             name: "Bash".into(),
@@ -538,6 +572,33 @@ mod tests {
             t.to_string(),
             "Bash: npm run build (3m) \u{b7} child node CPU ?"
         );
+        let sub = Stall::Subagent {
+            id: "a95598f5".into(),
+            agent_type: "general-purpose".into(),
+            last_write_secs: None,
+            stalled: false,
+            waiting: None,
+        };
+        assert_eq!(
+            sub.to_string(),
+            "subagent a95598f5 (general-purpose): no writes yet"
+        );
+        let cpu = |c: f32| {
+            Stall::Tool {
+                name: "Bash".into(),
+                summary: String::new(),
+                secs: 5,
+                child: Some(ChildInfo {
+                    name: "x".into(),
+                    cpu: Some(c),
+                    idle_input_suspect: false,
+                }),
+            }
+            .to_string()
+        };
+        assert_eq!(cpu(0.7), "Bash (5s) \u{b7} child x <1% CPU");
+        assert_eq!(cpu(0.0), "Bash (5s) \u{b7} child x <1% CPU");
+        assert_eq!(cpu(97.9), "Bash (5s) \u{b7} child x 97% CPU");
         assert_eq!(
             Stall::NoLocalActivity { secs: 360 }.to_string(),
             "waiting on model/API, no local activity (6m)"
@@ -553,5 +614,45 @@ mod tests {
             Stall::NoLocalActivity { secs: 7300 }.to_string(),
             "waiting on model/API, no local activity (2h)"
         );
+    }
+
+    #[test]
+    fn old_unfinished_agent_does_not_hide_pending_bash() {
+        let mut r = row("busy", 300, Some(tool("Bash", "cargo test", 290)));
+        r.agents = vec![agent("old", false, 300 + 3600)];
+        let kids = [child(1, "cargo", "cargo test", 280, Some(90.0))];
+        assert!(matches!(diag(&r, &kids), Some(Stall::Tool { .. })));
+        // an agent written during the silence still wins
+        r.agents = vec![agent("live", false, 100)];
+        assert!(matches!(diag(&r, &kids), Some(Stall::Subagent { .. })));
+    }
+
+    #[test]
+    fn stalled_subagent_shows_its_own_pending_tool() {
+        let mut r = row("busy", 600, Some(tool("Agent", "x", 590)));
+        let mut a = agent("a95598f5", false, 360);
+        a.stats.pending_tool = Some(tool("Bash", "cargo test", 360));
+        r.agents = vec![a];
+        let s = diag(&r, &[]).unwrap().to_string();
+        assert_eq!(
+            s,
+            "subagent a95598f5 (general-purpose): last write 6m ago, also stalled: Bash: cargo test (6m)"
+        );
+        r.agents = vec![agent("a95598f5", false, 360)];
+        let s = diag(&r, &[]).unwrap().to_string();
+        assert_eq!(
+            s,
+            "subagent a95598f5 (general-purpose): last write 6m ago, also stalled: no local activity (6m)"
+        );
+    }
+
+    #[test]
+    fn subagent_without_writes_says_so() {
+        let mut r = row("busy", 300, Some(tool("Agent", "x", 290)));
+        let mut a = agent("a95598f5", false, 0);
+        a.stats.last_activity = None;
+        r.agents = vec![a];
+        let s = diag(&r, &[]).unwrap().to_string();
+        assert_eq!(s, "subagent a95598f5 (general-purpose): no writes yet");
     }
 }

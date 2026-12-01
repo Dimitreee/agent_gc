@@ -163,7 +163,7 @@ pub struct TopInputs<'a> {
     /// Stall threshold (used by the stall diagnosis).
     pub stall_after: StdDuration,
     pub hook_cmds: &'a [String],
-    pub mcp_cmds: &'a [String],
+    pub mcp_cmds: &'a [(String, String)],
 }
 
 pub struct Top {
@@ -363,7 +363,10 @@ impl Top {
         self.closed.retain(|p, _| seen_closed.contains(p));
         let kids: Vec<Vec<&ProcInfo>> = rows
             .iter()
-            .map(|r| r.pid.map_or_else(Vec::new, |p| descendants(i.procs, p)))
+            .map(|r| match r.pid {
+                Some(p) if r.status.as_deref() == Some("busy") => descendants(i.procs, p),
+                _ => Vec::new(),
+            })
             .collect();
         let all: Vec<&ProcInfo> = kids.iter().flatten().copied().collect();
         self.idle.observe(&all, now);
@@ -890,7 +893,8 @@ mod tests {
     ) -> (Vec<SessionRow>, Vec<AccountLimits>) {
         let mut top = Top::new();
         let tt = HashMap::new();
-        let (hooks, mcps): (Vec<String>, Vec<String>) = (vec![], vec![]);
+        let hooks: Vec<String> = vec![];
+        let mcps: Vec<(String, String)> = vec![];
         let inputs = TopInputs {
             installs,
             procs,
@@ -1068,7 +1072,7 @@ mod tests {
         let inst = install(d.path());
         let mut top = Top::new();
         let tt = HashMap::new();
-        let (h, m): (Vec<String>, Vec<String>) = (vec![], vec![]);
+        let (h, m): (Vec<String>, Vec<(String, String)>) = (vec![], vec![]);
         let run = |top: &mut Top| {
             let inputs = TopInputs {
                 installs: std::slice::from_ref(&inst),
@@ -1124,6 +1128,6 @@ mod tests {
         let procs = [pinfo(10), kid];
         let (rows, _) = with_limits(&[install(d.path())], &procs, data.path(), d.path());
         let text = rows[0].stall.as_ref().unwrap().to_string();
-        assert_eq!(text, "Bash: cargo test (8m) \u{b7} child cargo 0% CPU");
+        assert_eq!(text, "Bash: cargo test (8m) \u{b7} child cargo <1% CPU");
     }
 }
