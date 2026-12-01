@@ -382,16 +382,21 @@ struct McpSize {
 /// What `part` (a server in tool-name form) puts in context: what was
 /// observed when it was; else, for a server that connects, its deferred tool
 /// names (`mcp__<part>__<tool>` plus about 20 characters each). A server that
-/// does not connect or is remote counts 0, as before.
+/// does not connect counts 0, even if an older session saw it; a remote one
+/// counts 0 only when it was not observed.
 fn mcp_size(probe: Option<&Probe>, seen: &ContextSeen, part: &str) -> McpSize {
     match (probe, seen.mcp.get(part)) {
-        (Some(Probe::Failed(_) | Probe::Remote), _) => McpSize {
+        (Some(Probe::Failed(_)), _) => McpSize {
             tokens: 0,
             approx: true,
         },
         (_, Some(chars)) => McpSize {
             tokens: measured_tokens(*chars),
             approx: false,
+        },
+        (Some(Probe::Remote), None) => McpSize {
+            tokens: 0,
+            approx: true,
         },
         (Some(Probe::Tools { count, .. }), None) => McpSize {
             tokens: measured_tokens(count * ("mcp__".len() + part.len() + 2 + 20)),
@@ -1563,6 +1568,35 @@ mod tests {
             crate::tokens::measured_tokens(2000) + crate::tokens::measured_tokens(41)
         );
         assert!(!mem.approx);
+    }
+
+    #[test]
+    fn observed_remote_server_is_measured() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        // A plugin whose only MCP server is remote.
+        fs::write(
+            cfg.join("plugins/cache/m/tiny/0.1/.mcp.json"),
+            serde_json::json!({"mcpServers": {"web": {"type": "http", "url": "https://example.com/w"}}}).to_string(),
+        )
+        .unwrap();
+        transcript(
+            cfg,
+            "s.jsonl",
+            &[
+                instructions("remote", 1500),
+                instructions("plugin_tiny_web", 700),
+            ],
+            0,
+        );
+        let list = sources(&f.inst, &f.store);
+        let remote = by_id(&list, "mcp:global:remote");
+        assert_eq!(remote.tokens, crate::tokens::measured_tokens(1500));
+        assert!(!remote.approx);
+        assert!(remote.flags.contains(&Flag::Remote));
+        let tiny = by_id(&list, "plugin:tiny@m");
+        assert_eq!(tiny.tokens, crate::tokens::measured_tokens(700));
+        assert!(!tiny.approx);
     }
 
     #[test]
