@@ -77,14 +77,16 @@ pub fn merge(
 ) -> Snapshot {
     let merge_one = |old: Option<&Window>, new: Option<Window>| -> Option<Window> {
         let old = old.filter(|w| now.timestamp() < w.resets_at);
+        let new = new.filter(|w| now.timestamp() < w.resets_at);
         match (old, new) {
             (old, None) => old.cloned(),
             (None, new) => new,
             (Some(o), Some(n)) => {
-                if n.resets_at == o.resets_at {
+                // Reset times within a minute of each other are one block.
+                if (n.resets_at - o.resets_at).abs() <= 60 {
                     Some(Window {
                         used_percentage: o.used_percentage.max(n.used_percentage),
-                        resets_at: o.resets_at,
+                        resets_at: o.resets_at.max(n.resets_at),
                     })
                 } else if n.resets_at > o.resets_at {
                     Some(n)
@@ -460,6 +462,39 @@ mod tests {
         let s = read_snapshot(&p).unwrap();
         assert_eq!(s.five_hour, Some(win(26.0, r)));
         assert_eq!(s.seven_day, Some(win(7.0, r)));
+    }
+
+    #[test]
+    fn expired_incoming_window_is_ignored() {
+        let t = at("2026-12-01T10:00:00Z");
+        let past = t.timestamp() - 10;
+        let m = merge(None, Some(win(50.0, past)), Some(win(50.0, past)), t);
+        assert_eq!(m.five_hour, None);
+        assert_eq!(m.seven_day, None);
+        let old = Snapshot {
+            at: t,
+            five_hour: Some(win(5.0, t.timestamp() + 100)),
+            seven_day: None,
+        };
+        let m = merge(Some(&old), Some(win(50.0, past)), None, t);
+        assert_eq!(m.five_hour, Some(win(5.0, t.timestamp() + 100)));
+    }
+
+    #[test]
+    fn near_equal_resets_are_same_block() {
+        let t = at("2026-12-01T10:00:00Z");
+        let r = t.timestamp() + 3600;
+        let old = Snapshot {
+            at: t,
+            five_hour: Some(win(30.0, r)),
+            seven_day: None,
+        };
+        let m = merge(Some(&old), Some(win(20.0, r + 30)), None, t);
+        assert_eq!(m.five_hour, Some(win(30.0, r + 30)));
+        let m = merge(Some(&old), Some(win(40.0, r - 30)), None, t);
+        assert_eq!(m.five_hour, Some(win(40.0, r)));
+        let m = merge(Some(&old), Some(win(20.0, r + 61)), None, t);
+        assert_eq!(m.five_hour, Some(win(20.0, r + 61)));
     }
 
     #[test]
