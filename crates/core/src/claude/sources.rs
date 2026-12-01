@@ -289,7 +289,7 @@ fn headline_for(inst: &Installation) -> Option<u32> {
 
 /// Scale estimates down to the measured total if they exceed it, and add the
 /// unexplained remainder as "other".
-fn calibrate(list: &mut Vec<Source>, headline: Option<u32>) {
+pub(crate) fn calibrate(list: &mut Vec<Source>, headline: Option<u32>) {
     let counts = |s: &Source| s.enabled || s.flags.contains(&Flag::LoadedWhileDisabled);
     let sum: u64 = list
         .iter()
@@ -321,11 +321,11 @@ fn calibrate(list: &mut Vec<Source>, headline: Option<u32>) {
     ));
 }
 
-fn estimate_tokens_n(chars: usize) -> u32 {
+pub(crate) fn estimate_tokens_n(chars: usize) -> u32 {
     chars.div_ceil(4) as u32
 }
 
-fn source(
+pub(crate) fn source(
     id: String,
     kind: SourceKind,
     name: String,

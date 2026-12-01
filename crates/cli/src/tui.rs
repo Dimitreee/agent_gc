@@ -183,7 +183,7 @@ pub fn draw(f: &mut Frame, s: &Screen) {
     match s.report.installs.get(s.install) {
         Some(i) => {
             let mut title = vec![Span::styled(
-                format!("Claude · {}", i.install.label),
+                format!("{:?} · {}", i.install.agent, i.install.label),
                 Style::new().add_modifier(Modifier::BOLD),
             )];
             if s.report.installs.len() > 1 {

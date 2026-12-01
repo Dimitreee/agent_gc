@@ -42,6 +42,40 @@ fn edit(
     f: impl Fn(&mut Value) -> Result<()>,
     before_rename: &dyn Fn(),
 ) -> Result<()> {
+    edit_bytes(
+        path,
+        backups,
+        |before| {
+            let mut value: Value = match before {
+                Some(text) => serde_json::from_str(text)
+                    .map_err(|_| EditError::Malformed(path.to_path_buf()))?,
+                None => Value::Object(Default::default()),
+            };
+            f(&mut value)?;
+            render(&value, before)
+        },
+        before_rename,
+    )
+}
+
+/// Apply `f` to the text of `path` (`None` when the file does not exist) and
+/// write what it returns, with the same guarantees as [`edit_json`]: a backup
+/// first, an atomic rename, a retry if the file changed meanwhile, and a
+/// symlink kept as a link.
+pub fn edit_text(
+    path: &Path,
+    backups: &Path,
+    f: impl Fn(Option<&str>) -> Result<String>,
+) -> Result<()> {
+    edit_bytes(path, backups, f, &|| {})
+}
+
+fn edit_bytes(
+    path: &Path,
+    backups: &Path,
+    f: impl Fn(Option<&str>) -> Result<String>,
+    before_rename: &dyn Fn(),
+) -> Result<()> {
     let path = &resolve_link(path);
     for _ in 0..MAX_ATTEMPTS {
         let before = match fs::read(path) {
@@ -49,17 +83,10 @@ fn edit(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let mut value: Value = match &before {
-            Some(b) => {
-                serde_json::from_slice(b).map_err(|_| EditError::Malformed(path.to_path_buf()))?
-            }
-            None => Value::Object(Default::default()),
-        };
-        f(&mut value)?;
         let text = before
             .as_deref()
             .map(|b| String::from_utf8_lossy(b).into_owned());
-        let out = render(&value, text.as_deref())?;
+        let out = f(text.as_deref())?;
         if before.as_deref() == Some(out.as_bytes()) {
             return Ok(());
         }

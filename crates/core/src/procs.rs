@@ -62,14 +62,19 @@ impl ProcessTable for SystemProcesses {
     }
 }
 
-/// A coding agent process (Claude Code CLI).
+/// A coding agent process (Claude Code or Codex CLI).
 pub fn is_agent(p: &Proc) -> bool {
     let argv0 = p.cmdline.split_whitespace().next().unwrap_or("");
     let base = Path::new(argv0)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    base == "claude" || p.name == "claude" || p.cmdline.contains("@anthropic-ai/claude-code")
+    base == "claude"
+        || p.name == "claude"
+        || p.cmdline.contains("@anthropic-ai/claude-code")
+        || base == "codex"
+        || p.name == "codex"
+        || p.cmdline.contains("@openai/codex")
 }
 
 /// Remember the direct children of a live agent; forget records whose process is gone.

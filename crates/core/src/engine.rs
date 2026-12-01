@@ -105,7 +105,10 @@ impl Engine {
             home,
             env,
             store: Store::open(data)?,
-            agents: vec![Box::new(crate::claude::ClaudeAgent)],
+            agents: vec![
+                Box::new(crate::claude::ClaudeAgent),
+                Box::new(crate::codex::CodexAgent),
+            ],
             procs: Box::new(procs::SystemProcesses),
             trasher: Box::new(cleanup::SystemTrash),
         })
@@ -172,7 +175,11 @@ impl Engine {
         procs::update_registry(&table, &mut registry);
         let _ = self.store.save_registry(&registry);
         let mut s = Snapshot::empty(SystemTime::now());
-        s.mcp_commands = mcp_commands(&installs);
+        s.mcp_commands = self
+            .installs()
+            .into_iter()
+            .flat_map(|(i, inst)| self.agents[i].mcp_commands(&inst))
+            .collect();
         s.repos = worktrees::repos_from_installs(&installs);
         s.referenced = crate::gc::snapshot::referenced(&installs);
         s.installs = installs;
@@ -430,7 +437,7 @@ impl Engine {
 }
 
 /// Exact command lines of every configured MCP server, for orphan matching.
-fn mcp_commands(installs: &[Installation]) -> Vec<String> {
+pub(crate) fn mcp_commands(installs: &[Installation]) -> Vec<String> {
     installs
         .iter()
         .flat_map(|inst| mcp_scopes(&read_json(&claude_json(&inst.config_dir))))

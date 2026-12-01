@@ -256,7 +256,7 @@ Turning a source off is reversible:
 
 ## 10. Limitations
 
-- **Only Claude Code for now.** Codex CLI, Cursor and Gemini CLI fit the same model as additional heaps.
+- **Claude Code and Codex CLI.** Cursor and Gemini CLI fit the same model as additional modules. For Codex, Agent GC measures the start cost from the first model request of each interactive rollout, lists `AGENTS.md`, skills and MCP servers (switching servers with Codex's own `enabled = false`), and recognises its MCP helpers as orphans. Codex keeps sessions without a retention setting, so they are the user's history and are not collected.
 - **Agent memory is not collected.** That includes `memory/`, claude-mem and Codex memories: deleting a memory is irreversible, and its value cannot be judged by a rule.
 - **Orphan detection is deliberately narrow.** A process is taken only if Agent GC saw it as a direct child of an agent, or its command line matches a configured MCP server exactly. Helpers that are neither are left alone.
 - **Context sources are never switched off automatically.** Agent GC shows and measures them; the user decides.

@@ -39,6 +39,9 @@ impl Agent for ClaudeAgent {
     ) -> Result<()> {
         toggle::set_enabled(inst, store, source_id, on)
     }
+    fn mcp_commands(&self, inst: &Installation) -> Vec<String> {
+        crate::engine::mcp_commands(std::slice::from_ref(inst))
+    }
     fn heaps(&self, inst: &Installation) -> Vec<Box<dyn Heap>> {
         let dir = || inst.config_dir.clone();
         vec![
