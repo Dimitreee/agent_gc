@@ -37,7 +37,7 @@ fn recent(p: &Path) -> bool {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .map_or(false, |d| d < Duration::from_secs(DAYS * 86400))
+        .is_some_and(|d| d < Duration::from_secs(DAYS * 86400))
 }
 
 fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
@@ -45,7 +45,7 @@ fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.extension().map_or(false, |x| x == "jsonl") && p.is_file() {
+            if p.extension().is_some_and(|x| x == "jsonl") && p.is_file() {
                 out.push(p);
             }
         }

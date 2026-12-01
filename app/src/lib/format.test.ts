@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, needsSwitchOffConsent, nothingCleaned, restorableLabel, splitRestorable } from "./format";
+import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, needsSwitchOffConsent, nothingCleaned, restorableLabel, splitRestorable, repoBudgetRow } from "./format";
 import type { Source } from "./api";
 import { dict, flagLabel, pickLanguage, t } from "./i18n";
 
@@ -98,5 +98,15 @@ describe("i18n", () => {
     expect(dict.en.cleanAutoHint).toMatch(/30 days/);
     expect(dict.ru.cleanAutoHint).toMatch(/источники контекста/);
     expect(dict.ru.cleanAutoHint).toMatch(/30 дней/);
+  });
+});
+
+describe("repo budget rows", () => {
+  test("row names the repository folder and installation, then the budget line", () => {
+    const row = repoBudgetRow({ repo: "/Users/me/work/app", install: "~/.claude-work", line: "repo budget: 52k of 40k (repo 11k, yours 41k)" });
+    expect(row.label).toBe("app · ~/.claude-work");
+    expect(row.line).toBe("repo budget: 52k of 40k (repo 11k, yours 41k)");
+    expect(dict.en.overRepoBudget).toBeTruthy();
+    expect(dict.ru.overRepoBudget).toBeTruthy();
   });
 });

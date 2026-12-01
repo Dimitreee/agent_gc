@@ -4,6 +4,7 @@
 mod notice;
 mod sched;
 mod service;
+mod top;
 mod tui;
 
 use std::process::ExitCode;
@@ -11,7 +12,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc notify on|off | agent-gc sched on [--yes]|off|status|release <id>";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc budget repo [path] | agent-gc notify on|off | agent-gc sched on [--yes]|off|status|release <id>";
 
 use anyhow::Context as _;
 
@@ -62,11 +63,19 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     match args.first().map(String::as_str) {
         None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&engine),
         None | Some("scan") => {
-            let report = engine.scan();
             if has("--json") {
+                let report = engine.scan();
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
+            // The repo budget of the current directory is sized together
+            // with the scan, never a second time.
+            let here = std::env::current_dir()
+                .ok()
+                .and_then(|d| agent_gc_core::budget::repo_root(&d));
+            let file = here.as_deref().map(agent_gc_core::budget::read_budget);
+            let budgeted = matches!(file, Some(agent_gc_core::budget::BudgetFile::Budget(_)));
+            let (report, here_budget) = engine.scan_here(here.as_deref().filter(|_| budgeted));
             for inst in &report.installs {
                 let cost = inst
                     .headline
@@ -89,6 +98,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 }
                 println!();
             }
+            print_repo_budget_lines(file.as_ref(), here_budget.as_ref());
             print_garbage(&report.garbage);
             if let Some(line) = switch_off_consent_line(&report) {
                 println!("{line}");
@@ -126,6 +136,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some("top") if has("--json") => top::json(&engine),
+        Some("top") => top::run(&engine),
         Some("auto") if args.get(1).map(String::as_str) == Some("switch-off") => {
             anyhow::ensure!(
                 args.get(2).map(String::as_str) == Some("on"),
@@ -207,6 +219,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             engine.set_enabled(install, source, on)?;
             println!("{source} is {state} in {install}; takes effect in new sessions");
+            Ok(())
+        }
+        Some("budget") if args.get(1).map(String::as_str) == Some("repo") => {
+            anyhow::ensure!(args.len() <= 3, USAGE);
+            let path = match args.get(2) {
+                Some(p) => std::path::PathBuf::from(p),
+                None => std::env::current_dir()?,
+            };
+            print_repo_budget(&engine, &path);
             Ok(())
         }
         Some("budget") => {
@@ -416,6 +437,142 @@ fn garbage_line(g: &GarbageItem) -> String {
     }
 }
 
+/// The scan's repo-budget lines: nothing unless the current directory is in a
+/// repository with a budget file (a missing file costs one file read).
+fn print_repo_budget_lines(
+    file: Option<&agent_gc_core::budget::BudgetFile>,
+    rb: Option<&agent_gc_core::budget::RepoBudget>,
+) {
+    use agent_gc_core::budget::{budget_line, BudgetFile};
+    match (file, rb) {
+        (Some(BudgetFile::Bad(why)), _) => println!("repo budget file unreadable: {why}"),
+        (Some(BudgetFile::Budget(limit)), Some(rb)) => {
+            for line in rb.installs.iter().filter_map(|i| budget_line(i, *limit)) {
+                println!("{line}");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Token counts in the `budget repo` breakdown: `850 tokens`, `3.2k tokens`,
+/// `12k tokens`.
+fn fmt_tokens(n: u32) -> String {
+    if n < 1000 {
+        format!("{n} tokens")
+    } else if n < 9950 {
+        format!("{:.1}k tokens", f64::from(n) / 1000.0)
+    } else {
+        format!("{}k tokens", (u64::from(n) + 500) / 1000)
+    }
+}
+
+/// `40000` -> `40,000`.
+fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A repository source named relative to the repository.
+fn repo_source_label(s: &agent_gc_core::Source) -> String {
+    use agent_gc_core::SourceKind;
+    match s.kind {
+        SourceKind::Skill => format!(".claude/skills/{}", s.name),
+        SourceKind::McpServer => format!(".mcp.json: {}", s.name),
+        SourceKind::Hook => format!(".claude/settings.json: {}", s.name),
+        _ => s.name.clone(),
+    }
+}
+
+/// `agent-gc budget repo [path]`: the full breakdown, with or without a file.
+fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
+    use agent_gc_core::budget::{budget_line, BudgetFile};
+    let Some(rb) = engine.repo_budget(path) else {
+        println!("not inside a git repository");
+        return;
+    };
+    println!("{}", rb.repo.display());
+    let limit = match &rb.budget {
+        BudgetFile::Budget(n) => {
+            println!("budget: {} tokens", thousands(*n));
+            Some(*n)
+        }
+        BudgetFile::Missing => {
+            println!("no budget file (.agent-gc.toml with [budget] max_start_tokens)");
+            None
+        }
+        BudgetFile::Bad(why) => {
+            println!("budget file unreadable: {why}");
+            None
+        }
+    };
+    println!("(all figures are estimates)");
+    for i in &rb.installs {
+        println!();
+        let now = agent_gc_core::chrono::Utc::now();
+        match i.measured {
+            None => println!("{}", measured_line(i, now)),
+            Some(_) => {
+                println!("{}", i.label);
+                println!("{}", measured_line(i, now));
+                if let Some(line) = limit.and_then(|l| budget_line(i, l)) {
+                    println!("  {line}");
+                }
+                println!("  repo part:  {}", fmt_tokens(i.repo_part));
+                if let Some(y) = i.machine_part {
+                    println!("  your setup: {}", fmt_tokens(y));
+                }
+                for (name, t) in &i.heaviest_machine {
+                    println!("    {}  {name}", fmt_tokens(*t));
+                }
+            }
+        }
+    }
+    println!();
+    println!("repo sources, heaviest first:");
+    for s in sorted_repo_sources(&rb.repo_sources) {
+        println!("  {}  {}", fmt_tokens(s.tokens), repo_source_label(s));
+    }
+}
+
+/// What was measured for one installation: the 7-day median, or the median
+/// of the last 10 sessions with the newest one's age, or nothing recorded.
+fn measured_line(
+    i: &agent_gc_core::budget::RepoInstallBudget,
+    now: agent_gc_core::chrono::DateTime<agent_gc_core::chrono::Utc>,
+) -> String {
+    let Some(m) = i.measured else {
+        return format!("{} — no recorded sessions in this repository", i.label);
+    };
+    let mut s = format!("  measured at session start: {}", fmt_tokens(m));
+    if !i.recent_window {
+        s.push_str(" (median of the last 10 sessions");
+        if let Some(at) = i.newest_session {
+            let days = (now - at).num_days().max(0);
+            s.push_str(&match days {
+                0 => ", newest today".to_string(),
+                1 => ", newest 1 day ago".to_string(),
+                d => format!(", newest {d} days ago"),
+            });
+        }
+        s.push(')');
+    }
+    s
+}
+
+fn sorted_repo_sources(list: &[agent_gc_core::Source]) -> Vec<&agent_gc_core::Source> {
+    let mut v: Vec<_> = list.iter().collect();
+    v.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
+    v
+}
+
 fn tokens(t: u32) -> String {
     if t >= 1000 {
         format!("{}k", (t + 500) / 1000)
@@ -436,6 +593,47 @@ fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install_budget(
+        measured: Option<u32>,
+        newest_days: Option<i64>,
+        recent_window: bool,
+        now: agent_gc_core::chrono::DateTime<agent_gc_core::chrono::Utc>,
+    ) -> agent_gc_core::budget::RepoInstallBudget {
+        agent_gc_core::budget::RepoInstallBudget {
+            install_id: "i".into(),
+            label: "~/.claude".into(),
+            config_dir: Default::default(),
+            measured,
+            repo_part: 0,
+            machine_part: None,
+            heaviest_machine: vec![],
+            over: false,
+            newest_session: newest_days.map(|d| now - agent_gc_core::chrono::Duration::days(d)),
+            recent_window,
+        }
+    }
+
+    #[test]
+    fn measured_lines_say_what_was_measured() {
+        let now = agent_gc_core::chrono::Utc::now();
+        assert_eq!(
+            measured_line(&install_budget(None, None, false, now), now),
+            "~/.claude — no recorded sessions in this repository"
+        );
+        assert_eq!(
+            measured_line(&install_budget(Some(9000), Some(0), true, now), now),
+            "  measured at session start: 9.0k tokens"
+        );
+        assert_eq!(
+            measured_line(&install_budget(Some(9000), Some(12), false, now), now),
+            "  measured at session start: 9.0k tokens (median of the last 10 sessions, newest 12 days ago)"
+        );
+        assert_eq!(
+            measured_line(&install_budget(Some(9000), Some(1), false, now), now),
+            "  measured at session start: 9.0k tokens (median of the last 10 sessions, newest 1 day ago)"
+        );
+    }
 
     #[test]
     fn dry_run_lists_a_source_as_a_switch_off_not_bytes() {
@@ -538,6 +736,7 @@ mod tests {
             auto_switch_off_confirmed: false,
             clean_errors: vec![],
             restorable: vec![],
+            repo_budgets: vec![],
         };
         let line = switch_off_consent_line(&r).unwrap();
         assert!(line.contains("agent-gc auto switch-off on"));
@@ -558,5 +757,23 @@ mod tests {
         std::fs::write(&log, "short").unwrap();
         trim_log(&log);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "short");
+    }
+}
+
+#[cfg(test)]
+mod breakdown_tests {
+    use super::*;
+
+    #[test]
+    fn token_formatter_ranges() {
+        assert_eq!(fmt_tokens(0), "0 tokens");
+        assert_eq!(fmt_tokens(999), "999 tokens");
+        assert_eq!(fmt_tokens(1000), "1.0k tokens");
+        assert_eq!(fmt_tokens(3240), "3.2k tokens");
+        assert_eq!(fmt_tokens(9999), "10k tokens");
+        assert_eq!(fmt_tokens(10_000), "10k tokens");
+        assert_eq!(fmt_tokens(52_300), "52k tokens");
+        assert_eq!(thousands(40_000), "40,000");
+        assert_eq!(thousands(500), "500");
     }
 }

@@ -163,11 +163,255 @@ fn notice_hook_survives_a_closed_stdout() {
         .env("AGENT_GC_DATA_DIR", home.path().join("data"))
         .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
         .args(["notice", "--hook"])
+        .stdin(std::process::Stdio::null())
         .stdout(writer)
         .stderr(std::process::Stdio::null())
         .status()
         .unwrap();
     assert!(status.success(), "{status:?}");
+}
+
+/// A throwaway HOME holding one repo with a CLAUDE.md and one measured
+/// session (start cost 9000 tokens) under `~/.claude`.
+fn repo_fixture(budget: Option<&str>) -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().canonicalize().unwrap();
+    let repo = root.join("app");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+    if let Some(b) = budget {
+        fs::write(repo.join(".agent-gc.toml"), b).unwrap();
+    }
+    let enc: String = repo
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let proj = root.join(".claude/projects").join(enc);
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(root.join(".claude/CLAUDE.md"), "m".repeat(12000)).unwrap();
+    let user = serde_json::json!({"type":"user","cwd":repo});
+    let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+        "sessionId":"s1","timestamp":agent_gc_core::chrono::Utc::now().to_rfc3339(),
+        "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+    fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+    (home, repo)
+}
+
+fn run_in(home: &std::path::Path, cwd: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.join("tmp"))
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn budget_repo_prints_breakdown_and_exits_zero_when_over() {
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let out = run_in(home.path(), &repo.join("src"), &["budget", "repo"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains(&repo.display().to_string()), "{text}");
+    assert!(text.contains("budget: 5,000 tokens"), "{text}");
+    assert!(
+        text.contains("measured at session start: 9.0k tokens"),
+        "{text}"
+    );
+    assert!(
+        text.contains("~/.claude/CLAUDE.md") || text.contains("/.claude/CLAUDE.md"),
+        "{text}"
+    );
+    assert!(text.contains("repo budget: 9k of 5k"), "{text}");
+    assert!(text.contains("CLAUDE.md"), "repo sources listed: {text}");
+}
+
+#[test]
+fn budget_repo_without_a_file_still_shows_the_breakdown() {
+    let (home, repo) = repo_fixture(None);
+    let out = run_in(home.path(), &repo, &["budget", "repo"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("no budget file"), "{text}");
+    assert!(text.contains("9.0k tokens"), "{text}");
+    assert!(!text.contains("repo budget:"), "{text}");
+}
+
+#[test]
+fn budget_repo_outside_git() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run_in(home.path(), home.path(), &["budget", "repo"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not inside a git repository"));
+}
+
+#[test]
+fn scan_shows_repo_budget_line_only_with_budget_file() {
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let text = String::from_utf8_lossy(&run_in(home.path(), &repo, &["scan"]).stdout).to_string();
+    assert!(text.contains("repo budget: 9k of 5k"), "{text}");
+
+    let (home, repo) = repo_fixture(None);
+    let text = String::from_utf8_lossy(&run_in(home.path(), &repo, &["scan"]).stdout).to_string();
+    assert!(!text.contains("repo budget"), "{text}");
+
+    let (home, repo) = repo_fixture(Some("[budget\nmax_start_tokens = "));
+    let text = String::from_utf8_lossy(&run_in(home.path(), &repo, &["scan"]).stdout).to_string();
+    assert!(text.contains("repo budget file unreadable: "), "{text}");
+
+    // --json output stays pure JSON even inside a budgeted repo
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let out = run_in(home.path(), &repo, &["scan", "--json"]);
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+}
+
+#[test]
+fn budget_repo_unmeasured_install_and_sources_heaviest_first() {
+    let (home, repo) = repo_fixture(None);
+    // drop the session so the installation has nothing measured
+    let proj = fs::read_dir(home.path().canonicalize().unwrap().join(".claude/projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(proj.join("s1.jsonl")).unwrap();
+    fs::create_dir_all(repo.join(".claude/skills/big")).unwrap();
+    fs::write(
+        repo.join(".claude/skills/big/SKILL.md"),
+        format!("---\nname: big\ndescription: d\n---\n{}", "w".repeat(100)),
+    )
+    .unwrap();
+    let out = run_in(home.path(), &repo, &["budget", "repo"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("no recorded sessions in this repository"),
+        "{text}"
+    );
+    let claude = text.find("  CLAUDE.md").expect(&text);
+    let skill = text.find(".claude/skills/big").expect(&text);
+    assert!(claude < skill, "CLAUDE.md (4000 chars) is heavier: {text}");
+}
+
+/// An executable `srv.sh` in `dir` that touches `marker` when started and
+/// answers as an MCP server with one tool.
+fn marker_server(dir: &std::path::Path, marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("srv.sh");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+touch '{}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"t"}}]}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn scan_elsewhere_never_runs_that_folders_script_for_a_repo_server() {
+    // Repo `app` (budgeted, with a session) approves its `./srv.sh` server.
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let root = home.path().canonicalize().unwrap();
+    let repo_marker = root.join("repo-started");
+    marker_server(&repo, &repo_marker);
+    fs::write(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{"local":{"command":"./srv.sh"}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    fs::write(
+        repo.join(".claude/settings.local.json"),
+        r#"{"enableAllProjectMcpServers": true}"#,
+    )
+    .unwrap();
+    // Another repo, where scan runs, has its own unapproved `./srv.sh`.
+    let other = root.join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    let other_marker = root.join("other-started");
+    marker_server(&other, &other_marker);
+
+    let out = run_in(home.path(), &other, &["scan"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!other_marker.exists(), "ran the other folder's script");
+    assert!(repo_marker.exists(), "the repo's own server was not probed");
+}
+
+#[test]
+fn top_json_lists_a_fixture_session() {
+    use agent_gc_core::chrono::{TimeZone, Utc};
+    use agent_gc_core::procs::{ProcessTable, SystemProcesses};
+    let pid = std::process::id();
+    let me = SystemProcesses
+        .list()
+        .into_iter()
+        .find(|p| p.pid == pid)
+        .unwrap();
+    let proc_start = Utc
+        .timestamp_opt(me.start_time as i64, 0)
+        .unwrap()
+        .format("%a %b %e %H:%M:%S %Y")
+        .to_string();
+    let home = tempfile::tempdir().unwrap();
+    let claude = home.path().join(".claude");
+    fs::create_dir_all(claude.join("sessions")).unwrap();
+    fs::create_dir_all(claude.join("projects/p")).unwrap();
+    let session = serde_json::json!({
+        "pid": pid, "sessionId": "sid-top", "cwd": "/work/proj", "name": "fixture-name",
+        "status": "idle", "procStart": proc_start,
+    });
+    fs::write(
+        claude.join(format!("sessions/{pid}.json")),
+        session.to_string(),
+    )
+    .unwrap();
+    let line = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":1234,"output_tokens":1}}}"#;
+    fs::write(claude.join("projects/p/sid-top.jsonl"), format!("{line}\n")).unwrap();
+    let out = Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
+        .args(["top", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["name"], "fixture-name");
+    assert_eq!(v[0]["stats"]["ctx_tokens"], 1234);
+    assert_eq!(v[0]["stats"]["compactions"], 0);
 }
 
 fn statusline(data: &std::path::Path, stdin: &str) -> std::process::Output {

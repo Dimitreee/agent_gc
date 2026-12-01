@@ -1,4 +1,4 @@
-import type { CleanedSummary, Report, GarbageItem, GraveyardEntry, Source } from "./api";
+import type { CleanedSummary, RepoBudgetLine, Report, GarbageItem, GraveyardEntry, Source } from "./api";
 import { t, type Lang } from "./i18n";
 
 /** Confirmed automatic mode before it could switch sources off: ask again. */
@@ -62,4 +62,10 @@ export function nothingCleaned(c: CleanedSummary): boolean {
 export function garbageRow(g: GarbageItem, lang: Lang): { label: string; size: string } {
   if (g.kind === "ContextSource") return { label: `${t(lang, "switchOffItem")} · ${g.label}`, size: "" };
   return { label: g.label, size: formatBytes(g.bytes) };
+}
+
+/** An over-budget repository row: `app · ~/.claude-work` and the budget line. */
+export function repoBudgetRow(b: RepoBudgetLine): { label: string; line: string } {
+  const name = b.repo.split("/").filter(Boolean).pop() ?? b.repo;
+  return { label: `${name} · ${b.install}`, line: b.line };
 }

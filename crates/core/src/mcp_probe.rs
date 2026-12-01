@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -30,7 +31,32 @@ pub fn probe_stdio(
     env: &HashMap<String, String>,
     timeout: Duration,
 ) -> Probe {
-    let child = Command::new(command)
+    probe_stdio_in(command, args, env, None, timeout)
+}
+
+/// [`probe_stdio`] started in `dir` when given, as Claude Code starts a
+/// project's `.mcp.json` server from the project: a relative command
+/// (`./srv.sh`) and relative paths resolve there, never in our own working
+/// directory.
+pub fn probe_stdio_in(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    dir: Option<&Path>,
+    timeout: Duration,
+) -> Probe {
+    let mut cmd = match dir {
+        // A relative path with a slash names a file in `dir`; a bare name is
+        // looked up on PATH as usual.
+        Some(d) if command.contains('/') && Path::new(command).is_relative() => {
+            Command::new(d.join(command))
+        }
+        _ => Command::new(command),
+    };
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    let child = cmd
         .args(args)
         .envs(env)
         .stdin(Stdio::piped())
@@ -106,15 +132,25 @@ fn kill_group(child: &mut Child) {
     let _ = child.wait();
 }
 
-pub(crate) fn cache_key(config: &Value) -> String {
-    format!(
-        "mcp-probe:{}",
-        serde_json::json!([config["command"], config["args"], config["env"]])
-    )
+/// The cache key of a server's probe: its command, args and env, plus the
+/// directory it starts in when that is a repository (`dir`), so two repos
+/// with the same relative config never share a result. Machine servers
+/// (`dir` `None`) keep the key they always had.
+pub(crate) fn cache_key(config: &Value, dir: Option<&Path>) -> String {
+    let mut key = vec![
+        config["command"].clone(),
+        config["args"].clone(),
+        config["env"].clone(),
+    ];
+    if let Some(d) = dir {
+        key.push(Value::String(d.display().to_string()));
+    }
+    format!("mcp-probe:{}", Value::Array(key))
 }
 
-/// Probe many servers at once: cached results first, the rest in parallel.
-pub fn probe_many(configs: &[Value], store: &Store) -> Vec<Probe> {
+/// Probe many servers at once, started in `dir` when given: cached results
+/// first, the rest in parallel.
+pub fn probe_many(configs: &[Value], dir: Option<&Path>, store: &Store) -> Vec<Probe> {
     let mut results: Vec<Option<Probe>> = configs
         .iter()
         .map(|c| {
@@ -123,7 +159,7 @@ pub fn probe_many(configs: &[Value], store: &Store) -> Vec<Probe> {
                 return Some(Probe::Remote);
             }
             store
-                .cache_get(&cache_key(c))
+                .cache_get(&cache_key(c, dir))
                 .and_then(|v| serde_json::from_value(v).ok())
         })
         .collect();
@@ -134,14 +170,14 @@ pub fn probe_many(configs: &[Value], store: &Store) -> Vec<Probe> {
             .filter(|(_, r)| r.is_none())
             .map(|(i, _)| {
                 let c = &configs[i];
-                scope.spawn(move || (i, probe_uncached(c)))
+                scope.spawn(move || (i, probe_uncached(c, dir)))
             })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
     for (i, probe) in fresh {
         if let Ok(v) = serde_json::to_value(&probe) {
-            let _ = store.cache_put(&cache_key(&configs[i]), v, CACHE_TTL);
+            let _ = store.cache_put(&cache_key(&configs[i], dir), v, CACHE_TTL);
         }
         results[i] = Some(probe);
     }
@@ -151,7 +187,7 @@ pub fn probe_many(configs: &[Value], store: &Store) -> Vec<Probe> {
         .collect()
 }
 
-fn probe_uncached(config: &Value) -> Probe {
+fn probe_uncached(config: &Value, dir: Option<&Path>) -> Probe {
     let Some(command) = config["command"].as_str() else {
         return Probe::Remote;
     };
@@ -167,29 +203,83 @@ fn probe_uncached(config: &Value) -> Probe {
         .flatten()
         .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
         .collect();
-    probe_stdio(command, &args, &env, PROBE_TIMEOUT)
+    probe_stdio_in(command, &args, &env, dir, PROBE_TIMEOUT)
 }
 
 /// Probe a server from its config entry (`{"command", "args", "env"}` or
 /// `{"type": "http"|"sse", "url"}`), cached for 24 h.
 pub fn probe_config(config: &Value, store: &Store) -> Probe {
+    probe_config_in(config, None, store)
+}
+
+/// [`probe_config`] for a server started in `dir` (a repository's
+/// `.mcp.json` server), cached under a key that includes `dir`.
+pub fn probe_config_in(config: &Value, dir: Option<&Path>, store: &Store) -> Probe {
     let kind = config["type"].as_str().unwrap_or("stdio");
-    let Some(command) = config["command"].as_str().filter(|_| kind == "stdio") else {
+    if kind != "stdio" || config["command"].as_str().is_none() {
         return Probe::Remote;
-    };
-    let key = cache_key(config);
+    }
+    let key = cache_key(config, dir);
     if let Some(p) = store
         .cache_get(&key)
         .and_then(|v| serde_json::from_value(v).ok())
     {
         return p;
     }
-    let _ = command;
-    let probe = probe_uncached(config);
+    let probe = probe_uncached(config, dir);
     if let Ok(v) = serde_json::to_value(&probe) {
         let _ = store.cache_put(&key, v, CACHE_TTL);
     }
     probe
+}
+
+/// How MCP servers are sized: by starting the ones not yet probed, or from
+/// cached results only (nothing is started; an unknown server is `None`).
+pub enum Probing<'a> {
+    Start(&'a Store),
+    Cached(HashMap<String, Probe>),
+}
+
+impl<'a> Probing<'a> {
+    /// Cached results only, read once.
+    pub fn cached(store: &Store) -> Probing<'static> {
+        Probing::Cached(
+            store
+                .cache_prefixed("mcp-probe:")
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, serde_json::from_value(v).ok()?)))
+                .collect(),
+        )
+    }
+
+    /// Probe these servers up front, in parallel, when starting is allowed.
+    pub fn prepare(&self, configs: &[Value]) {
+        self.prepare_in(configs, None)
+    }
+
+    /// The same for servers started in `dir` (a repository's root).
+    pub fn prepare_in(&self, configs: &[Value], dir: Option<&Path>) {
+        if let Probing::Start(store) = self {
+            probe_many(configs, dir, store);
+        }
+    }
+
+    pub fn get(&self, config: &Value) -> Option<Probe> {
+        self.get_in(config, None)
+    }
+
+    /// The probe of a server started in `dir` (a repository's root), looked
+    /// up under the same directory-aware key it was cached under.
+    pub fn get_in(&self, config: &Value, dir: Option<&Path>) -> Option<Probe> {
+        let kind = config["type"].as_str().unwrap_or("stdio");
+        if kind != "stdio" || config["command"].as_str().is_none() {
+            return Some(Probe::Remote);
+        }
+        match self {
+            Probing::Start(store) => Some(probe_config_in(config, dir, store)),
+            Probing::Cached(known) => known.get(&cache_key(config, dir)).cloned(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -303,7 +393,7 @@ mod tests {
         let mut all = configs.clone();
         all.push(serde_json::json!({"type": "http", "url": "https://example.com"}));
         // Shorter timeout through a direct call would need a parameter; 3 s sleepers exit before the 10 s timeout.
-        let out = probe_many(&all, &store);
+        let out = probe_many(&all, None, &store);
         assert_eq!(out.len(), 4);
         assert_eq!(out[3], Probe::Remote);
         assert!(
@@ -311,6 +401,63 @@ mod tests {
             "took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn cached_probing_starts_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path().join("s")).unwrap();
+        let marker = d.path().join("started");
+        let config = serde_json::json!({"command": "bash",
+            "args": ["-c", format!("touch '{}'", marker.display())]});
+        let known = serde_json::json!({"command": fixture("fake_mcp.sh"), "args": []});
+        probe_config(&known, &store);
+        let p = Probing::cached(&store);
+        p.prepare(std::slice::from_ref(&config));
+        assert_eq!(p.get(&config), None);
+        assert!(matches!(p.get(&known), Some(Probe::Tools { count: 2, .. })));
+        assert_eq!(
+            p.get(&serde_json::json!({"type": "http", "url": "https://x"})),
+            Some(Probe::Remote)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn machine_key_unchanged_repo_key_includes_the_dir() {
+        let c = serde_json::json!({"command": "./srv.sh", "args": ["x"]});
+        assert_eq!(cache_key(&c, None), r#"mcp-probe:["./srv.sh",["x"],null]"#);
+        let a = cache_key(&c, Some(Path::new("/w/a")));
+        let b = cache_key(&c, Some(Path::new("/w/b")));
+        assert!(a.starts_with("mcp-probe:") && a.contains("/w/a"));
+        assert_ne!(a, b);
+        assert_ne!(a, cache_key(&c, None));
+    }
+
+    #[test]
+    fn relative_command_starts_in_the_given_dir() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::copy(fixture("fake_mcp.sh"), d.path().join("srv.sh")).unwrap();
+        let p = probe_stdio_in(
+            "./srv.sh",
+            &[],
+            &HashMap::new(),
+            Some(d.path()),
+            Duration::from_secs(5),
+        );
+        assert!(matches!(p, Probe::Tools { count: 2, .. }), "{p:?}");
+        // Relative args resolve there too: the server runs with `dir` as cwd.
+        let marker = d.path().join("here");
+        let args = vec!["-c".to_string(), "touch here".to_string()];
+        probe_stdio_in(
+            "bash",
+            &args,
+            &HashMap::new(),
+            Some(d.path()),
+            Duration::from_secs(2),
+        );
+        assert!(marker.exists());
     }
 
     #[test]
@@ -322,7 +469,7 @@ mod tests {
         assert!(matches!(first, Probe::Tools { count: 2, .. }));
         // A cached result is returned even when the server would now fail.
         std::fs::write(d.path().join("marker"), "").unwrap();
-        let cached = store.cache_get(&cache_key(&config));
+        let cached = store.cache_get(&cache_key(&config, None));
         assert!(cached.is_some());
     }
 }

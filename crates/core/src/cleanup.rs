@@ -101,7 +101,9 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn set_mtime(path: &Path, t: SystemTime) {
-        fs::set_times(path, fs::FileTimes::new().set_modified(t)).unwrap();
+        // `File::set_modified` (stable since 1.75), not `fs::set_times`:
+        // CI images can ship an older stable. Works on directories too.
+        fs::File::open(path).unwrap().set_modified(t).unwrap();
     }
 
     #[test]

@@ -28,6 +28,12 @@ pub struct Settings {
     /// the user's choice.
     #[serde(default)]
     pub autostart_set: bool,
+    /// Context size where `top` turns a row yellow (default 150_000).
+    #[serde(default)]
+    pub top_warn_tokens: Option<u32>,
+    /// Context size where `top` turns a row red (default 300_000).
+    #[serde(default)]
+    pub top_alert_tokens: Option<u32>,
     /// Start-cost budget per installation id: unused context sources are
     /// switched off, heaviest first, only until the start cost fits.
     #[serde(default)]
@@ -283,6 +289,15 @@ impl Store {
         all.get(key)
             .filter(|e| e.expires > Utc::now())
             .map(|e| e.value.clone())
+    }
+    /// Every live entry whose key starts with `prefix`, from one read.
+    pub fn cache_prefixed(&self, prefix: &str) -> Vec<(String, Value)> {
+        let all: BTreeMap<String, CacheEntry> = self.read("cache.json");
+        let now = Utc::now();
+        all.into_iter()
+            .filter(|(k, e)| k.starts_with(prefix) && e.expires > now)
+            .map(|(k, e)| (k, e.value))
+            .collect()
     }
     pub fn cache_put(&self, key: &str, value: Value, ttl: Duration) -> Result<()> {
         let mut all: BTreeMap<String, CacheEntry> = self.read("cache.json");
