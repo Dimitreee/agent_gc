@@ -1164,15 +1164,61 @@ fn sched_statusline_works_for_config_dir_with_space() {
     );
 }
 
-/// Runs `command` (an installed status line) under `sh` with `home` as HOME,
-/// counting the processes whose command line names `marker` while it runs.
-/// Returns (stdout, the most such processes seen, elapsed).
+/// Kills every process whose command line names `marker` when dropped,
+/// until none is left: a test that fails must not leave a runaway chain.
+struct Reaper(String);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        for _ in 0..200 {
+            let _ = std::process::Command::new("pkill")
+                .args(["-9", "-f", &self.0])
+                .status();
+            let left = std::process::Command::new("pgrep")
+                .args(["-f", &self.0])
+                .output()
+                .map(|o| o.stdout.is_empty())
+                .unwrap_or(true);
+            if left {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("processes matching {} survived", self.0);
+    }
+}
+
+fn pids(args: &[&str]) -> std::collections::BTreeSet<String> {
+    std::process::Command::new("pgrep")
+        .args(args)
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// agent-gc processes whose command line names `marker`.
+fn agent_gc_count(marker: &str) -> usize {
+    let named = pids(&["-x", "agent-gc"]);
+    pids(&["-f", marker]).intersection(&named).count()
+}
+
+/// Runs `command` (an installed status line) under `sh` with `home` as HOME.
+/// A watchdog stops it (and everything naming `marker`) as soon as more
+/// than `limit` agent-gc processes name `marker`. Returns (stdout, the most
+/// agent-gc processes seen, elapsed).
 fn run_counting(
     command: &str,
     home: &std::path::Path,
     marker: &str,
+    limit: usize,
 ) -> (String, usize, std::time::Duration) {
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
+    let reaper = Reaper(marker.to_string());
     let start = std::time::Instant::now();
     let mut child = std::process::Command::new("sh")
         .arg("-c")
@@ -1192,40 +1238,58 @@ fn run_counting(
             br#"{"session_id":"s","rate_limits":{"five_hour":{"used_percentage":42,"resets_at":4102444800}}}"#,
         )
         .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
     let mut most = 0;
     while child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 8 {
-        let out = std::process::Command::new("pgrep")
-            .args(["-f", marker])
-            .output()
-            .unwrap();
-        most = most.max(String::from_utf8_lossy(&out.stdout).lines().count());
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        most = most.max(agent_gc_count(marker));
+        if most > limit {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let _ = child.kill();
-    let out = child.wait_with_output().unwrap();
-    (
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        most,
-        start.elapsed(),
-    )
+    let _ = child.wait();
+    drop(reaper);
+    let out = reader.join().unwrap_or_default();
+    (out, most, start.elapsed())
+}
+
+/// A temp HOME with a data folder whose path is unique to this run (the
+/// marker every process of the run names), and our installed command.
+fn statusline_home() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join(format!(
+        "data-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&data).unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("agent-gc");
+    let ours = format!(
+        "'{}' statusline --install claude:~/.claude --data-dir '{}'",
+        bin.display(),
+        data.display()
+    );
+    let marker = data.display().to_string();
+    (home, data, ours, marker)
 }
 
 #[test]
 fn status_line_never_calls_itself_without_end() {
-    let home = tempfile::tempdir().unwrap();
-    let data = home.path().join("data");
-    fs::create_dir_all(&data).unwrap();
+    let (home, data, ours, marker) = statusline_home();
     let bin = assert_cmd::cargo::cargo_bin("agent-gc");
-    let q = |p: &std::path::Path| format!("'{}'", p.display());
-    let ours = format!(
-        "{} statusline --install claude:~/.claude --data-dir {}",
-        q(&bin),
-        q(&data)
-    );
     let cfg = home.path().join(".claude").display().to_string();
     // 1. Old `sched on`, then the old `limits on`: sched's former line saved
     //    as the user's, the user's real line still in prev_status_line.
-    let legacy = format!("{} sched --statusline --install '{cfg}'", q(&bin));
+    let legacy = format!("'{}' sched --statusline --install '{cfg}'", bin.display());
     fs::write(
         data.join("settings.json"),
         serde_json::json!({
@@ -1235,10 +1299,9 @@ fn status_line_never_calls_itself_without_end() {
         .to_string(),
     )
     .unwrap();
-    let marker = data.display().to_string();
-    let (out, most, took) = run_counting(&ours, home.path(), &marker);
+    let (out, most, took) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
     assert_eq!(out, "mine \u{b7} 5h 42%\n");
-    assert!(most <= 3, "{most} processes");
     assert!(took.as_secs() < 5, "{took:?}");
     // 2. A user line that runs ours through a script no matcher can see:
     //    the guard stops the nested run from running a wrapped command.
@@ -1247,12 +1310,54 @@ fn status_line_never_calls_itself_without_end() {
     fs::write(
         data.join("settings.json"),
         serde_json::json!({"wrapped_status_line": {"claude:~/.claude":
-            {"type": "command", "command": format!("sh {}", q(&script))}}})
+            {"type": "command", "command": format!("sh '{}'", script.display())}}})
         .to_string(),
     )
     .unwrap();
-    let (out, most, took) = run_counting(&ours, home.path(), &marker);
+    let (out, most, took) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
     assert_eq!(out, "5h 42% \u{b7} 5h 42%\n");
-    assert!(most <= 4, "{most} processes");
     assert!(took.as_secs() < 5, "{took:?}");
+    assert_eq!(agent_gc_count(&marker), 0);
+}
+
+/// A saved line that strips the guard variable and hides from the matcher
+/// behind a script: only the process ancestry can stop it.
+fn guard_strip_is_bounded(strip: &str) {
+    let (home, data, ours, marker) = statusline_home();
+    let script = home.path().join("wrap.sh");
+    fs::write(&script, format!("exec {strip} {ours}\n")).unwrap();
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({"wrapped_status_line": {"claude:~/.claude":
+            {"type": "command", "command": format!("sh '{}'", script.display())}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (out, most, took) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
+    assert_eq!(out, "5h 42% \u{b7} 5h 42%\n");
+    assert!(took.as_secs() < 5, "{took:?}");
+    assert_eq!(agent_gc_count(&marker), 0);
+    // And written plainly, the matcher alone refuses it.
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({"wrapped_status_line": {"claude:~/.claude":
+            {"type": "command", "command": format!("{strip} {ours}")}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (out, most, _) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
+    assert_eq!(out, "5h 42%\n");
+}
+
+#[test]
+fn env_u_guard_strip_is_bounded() {
+    guard_strip_is_bounded("env -u AGENT_GC_IN_STATUSLINE");
+}
+
+#[test]
+fn env_i_guard_strip_is_bounded() {
+    guard_strip_is_bounded("env -i PATH=/usr/bin:/bin");
 }

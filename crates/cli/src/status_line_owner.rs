@@ -172,6 +172,55 @@ fn simple_commands(cmd: &str) -> Vec<Vec<String>> {
     out
 }
 
+/// Index of the program a simple command runs: past `NAME=VALUE`
+/// assignments, `exec`, `command`, `nohup`, and `env` (by file name) with its
+/// options (`-i`, `-u NAME`, `-C DIR`, `-S STRING`, `--`, `NAME=VALUE`).
+fn command_word(words: &[String]) -> Option<usize> {
+    let base = |w: &str| {
+        Path::new(w)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        let assignment = w.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if assignment {
+            i += 1;
+            continue;
+        }
+        match base(w).as_str() {
+            "exec" | "command" | "nohup" => i += 1,
+            "env" => {
+                i += 1;
+                while let Some(o) = words.get(i).map(String::as_str) {
+                    if o == "--" {
+                        i += 1;
+                        break;
+                    }
+                    if matches!(
+                        o,
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
+                    ) {
+                        i += 2;
+                    } else if o.starts_with('-')
+                        || o.split_once('=').is_some_and(|(k, _)| !k.is_empty())
+                    {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return Some(i),
+        }
+    }
+    None
+}
+
 /// Does this command run an agent-gc status line (`statusline` or
 /// `sched --statusline`) anywhere in it: piped, chained, or inside a quoted
 /// `sh -c` script? Such a line must never be run by our status line.
@@ -187,16 +236,14 @@ pub fn wraps_our_status_line(command: &str) -> bool {
             {
                 return true;
             }
-            let mut it = words.iter().skip_while(|w| {
-                w.contains('=') || matches!(w.as_str(), "exec" | "env" | "command" | "nohup")
-            });
-            let Some(exe) = it.next() else {
+            let Some(at) = command_word(words) else {
                 return false;
             };
+            let exe = &words[at];
             if Path::new(exe).file_name().is_none_or(|n| n != "agent-gc") {
                 return false;
             }
-            let rest: Vec<&String> = it.collect();
+            let rest: Vec<&String> = words[at + 1..].iter().collect();
             match rest.first().map(|w| w.as_str()) {
                 Some("statusline") => true,
                 Some("sched") => rest.iter().any(|w| *w == "--statusline"),
@@ -649,6 +696,27 @@ mod tests {
                 assert!(e.store.settings().wrapped_status_line.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn env_options_do_not_hide_our_status_line() {
+        use super::wraps_our_status_line as w;
+        assert!(w(
+            "env -u AGENT_GC_IN_STATUSLINE /opt/bin/agent-gc statusline --install x"
+        ));
+        assert!(w(
+            "/usr/bin/env -i PATH=/bin HOME=/h '/a b/agent-gc' statusline --install x"
+        ));
+        assert!(w("env -- agent-gc sched --statusline --install /c"));
+        assert!(w("env -S '/opt/bin/agent-gc statusline --install x'"));
+        assert!(w(
+            "env --unset=AGENT_GC_IN_STATUSLINE -C /tmp agent-gc statusline --install x"
+        ));
+        assert!(w(
+            "x | /usr/bin/env -uAGENT_GC_IN_STATUSLINE agent-gc statusline --install x"
+        ));
+        assert!(!w("env -i PATH=/bin ~/bin/line.sh"));
+        assert!(!w("/usr/bin/env node ~/line.js agent-gc statusline"));
     }
 
     #[test]

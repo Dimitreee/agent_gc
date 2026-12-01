@@ -262,6 +262,7 @@ pub fn line_for(
     line_with(input, install_id, None, data_dir, now, run)
 }
 
+#[cfg(test)]
 fn line_with(
     input: &[u8],
     install_id: &str,
@@ -279,6 +280,7 @@ fn line_with(
 pub const GUARD: &str = "AGENT_GC_IN_STATUSLINE";
 
 /// The line as `main` computes it, with the environment given.
+#[allow(clippy::too_many_arguments)]
 pub fn line_in_env(
     input: &[u8],
     install_id: &str,
@@ -286,16 +288,22 @@ pub fn line_in_env(
     data_dir: Option<&Path>,
     env: &std::collections::HashMap<String, String>,
     now: DateTime<Utc>,
+    nested: &dyn Fn() -> bool,
     run: &dyn Fn(&str, &[u8]) -> Wrapped,
 ) -> String {
     // Inside another agent-gc status line: never run a wrapped command, so
     // a line that (indirectly) wraps ours cannot call itself without end.
+    // The variable is the fast path; `nested` (the process ancestry) cannot
+    // be stripped by `env -i` and is asked only when there is a command.
     if env.get(GUARD).is_some_and(|v| !v.is_empty()) {
         return render(input, None, data_dir, install_id, now, run);
     }
     let derived = legacy_dir_for(install_id, env.get("HOME").map(String::as_str));
     let legacy = legacy_dir.or(derived.as_deref());
-    line_with(input, install_id, legacy, data_dir, now, run)
+    let wrapped = data_dir
+        .and_then(|d| wrapped_command(d, install_id, legacy))
+        .filter(|_| !nested());
+    render(input, wrapped.as_deref(), data_dir, install_id, now, run)
 }
 
 /// The config dir an older `sched on` keyed its saved line by, for a Claude
@@ -345,6 +353,12 @@ pub fn main_with(install_id: &str, data_dir_arg: Option<&str>, legacy_dir: Optio
             data_dir.as_deref(),
             &env,
             Utc::now(),
+            &|| {
+                agent_gc_core::procs::has_statusline_ancestor(
+                    std::process::id(),
+                    &agent_gc_core::procs::SystemAncestors,
+                )
+            },
             &|c, i| run_wrapped(c, i, WRAPPED_LIMIT),
         )
     };
@@ -676,6 +690,7 @@ mod tests {
             Some(d.path()),
             &env_home("/h"),
             Utc::now(),
+            &|| false,
             &run,
         );
         assert_eq!(ran.into_inner(), ["echo mine"]);
@@ -700,6 +715,22 @@ mod tests {
                 Some(d.path()),
                 &env,
                 Utc::now(),
+                &|| false,
+                &boom
+            ),
+            "5h 42% \u{b7} 7d 18%"
+        );
+        // Under another status line (process ancestry), even without the
+        // variable, nothing is run.
+        assert_eq!(
+            line_in_env(
+                &input(42.0, 18.0),
+                "inst",
+                None,
+                Some(d.path()),
+                &env_home("/h"),
+                Utc::now(),
+                &|| true,
                 &boom
             ),
             "5h 42% \u{b7} 7d 18%"
@@ -737,6 +768,7 @@ mod tests {
                     Some(d.path()),
                     &env_home("/h"),
                     Utc::now(),
+                    &|| false,
                     &boom
                 ),
                 "5h 1% \u{b7} 7d 2%",

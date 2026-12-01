@@ -386,9 +386,179 @@ pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<()> 
     Ok(())
 }
 
+/// One process as the ancestry walk needs it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ancestor {
+    pub ppid: u32,
+    /// Process name (executable file name).
+    pub name: String,
+    /// Arguments, `args[0]` being the program as started.
+    pub args: Vec<String>,
+}
+
+/// Looks up one process by pid.
+pub trait AncestorLookup {
+    fn get(&self, pid: u32) -> Option<Ancestor>;
+}
+
+/// The system process table, one process at a time.
+pub struct SystemAncestors;
+
+impl AncestorLookup for SystemAncestors {
+    fn get(&self, pid: u32) -> Option<Ancestor> {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new();
+        let pid = Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            false,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+        let p = sys.process(pid)?;
+        Some(Ancestor {
+            ppid: p.parent().map_or(0, |x| x.as_u32()),
+            name: p.name().to_string_lossy().into_owned(),
+            args: p
+                .cmd()
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect(),
+        })
+    }
+}
+
+/// Is this process itself an agent-gc status line run (`agent-gc statusline
+/// …` or the `agent-gc sched --statusline …` alias)? A shell running one
+/// (`sh -c '…'`) does not count: Claude Code may start the top-level line
+/// that way.
+pub fn is_statusline_process(p: &Ancestor) -> bool {
+    let named = |t: &str| Path::new(t).file_name().is_some_and(|n| n == "agent-gc");
+    let Some(first) = p.args.first() else {
+        return false;
+    };
+    if !named(first) && p.name != "agent-gc" {
+        return false;
+    }
+    match p.args.get(1).map(String::as_str) {
+        Some("statusline") => true,
+        Some("sched") => p.args.iter().any(|a| a == "--statusline"),
+        _ => false,
+    }
+}
+
+/// Is `pid` running under an agent-gc status line (any of up to 16
+/// ancestors)? Cannot be fooled by a cleared environment.
+pub fn has_statusline_ancestor(pid: u32, lookup: &dyn AncestorLookup) -> bool {
+    let mut seen = vec![pid];
+    let mut cur = match lookup.get(pid) {
+        Some(p) => p.ppid,
+        None => return false,
+    };
+    for _ in 0..16 {
+        if cur == 0 || seen.contains(&cur) {
+            return false;
+        }
+        seen.push(cur);
+        let Some(p) = lookup.get(cur) else {
+            return false;
+        };
+        if is_statusline_process(&p) {
+            return true;
+        }
+        cur = p.ppid;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    struct Table(HashMap<u32, Ancestor>);
+    impl AncestorLookup for Table {
+        fn get(&self, pid: u32) -> Option<Ancestor> {
+            self.0.get(&pid).cloned()
+        }
+    }
+    fn anc(ppid: u32, name: &str, args: &[&str]) -> Ancestor {
+        Ancestor {
+            ppid,
+            name: name.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn statusline_ancestor_found_through_shells_and_env() {
+        let gc = "/a b/agent-gc";
+        let t = Table(HashMap::from([
+            (
+                10,
+                anc(9, "agent-gc", &[gc, "statusline", "--install", "x"]),
+            ),
+            (9, anc(8, "env", &["env", "-i", gc, "statusline"])),
+            (8, anc(7, "sh", &["sh", "-c", "env -i x"])),
+            (
+                7,
+                anc(
+                    6,
+                    "agent-gc",
+                    &[gc, "statusline", "--install", "x", "--data-dir", "/d"],
+                ),
+            ),
+            (6, anc(1, "claude", &["claude"])),
+            (1, anc(0, "launchd", &["/sbin/launchd"])),
+        ]));
+        assert!(has_statusline_ancestor(10, &t));
+        // The top-level run: its ancestors are a shell and Claude Code.
+        let top = Table(HashMap::from([
+            (
+                10,
+                anc(9, "agent-gc", &[gc, "statusline", "--install", "x"]),
+            ),
+            (
+                9,
+                anc(6, "sh", &["sh", "-c", "/a/agent-gc statusline --install x"]),
+            ),
+            (6, anc(1, "claude", &["claude"])),
+            (1, anc(0, "launchd", &["/sbin/launchd"])),
+        ]));
+        assert!(!has_statusline_ancestor(10, &top));
+        // The alias form counts; other agent-gc runs do not.
+        let alias = anc(
+            0,
+            "agent-gc",
+            &[gc, "sched", "--statusline", "--install", "/c"],
+        );
+        assert!(is_statusline_process(&alias));
+        assert!(!is_statusline_process(&anc(
+            0,
+            "agent-gc",
+            &[gc, "sched", "--hook", "pre"]
+        )));
+        assert!(!is_statusline_process(&anc(0, "agent-gc", &[gc, "top"])));
+        // Name only (args unreadable) is not enough to say which run it is.
+        assert!(!is_statusline_process(&anc(0, "agent-gc", &[])));
+    }
+
+    #[test]
+    fn statusline_ancestor_walk_is_bounded() {
+        // A cycle and a chain longer than 16 end the walk.
+        let cyc = Table(HashMap::from([
+            (5, anc(4, "sh", &["sh"])),
+            (4, anc(5, "sh", &["sh"])),
+        ]));
+        assert!(!has_statusline_ancestor(5, &cyc));
+        let mut long: HashMap<u32, Ancestor> =
+            (2..40).map(|p| (p, anc(p - 1, "sh", &["sh"]))).collect();
+        long.insert(
+            1,
+            anc(0, "agent-gc", &["agent-gc", "statusline", "--install", "x"]),
+        );
+        assert!(!has_statusline_ancestor(39, &Table(long.clone())));
+        assert!(has_statusline_ancestor(10, &Table(long)));
+    }
 
     #[test]
     fn agent_gc_statusline_runs_are_recognised() {
