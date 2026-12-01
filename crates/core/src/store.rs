@@ -18,6 +18,10 @@ use crate::config_edit::write_atomic;
 pub struct Settings {
     #[serde(default)]
     pub auto_clean_confirmed: bool,
+    /// Separate consent for switching off unused context sources; people who
+    /// confirmed automatic mode before it existed are asked again.
+    #[serde(default)]
+    pub auto_switch_off_confirmed: bool,
     #[serde(default)]
     pub language: Option<String>,
     /// Launch at login was switched on once on first run; after that it is
@@ -30,6 +34,14 @@ pub struct Settings {
     /// Context size where `top` turns a row red (default 300_000).
     #[serde(default)]
     pub top_alert_tokens: Option<u32>,
+    /// Start-cost budget per installation id: unused context sources are
+    /// switched off, heaviest first, only until the start cost fits.
+    #[serde(default)]
+    pub max_start_tokens: BTreeMap<String, u32>,
+    /// When the user was last told about automatic switch-offs (the
+    /// session-start notice).
+    #[serde(default)]
+    pub notice_seen: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -38,6 +50,9 @@ pub struct JournalEntry {
     pub action: String,
     pub target: String,
     pub bytes: u64,
+    /// Start-up tokens an automatic switch-off saves.
+    #[serde(default)]
+    pub tokens: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -120,6 +135,15 @@ impl Store {
     }
     pub fn settings(&self) -> Settings {
         self.read("settings.json")
+    }
+    /// The settings for a read-modify-write: a missing file is the defaults,
+    /// an unreadable one is an error, never defaults that would overwrite it.
+    pub fn settings_strict(&self) -> Result<Settings> {
+        match fs::read(self.root.join("settings.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("settings.json is not readable"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e.into()),
+        }
     }
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         self.write("settings.json", s)
@@ -204,25 +228,47 @@ impl Store {
     pub fn save_registry(&self, r: &ProcessRegistry) -> Result<()> {
         self.write("registry.json", r)
     }
+    /// The first-seen records for a read-modify-write: a missing file is
+    /// empty, an unreadable one is an error, never an empty map that would
+    /// overwrite (and so re-start) every record.
+    fn first_seen_strict(&self) -> Result<BTreeMap<String, DateTime<Utc>>> {
+        match fs::read(self.root.join("first_seen.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .context("Agent GC's first_seen.json is unreadable; it is kept as it is"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+    /// Whether the first-seen records can be read (or do not exist yet).
+    pub fn first_seen_readable(&self) -> bool {
+        self.first_seen_strict().is_ok()
+    }
     /// When `key` was first seen; records now on the first call.
     pub fn first_seen(&self, key: &str) -> DateTime<Utc> {
-        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        let now = Utc::now();
+        let Ok(mut all) = self.first_seen_strict() else {
+            return now;
+        };
         if let Some(t) = all.get(key) {
             return *t;
         }
-        let now = Utc::now();
         all.insert(key.to_string(), now);
         let _ = self.write("first_seen.json", &all);
         now
     }
+    /// When `key` was first seen, without recording anything.
+    pub fn first_seen_at(&self, key: &str) -> Option<DateTime<Utc>> {
+        let all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        all.get(key).copied()
+    }
     pub fn set_first_seen(&self, key: &str, at: DateTime<Utc>) -> Result<()> {
-        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        let mut all = self.first_seen_strict()?;
         all.insert(key.to_string(), at);
         self.write("first_seen.json", &all)
     }
     /// Forget keys not in `keep` (things that are no longer unreferenced).
     pub fn retain_first_seen(&self, prefix: &str, keep: &[String]) -> Result<()> {
-        let mut all: BTreeMap<String, DateTime<Utc>> = self.read("first_seen.json");
+        let mut all = self.first_seen_strict()?;
         let before = all.len();
         all.retain(|k, _| !k.starts_with(prefix) || keep.contains(k));
         if all.len() != before {
@@ -313,12 +359,14 @@ mod tests {
             action: "trash".into(),
             target: "a".into(),
             bytes: 1,
+            tokens: 0,
         };
         let new = JournalEntry {
             at: Utc::now(),
             action: "trash".into(),
             target: "b".into(),
             bytes: 2,
+            tokens: 0,
         };
         s.journal(&old).unwrap();
         s.journal(&new).unwrap();
@@ -338,6 +386,18 @@ mod tests {
         })
         .unwrap();
         assert!(s.settings().auto_clean_confirmed);
+    }
+
+    #[test]
+    fn old_settings_file_loads_without_switch_off_consent() {
+        let (_d, s) = store();
+        std::fs::write(
+            s.root().join("settings.json"),
+            r#"{"auto_clean_confirmed": true}"#,
+        )
+        .unwrap();
+        assert!(s.settings().auto_clean_confirmed);
+        assert!(!s.settings().auto_switch_off_confirmed);
     }
 
     #[test]

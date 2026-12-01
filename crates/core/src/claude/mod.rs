@@ -2,6 +2,7 @@
 
 pub mod discover;
 pub mod measure;
+pub mod source_heap;
 pub mod sources;
 pub mod toggle;
 

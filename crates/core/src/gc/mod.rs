@@ -111,14 +111,31 @@ pub struct Freed {
     pub bytes: u64,
     /// Moved to the graveyard: still on disk, restorable for a while.
     pub held: bool,
+    /// Start-up tokens a switched-off context source no longer costs.
+    pub tokens: u32,
 }
 
 impl Freed {
     pub fn now(bytes: u64) -> Freed {
-        Freed { bytes, held: false }
+        Freed {
+            bytes,
+            held: false,
+            tokens: 0,
+        }
+    }
+    /// A context source switched off: nothing on disk, a way back kept.
+    pub fn switched_off(tokens: u32) -> Freed {
+        Freed {
+            tokens,
+            ..Freed::held(0)
+        }
     }
     pub fn held(bytes: u64) -> Freed {
-        Freed { bytes, held: true }
+        Freed {
+            bytes,
+            held: true,
+            tokens: 0,
+        }
     }
 }
 

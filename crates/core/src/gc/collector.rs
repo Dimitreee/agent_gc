@@ -144,7 +144,10 @@ impl<'a> Collector<'a> {
                 Ok(freed) => {
                     if freed.held {
                         summary.held += freed.bytes;
-                        summary.quarantined += 1;
+                        // A switched-off source is counted as a source.
+                        if now.kind != GarbageKind::ContextSource {
+                            summary.quarantined += 1;
+                        }
                     } else {
                         summary.bytes += freed.bytes;
                     }
@@ -152,6 +155,10 @@ impl<'a> Collector<'a> {
                         GarbageKind::OrphanProcess => summary.processes += 1,
                         GarbageKind::Worktree | GarbageKind::WorktreePrune => {
                             summary.worktrees += 1
+                        }
+                        GarbageKind::ContextSource => {
+                            summary.sources += 1;
+                            summary.tokens += freed.tokens;
                         }
                         _ => {}
                     }

@@ -1,12 +1,12 @@
 //! What a Claude Code installation loads into every session, and how much.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::measure::{self, HookOutput};
@@ -34,6 +34,12 @@ pub fn read_json(path: &Path) -> Value {
 }
 
 pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
+    sources_checked(inst, store).0
+}
+
+/// The sources, and whether every transcript could be read: when not, a
+/// source's `last_used` may be missing usage that happened.
+pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool) {
     let cfg = &inst.config_dir;
     let settings = read_json(&cfg.join("settings.json"));
     let enabled_map = settings["enabledPlugins"]
@@ -46,7 +52,10 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         .unwrap_or_default();
     let plugins = installed_plugins(cfg, &enabled_map);
     let recent = recent_sessions(cfg);
-    let used = used_names(cfg, store);
+    let Usage {
+        used,
+        complete: usage_complete,
+    } = last_used(cfg, store);
     let n_sessions = recent.len().max(1) as u32;
     let all_runs: HashSet<String> = recent
         .iter()
@@ -137,7 +146,20 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
                 }
             }
         }
-        list.push(source(
+        let mcp_prefix = format!("mcp__plugin_{}_", tool_name_part(&p.short));
+        let command_prefix = format!("{}:", p.short);
+        let plugin_used = newest(
+            used.iter()
+                .filter(|(n, _)| {
+                    n.starts_with(&mcp_prefix)
+                        || n.starts_with(&command_prefix)
+                        || p.skills.iter().any(|s| *n == &s.name)
+                        || n.strip_prefix(HOOK_PREFIX)
+                            .is_some_and(|c| p.hook_commands.contains(c))
+                })
+                .map(|(_, t)| *t),
+        );
+        let mut plugin = source(
             format!("plugin:{}", p.key),
             SourceKind::Plugin,
             p.key.clone(),
@@ -145,31 +167,32 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
             p.enabled,
             true,
             flags,
-        ));
+        );
+        plugin.last_used = plugin_used.map(DateTime::from);
+        list.push(plugin);
         if p.enabled {
             for s in &p.skills {
                 let key = format!("{}:{}", p.short, s.name);
                 let on = overrides.get(&key).and_then(|v| v.as_str()) != Some("off");
-                let unused = !used.contains(&key) && !used.contains(&s.name);
-                list.push(skill_source(
-                    format!("skill:{key}"),
-                    key,
-                    s.chars,
-                    on,
-                    unused,
-                ));
+                let at = newest(
+                    [used.get(&key), used.get(&s.name)]
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+                list.push(skill_source(format!("skill:{key}"), key, s.chars, on, at));
             }
         }
     }
     for s in user_skills(cfg) {
         let on = overrides.get(&s.name).and_then(|v| v.as_str()) != Some("off");
-        let unused = !used.contains(&s.name);
+        let at = used.get(&s.name).copied();
         list.push(skill_source(
             format!("skill:{}", s.name),
             s.name.clone(),
             s.chars,
             on,
-            unused,
+            at,
         ));
     }
 
@@ -187,10 +210,13 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
                     0
                 }
             };
-            if !used.contains(&format!("mcp__{name}")) {
+            let at = used
+                .get(&format!("mcp__{}", tool_name_part(&name)))
+                .copied();
+            if at.is_none() {
                 flags.push(Flag::Unused { days: UNUSED_DAYS });
             }
-            list.push(source(
+            let mut server = source(
                 format!("mcp:{scope}:{name}"),
                 SourceKind::McpServer,
                 mcp_label(&scope, &name),
@@ -198,7 +224,9 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
                 true,
                 true,
                 flags,
-            ));
+            );
+            server.last_used = at.map(DateTime::from);
+            list.push(server);
         }
     }
     let prefix = format!("{}|mcp|", inst.id);
@@ -220,7 +248,7 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
 
     for (id, group) in &settings_hooks {
         let tokens = estimate_tokens_n(hook_chars.get(id).copied().unwrap_or(0)) / n_sessions;
-        list.push(source(
+        let mut hook = source(
             id.clone(),
             SourceKind::Hook,
             group.label.clone(),
@@ -228,7 +256,15 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
             true,
             true,
             vec![],
-        ));
+        );
+        hook.last_used = newest(
+            group
+                .commands
+                .iter()
+                .filter_map(|c| used.get(&format!("{HOOK_PREFIX}{c}")).copied()),
+        )
+        .map(DateTime::from);
+        list.push(hook);
     }
     let prefix = format!("{}|hook|", inst.id);
     for key in store.stash_keys(&prefix) {
@@ -265,7 +301,22 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
 
     calibrate(&mut list, headline_for(inst));
     list.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
-    list
+    (list, usage_complete)
+}
+
+/// A server or plugin name as Claude Code puts it in tool names
+/// (`mcp__<server>__<tool>`): every character outside `[A-Za-z0-9_-]`
+/// becomes `_`.
+fn tool_name_part(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 /// Server name, plus the project folder for project-scoped servers.
@@ -343,16 +394,27 @@ pub(crate) fn source(
         enabled,
         toggleable,
         flags,
+        last_used: None,
     }
 }
 
-fn skill_source(id: String, name: String, chars: usize, on: bool, unused: bool) -> Source {
-    let flags = if unused {
+fn newest(times: impl Iterator<Item = SystemTime>) -> Option<SystemTime> {
+    times.max()
+}
+
+fn skill_source(
+    id: String,
+    name: String,
+    chars: usize,
+    on: bool,
+    last_used: Option<SystemTime>,
+) -> Source {
+    let flags = if last_used.is_none() {
         vec![Flag::Unused { days: UNUSED_DAYS }]
     } else {
         vec![]
     };
-    source(
+    let mut s = source(
         id,
         SourceKind::Skill,
         name,
@@ -360,7 +422,9 @@ fn skill_source(id: String, name: String, chars: usize, on: bool, unused: bool) 
         on,
         true,
         flags,
-    )
+    );
+    s.last_used = last_used.map(DateTime::from);
+    s
 }
 
 fn overlap(a: &Plugin, b: &Plugin) -> bool {
@@ -620,9 +684,21 @@ fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
         .collect()
 }
 
-/// Skill names and `mcp__<server>` prefixes used in transcripts of the last
-/// UNUSED_DAYS days. Per-file results are cached by size and mtime.
-fn used_names(cfg: &Path, store: &Store) -> HashSet<String> {
+/// Prefix marking a hook command among the used names.
+const HOOK_PREFIX: &str = "hook-command:";
+
+/// What the transcripts show was used, and whether every one was read.
+struct Usage {
+    used: HashMap<String, SystemTime>,
+    complete: bool,
+}
+
+/// Skill names, slash commands, subagent types, `mcp__<server>` prefixes and
+/// ran hook commands (prefixed `hook-command:`) seen in transcripts
+/// (subagents' included) of the last UNUSED_DAYS days, each with the newest
+/// transcript time that used it. Per-file results are cached by size and
+/// mtime; a file that failed to read is never cached.
+fn last_used(cfg: &Path, store: &Store) -> Usage {
     let cutoff = SystemTime::now() - Duration::from_secs(UNUSED_DAYS as u64 * 86400);
     let cache_key = format!("usage-index:{}", cfg.display());
     let old: BTreeMap<String, Value> = store
@@ -630,19 +706,28 @@ fn used_names(cfg: &Path, store: &Store) -> HashSet<String> {
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
     let mut index = BTreeMap::new();
-    let mut used = HashSet::new();
-    for path in measure::transcripts(cfg) {
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
+    let mut used: HashMap<String, SystemTime> = HashMap::new();
+    let (paths, mut complete) = measure::usage_transcripts(cfg);
+    for path in paths {
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            // Deleted since it was listed: nothing to read.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
         };
         let Ok(modified) = meta.modified() else {
+            complete = false;
             continue;
         };
         if modified < cutoff {
             continue;
         }
+        // "v3": entries now include subagent types.
         let stamp = format!(
-            "{}:{}",
+            "v3:{}:{}",
             meta.len(),
             modified
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -654,11 +739,28 @@ fn used_names(cfg: &Path, store: &Store) -> HashSet<String> {
             Some(v) if v["stamp"] == stamp.as_str() => {
                 serde_json::from_value(v["names"].clone()).unwrap_or_default()
             }
-            _ => fs::File::open(&path)
-                .map(|f| names_in(BufReader::new(f)))
-                .unwrap_or_default(),
+            _ => match fs::read(&path) {
+                Ok(bytes) => {
+                    let mut names = names_in(BufReader::new(bytes.as_slice()));
+                    names.extend(
+                        measure::hook_commands(BufReader::new(bytes.as_slice()))
+                            .into_iter()
+                            .map(|c| format!("{HOOK_PREFIX}{c}")),
+                    );
+                    names
+                }
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        complete = false;
+                    }
+                    continue;
+                }
+            },
         };
-        used.extend(names.iter().cloned());
+        for n in &names {
+            let at = used.entry(n.clone()).or_insert(modified);
+            *at = (*at).max(modified);
+        }
         index.insert(key, serde_json::json!({"stamp": stamp, "names": names}));
     }
     let _ = store.cache_put(
@@ -666,7 +768,7 @@ fn used_names(cfg: &Path, store: &Store) -> HashSet<String> {
         serde_json::to_value(index).unwrap_or_default(),
         Duration::from_secs((UNUSED_DAYS as u64 + 1) * 86400),
     );
-    used
+    Usage { used, complete }
 }
 
 fn names_in(lines: impl BufRead) -> Vec<String> {
@@ -683,6 +785,11 @@ fn names_in(lines: impl BufRead) -> Vec<String> {
                 let name = item["name"].as_str().unwrap_or_default();
                 if name == "Skill" {
                     if let Some(s) = item["input"]["skill"].as_str() {
+                        out.insert(s.to_string());
+                    }
+                } else if name == "Agent" || name == "Task" {
+                    // `<plugin>:<agent>` for a plugin's agent.
+                    if let Some(s) = item["input"]["subagent_type"].as_str() {
                         out.insert(s.to_string());
                     }
                 } else if let Some(rest) = name.strip_prefix("mcp__") {
@@ -933,6 +1040,163 @@ mod tests {
             .flags
             .iter()
             .any(|fl| matches!(fl, Flag::Unused { .. })));
+    }
+
+    fn transcript(cfg: &Path, name: &str, lines: &[Value], age_days: u64) {
+        let path = cfg.join("projects/-work-app").join(name);
+        fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|l| l.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+        let t = SystemTime::now() - Duration::from_secs(age_days * 86400);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    fn age_days(t: chrono::DateTime<Utc>) -> f64 {
+        (Utc::now() - t).num_seconds() as f64 / 86400.0
+    }
+
+    #[test]
+    fn last_used_is_newest_transcript_using_it() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let use_gopls = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__gopls__find", "input": {}}]}});
+        transcript(cfg, "a.jsonl", std::slice::from_ref(&use_gopls), 3);
+        transcript(cfg, "b.jsonl", &[use_gopls], 10);
+        let list = sources(&f.inst, &f.store);
+        let gopls = by_id(&list, "mcp:/work/app:gopls");
+        let age = age_days(gopls.last_used.expect("used"));
+        assert!((age - 3.0).abs() < 1.0 / 24.0 / 60.0 * 2.0, "age {age}");
+        assert!(!gopls
+            .flags
+            .iter()
+            .any(|fl| matches!(fl, Flag::Unused { .. })));
+        let dead = by_id(&list, "mcp:global:dead");
+        assert!(dead.last_used.is_none());
+        assert!(dead.flags.contains(&Flag::Unused { days: UNUSED_DAYS }));
+    }
+
+    #[test]
+    fn plugin_used_through_hook_is_not_unused() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let hook = serde_json::json!({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "SessionStart", "hookName": "SessionStart:startup", "command": "ccg-start", "content": ""}});
+        transcript(cfg, "s1.jsonl", &[hook], 2);
+        let list = sources(&f.inst, &f.store);
+        let ccg = by_id(&list, "plugin:ccg@m2");
+        assert!(!ccg.flags.iter().any(|fl| matches!(fl, Flag::Unused { .. })));
+        let age = age_days(ccg.last_used.expect("hook ran"));
+        assert!((age - 2.0).abs() < 0.01, "age {age}");
+    }
+
+    /// A subagent transcript as Claude Code writes it:
+    /// `projects/<project>/<session>/subagents/agent-<id>.jsonl`.
+    fn subagent_transcript(cfg: &Path, session: &str, lines: &[Value]) {
+        let dir = cfg
+            .join("projects/-work-app")
+            .join(session)
+            .join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("agent-a13721bc326010c3b.jsonl"),
+            lines
+                .iter()
+                .map(|l| l.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn mcp_used_only_inside_a_subagent_is_used() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let call = serde_json::json!({"parentUuid": "p1", "isSidechain": true, "agentId": "a13721bc326010c3b", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "mcp__gopls__find", "input": {}, "caller": {"type": "direct"}}]}});
+        subagent_transcript(cfg, "2d6eec29-5401-41dd-9768-b2cb6b20deb3", &[call]);
+        let list = sources(&f.inst, &f.store);
+        let gopls = by_id(&list, "mcp:/work/app:gopls");
+        assert!(gopls.last_used.is_some(), "subagent call not seen");
+        assert!(!gopls
+            .flags
+            .iter()
+            .any(|fl| matches!(fl, Flag::Unused { .. })));
+    }
+
+    #[test]
+    fn plugin_agent_used_through_subagent_type_is_used() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        for tool in ["Agent", "Task"] {
+            let call = serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "name": tool, "input": {"subagent_type": "tiny:helper", "prompt": "x"}}]}});
+            transcript(cfg, "s1.jsonl", &[call], 1);
+            let list = sources(&f.inst, &f.store);
+            assert!(
+                by_id(&list, "plugin:tiny@m").last_used.is_some(),
+                "{tool} subagent_type not counted"
+            );
+        }
+    }
+
+    #[test]
+    fn start_cost_list_stays_top_level() {
+        let f = build();
+        let call = serde_json::json!({"type": "assistant", "isSidechain": true, "sessionId": "s9", "timestamp": Utc::now().to_rfc3339(), "message": {"usage": {"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}});
+        subagent_transcript(&f.inst.config_dir, "s9", &[call]);
+        assert!(measure::transcripts(&f.inst.config_dir)
+            .iter()
+            .all(|p| !p.to_string_lossy().contains("subagents")));
+    }
+
+    /// Claude Code builds tool names from server names with every character
+    /// outside `[A-Za-z0-9_-]` replaced by `_`.
+    #[test]
+    fn mcp_names_are_matched_as_claude_code_normalises_them() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let path = claude_json(cfg);
+        let mut v = read_json(&path);
+        v["mcpServers"]["my.server"] =
+            serde_json::json!({"type": "http", "url": "https://example.com/a"});
+        v["mcpServers"]["github copilot"] =
+            serde_json::json!({"type": "http", "url": "https://example.com/b"});
+        fs::write(&path, v.to_string()).unwrap();
+        // A plugin whose name has a dot, with an MCP server.
+        let plugins = cfg.join("plugins/installed_plugins.json");
+        let text = fs::read_to_string(&plugins)
+            .unwrap()
+            .replace("tiny@m", "ti.ny@m");
+        fs::write(&plugins, text).unwrap();
+        fs::write(
+            cfg.join("plugins/cache/m/tiny/0.1/.mcp.json"),
+            serde_json::json!({"mcpServers": {"t": {"type": "http", "url": "https://example.com/c"}}}).to_string(),
+        )
+        .unwrap();
+        let call = |name: &str| serde_json::json!({"message": {"content": [{"type": "tool_use", "name": name, "input": {}}]}});
+        transcript(
+            cfg,
+            "n.jsonl",
+            &[
+                call("mcp__my_server__x"),
+                call("mcp__github_copilot__y"),
+                call("mcp__plugin_ti_ny_t__z"),
+            ],
+            1,
+        );
+        let list = sources(&f.inst, &f.store);
+        assert!(by_id(&list, "mcp:global:my.server").last_used.is_some());
+        assert!(by_id(&list, "mcp:global:github copilot")
+            .last_used
+            .is_some());
+        assert!(by_id(&list, "plugin:ti.ny@m").last_used.is_some());
     }
 
     #[test]
