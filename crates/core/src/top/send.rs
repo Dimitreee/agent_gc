@@ -26,14 +26,34 @@ pub enum Refusal {
     Empty,
     #[error("slash commands other than /compact are not sent")]
     SlashCommand,
+    #[error("messages starting with ! or # change Claude Code's input mode and are not sent")]
+    PromptPrefix(char),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stage {
+    BeforeSubmit,
+    AfterSubmit,
+}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Stage::BeforeSubmit => write!(
+                f,
+                "before submit; the draft may be in Claude Code's stash, recoverable with ctrl+s on an empty prompt"
+            ),
+            Stage::AfterSubmit => write!(f, "after submit"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum SendError {
     #[error(transparent)]
     Refused(#[from] Refusal),
-    #[error(transparent)]
-    Term(#[from] TermError),
+    #[error("terminal error ({stage}): {err}")]
+    Term { err: TermError, stage: Stage },
 }
 
 #[derive(Debug, PartialEq)]
@@ -129,6 +149,9 @@ pub fn send(
     if text.starts_with('/') && text != "/compact" {
         return Err(Refusal::SlashCommand.into());
     }
+    if let Some(c) = text.chars().next().filter(|c| matches!(c, '!' | '#')) {
+        return Err(Refusal::PromptPrefix(c).into());
+    }
     let tty = row.tty.as_deref().ok_or(Refusal::Unreachable)?;
     let w = term.locate(tty);
     check(row, vim, stash, &w)?;
@@ -136,7 +159,10 @@ pub fn send(
         return Err(Refusal::Busy.into());
     }
     let (first, second) = sequence(&text);
-    term.send(&w, &first)?;
+    term.send(&w, &first).map_err(|err| SendError::Term {
+        err,
+        stage: Stage::BeforeSubmit,
+    })?;
 
     let mut elapsed = Duration::ZERO;
     let mut left_idle = false;
@@ -157,8 +183,11 @@ pub fn send(
             return Ok(SendOutcome::DraftKeptSentinel);
         }
     }
-    term.send(&w, &second)?;
-    Ok(SendOutcome::Sent)
+    // The message is already submitted; a failed Backspace only leaves the sentinel.
+    Ok(match term.send(&w, &second) {
+        Ok(()) => SendOutcome::Sent,
+        Err(_) => SendOutcome::DraftKeptSentinel,
+    })
 }
 
 #[cfg(test)]
@@ -170,6 +199,9 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         sent: RefCell<Vec<Vec<Key>>>,
+        /// 1-based index of the `send` call that fails (0 = never).
+        fail_on: std::cell::Cell<usize>,
+        calls: std::cell::Cell<usize>,
     }
     impl TerminalBackend for Fake {
         fn locate(&self, tty: &str) -> Where {
@@ -179,6 +211,10 @@ mod tests {
             Ok(())
         }
         fn send(&self, _: &Where, keys: &[Key]) -> Result<(), TermError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.calls.get() == self.fail_on.get() {
+                return Err(TermError::Other("boom".into()));
+            }
             self.sent.borrow_mut().push(keys.to_vec());
             Ok(())
         }
@@ -206,14 +242,14 @@ mod tests {
         Where::Tmux { pane: "p".into() }
     }
 
-    /// Scripted statuses; repeats the last one when exhausted.
+    /// Scripted statuses ("none" yields None); repeats the last one when exhausted.
     fn script(v: &[&str]) -> impl FnMut() -> Option<String> {
         let v: Vec<String> = v.iter().map(|s| s.to_string()).collect();
         let mut i = 0;
         move || {
             let s = v[i.min(v.len() - 1)].clone();
             i += 1;
-            Some(s)
+            (s != "none").then_some(s)
         }
     }
 
@@ -421,5 +457,62 @@ mod tests {
         let out = run(&f, &row(Some("idle")), &["idle", "busy"], "/compact").unwrap();
         assert_eq!(out, SendOutcome::DraftKeptSentinel);
         assert_eq!(f.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn waiting_during_wait_never_gets_backspace() {
+        let f = Fake::default();
+        let out = run(&f, &row(Some("idle")), &["idle", "busy", "waiting"], "hi").unwrap();
+        assert_eq!(out, SendOutcome::DraftKeptSentinel);
+        assert_eq!(f.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn none_status_during_wait_counts_as_not_idle() {
+        let f = Fake::default();
+        let out = run(&f, &row(Some("idle")), &["idle", "busy", "none"], "hi").unwrap();
+        assert_eq!(out, SendOutcome::DraftKeptSentinel);
+        assert_eq!(f.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn failure_before_submit_reports_stage() {
+        let f = Fake::default();
+        f.fail_on.set(1);
+        match run(&f, &row(Some("idle")), &["idle"], "hi") {
+            Err(SendError::Term {
+                stage: Stage::BeforeSubmit,
+                ..
+            }) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn backspace_failure_is_sent_with_sentinel() {
+        let f = Fake::default();
+        f.fail_on.set(2);
+        let out = run(&f, &row(Some("idle")), &["idle"], "hi").unwrap();
+        assert_eq!(out, SendOutcome::DraftKeptSentinel);
+    }
+
+    #[test]
+    fn bang_prefix_refused() {
+        let f = Fake::default();
+        assert_eq!(
+            refused(run(&f, &row(Some("idle")), &["idle"], " !rm -rf x")),
+            Refusal::PromptPrefix('!')
+        );
+        assert!(f.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn hash_prefix_refused() {
+        let f = Fake::default();
+        assert_eq!(
+            refused(run(&f, &row(Some("idle")), &["idle"], "#note")),
+            Refusal::PromptPrefix('#')
+        );
+        assert!(f.sent.borrow().is_empty());
     }
 }
