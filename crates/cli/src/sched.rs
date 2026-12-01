@@ -57,34 +57,68 @@ fn prev_command(prev: &Option<&Value>) -> Option<String> {
 }
 
 /// Run `sh -c command` with `input` on stdin; its stdout, or None on
-/// failure to start or timeout (the child is killed).
+/// failure to start or timeout (the whole process group is killed). If the
+/// child exits but a leftover background process still holds the pipe, we
+/// return what was read so far once the time budget is spent.
 fn run_previous(command: &str, input: &[u8]) -> Option<Vec<u8>> {
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::{mpsc, Arc, Mutex};
+
     let mut child = Command::new("sh")
         .args(["-c", command])
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdin = child.stdin.take()?;
+    let pgid = child.id() as i32;
+    let kill_group = |child: &mut std::process::Child| {
+        // SAFETY: plain signal to the process group we created.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        kill_group(&mut child);
+        return None;
+    };
     let data = input.to_vec();
     std::thread::spawn(move || {
         let _ = stdin.write_all(&data);
     });
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
+    let Some(mut stdout) = child.stdout.take() else {
+        kill_group(&mut child);
+        return None;
+    };
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let shared = Arc::clone(&buf);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut b) = shared.lock() {
+                b.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let _ = done_tx.send(());
     });
     let start = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return reader.join().ok(),
+            Ok(Some(_)) => {
+                let left = TIMEOUT.saturating_sub(start.elapsed());
+                // Timeout here: a background holder keeps the pipe open;
+                // take what arrived and do not wait for the reader.
+                let _ = done_rx.recv_timeout(left);
+                return buf.lock().ok().map(|b| b.clone());
+            }
             Ok(None) if start.elapsed() < TIMEOUT => std::thread::sleep(Duration::from_millis(10)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_group(&mut child);
                 return None;
             }
         }

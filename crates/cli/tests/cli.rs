@@ -222,5 +222,21 @@ fn statusline_survives_bad_stdin_and_slow_previous() {
     let out = statusline(d.path(), "not json");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
-    assert!(t.elapsed().as_secs() < 15);
+    assert!(t.elapsed().as_secs() < 7);
+}
+
+#[test]
+fn statusline_does_not_hang_on_background_stdout_holder() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"echo hi; (sleep 30 &)"}}}}"#,
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let out = statusline(d.path(), "{}");
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(s == "hi\n" || s == "\n", "{s:?}");
+    assert!(t.elapsed().as_secs() < 7);
 }
