@@ -36,7 +36,11 @@ pub fn parse_status_input(json: &serde_json::Value) -> Option<(Option<Window>, O
             resets_at: w.get("resets_at")?.as_i64()?,
         })
     };
-    Some((win("five_hour"), win("seven_day")))
+    let (five, seven) = (win("five_hour"), win("seven_day"));
+    if five.is_none() && seven.is_none() {
+        return None;
+    }
+    Some((five, seven))
 }
 
 pub fn snapshot_path(data_dir: &Path, install_id: &str) -> PathBuf {
@@ -156,6 +160,15 @@ mod tests {
         assert!(parse_status_input(&json!({})).is_none());
         assert!(parse_status_input(&json!({"rate_limits":null})).is_none());
         assert!(parse_status_input(&json!({"rate_limits_available":false,"rate_limits":{"five_hour":{"used_percentage":1,"resets_at":2}}})).is_none());
+    }
+
+    #[test]
+    fn empty_rate_limits_is_none() {
+        assert!(parse_status_input(&json!({"rate_limits":{}})).is_none());
+        assert!(
+            parse_status_input(&json!({"rate_limits":{"five_hour":{"used_percentage":"x"}}}))
+                .is_none()
+        );
     }
 
     #[test]
