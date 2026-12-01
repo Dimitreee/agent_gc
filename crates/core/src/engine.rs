@@ -1,7 +1,7 @@
 //! Ties agents, cleanup, processes and worktrees into one scan / clean cycle.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -9,6 +9,7 @@ use chrono::{Local, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
+use crate::budget::{self, RepoBudget, RepoInstallBudget};
 use crate::claude::measure;
 use crate::claude::source_heap::ContextSourceHeap;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
@@ -17,7 +18,7 @@ use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::pacer::{self, PacerState};
 use crate::gc::{Collector, Generation, Heap, Snapshot};
-use crate::model::{AgentKind, GarbageItem, Installation, Source};
+use crate::model::{AgentKind, GarbageItem, Installation, Scope, Source};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
 use crate::worktrees;
@@ -174,6 +175,55 @@ impl Engine {
             clean_errors: self.store.last_clean_errors(),
             restorable: self.graveyard().list(),
         }
+    }
+
+    /// Start-cost report for the repository containing `path`; `None` when
+    /// `path` is not inside one.
+    pub fn repo_budget(&self, path: &Path) -> Option<RepoBudget> {
+        let repo = budget::repo_root(path)?;
+        let file = budget::read_budget(&repo);
+        let limit = match file {
+            budget::BudgetFile::Budget(n) => Some(n),
+            _ => None,
+        };
+        let repo_sources = crate::claude::repo_sources::repo_sources(&repo);
+        let repo_part: u32 = repo_sources.iter().map(|s| s.tokens).sum();
+        let now = Utc::now();
+        let installs = self
+            .installs()
+            .into_iter()
+            .filter(|(_, inst)| inst.agent == AgentKind::Claude)
+            .map(|(i, inst)| {
+                let ms = measure::repo_measurements(&inst.config_dir, &repo);
+                let measured = measure::repo_headline(&ms, now);
+                let mut machine: Vec<Source> = self.agents[i]
+                    .sources(&inst, &self.store)
+                    .into_iter()
+                    .filter(|s| s.scope == Scope::Machine && s.enabled && s.id != "other")
+                    .collect();
+                machine.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
+                RepoInstallBudget {
+                    install_id: inst.id,
+                    label: inst.label,
+                    config_dir: inst.config_dir,
+                    measured,
+                    repo_part,
+                    machine_part: measured.map(|m| m.saturating_sub(repo_part)),
+                    heaviest_machine: machine
+                        .into_iter()
+                        .take(3)
+                        .map(|s| (s.name, s.tokens))
+                        .collect(),
+                    over: matches!((measured, limit), (Some(m), Some(l)) if m > l),
+                }
+            })
+            .collect();
+        Some(RepoBudget {
+            repo,
+            budget: file,
+            installs,
+            repo_sources,
+        })
     }
 
     pub fn tmp_root(&self) -> PathBuf {
@@ -594,6 +644,65 @@ mod tests {
         set_mtime(&d.join("out.txt"), t);
         set_mtime(&d, t);
         d
+    }
+
+    #[test]
+    fn not_in_a_repo_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        let e = engine(d.path());
+        assert!(e.repo_budget(&d.path().join("nowhere")).is_none());
+        assert!(e.repo_budget(d.path()).is_none());
+    }
+
+    #[test]
+    fn two_installations_share_repo_part_differ_in_machine_part() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+        fs::write(
+            repo.join(".agent-gc.toml"),
+            "[budget]\nmax_start_tokens = 5000\n",
+        )
+        .unwrap();
+        for (name, claude_md, start) in [("a", 4000, 4000u32), ("b", 12000, 9000)] {
+            let cfg = home.join(format!(".claude-{name}"));
+            let proj = cfg
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo));
+            fs::create_dir_all(&proj).unwrap();
+            fs::write(cfg.join("CLAUDE.md"), "m".repeat(claude_md)).unwrap();
+            let user = serde_json::json!({"type":"user","cwd":repo});
+            let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+                "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+                "message":{"usage":{"input_tokens":start,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+            fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+        }
+        let e = engine(&home);
+        let r = e.repo_budget(&repo.join("src")).unwrap();
+        assert_eq!(r.repo, repo);
+        assert_eq!(r.budget, crate::budget::BudgetFile::Budget(5000));
+        assert!(!r.repo_sources.is_empty());
+        assert_eq!(r.installs.len(), 2);
+        let repo_sum: u32 = r.repo_sources.iter().map(|s| s.tokens).sum();
+        let a = r.installs.iter().find(|i| i.label.ends_with("-a")).unwrap();
+        let b = r.installs.iter().find(|i| i.label.ends_with("-b")).unwrap();
+        assert_eq!(a.repo_part, repo_sum);
+        assert_eq!(b.repo_part, repo_sum);
+        assert_eq!(a.measured, Some(4000));
+        assert_eq!(b.measured, Some(9000));
+        assert_eq!(a.machine_part, Some(4000 - repo_sum));
+        assert_eq!(b.machine_part, Some(9000 - repo_sum));
+        assert!(!a.over && b.over);
+        assert!(a.config_dir.ends_with(".claude-a"));
+        assert!(b.heaviest_machine.len() <= 3);
+        assert!(b
+            .heaviest_machine
+            .iter()
+            .all(|(n, _)| n != "system & other"));
+        assert!(b.heaviest_machine.iter().any(|(n, _)| n == "CLAUDE.md"));
     }
 
     #[test]
