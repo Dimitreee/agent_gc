@@ -1,6 +1,7 @@
 //! Scheduler: shared model for the hooks that warn or stop runaway agents.
 
 pub mod fp;
+pub mod journal;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
