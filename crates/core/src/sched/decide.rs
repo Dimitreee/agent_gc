@@ -23,6 +23,9 @@ pub struct AgentState {
     pub last_note_key: Option<String>,
     pub cursor: Cursor,
     pub sub_tokens: u64,
+    /// `sub_tokens` at the last `release`: the subagent quota counts from
+    /// here, so a release can lift a hard-quota stop.
+    pub quota_base: u64,
     pub resumed_calls: u8,
 }
 
@@ -180,6 +183,11 @@ fn decide_in(
         };
     }
 
+    // A subagent's quota counts from its last release.
+    let ctx_tokens = match (ctx_tokens, is_subagent) {
+        (Some(t), true) => Some(t.saturating_sub(st.quota_base)),
+        (t, _) => t,
+    };
     let mut best: Option<Verdict> = None;
     for v in [
         lag::detect(journal, call, s),
@@ -282,13 +290,34 @@ pub fn output_json(event: &str, o: &Output) -> Option<String> {
     Some(v.to_string())
 }
 
-/// A new user message in the main session: the stop is lifted. The caller
-/// also empties the main session journal, which resets the detector.
+/// Is this reason one of the stuck detector's (see [`lag::detect`])?
+fn from_detector(reason: &str) -> bool {
+    ["same command ", "same error ", "edit of "]
+        .iter()
+        .any(|p| reason.starts_with(p))
+}
+
+/// A new user message in the main session. The caller also empties the main
+/// session journal, which resets the detector. A stop, or a detector
+/// warning, is lifted; quota and window notes stay as they are so they do
+/// not fire again on every user turn.
 pub fn on_prompt(st: &mut AgentState) {
+    if st.status == Status::Stopped || from_detector(&st.reason) {
+        st.status = Status::Resumed;
+        st.reason.clear();
+        st.last_note_key = None;
+        st.resumed_calls = 1;
+    }
+}
+
+/// `agent-gc sched release`: lift the stop. The subagent quota then counts
+/// from the tokens used so far, so a hard-quota stop does not come straight
+/// back. The caller also empties the agent's journal.
+pub fn release(st: &mut AgentState) {
     st.status = Status::Resumed;
-    st.reason.clear();
     st.last_note_key = None;
     st.resumed_calls = 1;
+    st.quota_base = st.sub_tokens;
 }
 
 #[cfg(test)]
@@ -685,18 +714,59 @@ mod tests {
     }
 
     #[test]
-    fn on_prompt_clears_note_key() {
+    fn on_prompt_keeps_quota_and_window_notes_quiet() {
         let mut st = AgentState::default();
         assert!(matches!(
             main_call(&mut st, &bash("x"), &[], Some(350_000)),
             Output::Note(_)
         ));
-        assert!(st.last_note_key.is_some());
+        let before = st.clone();
         on_prompt(&mut st);
-        assert_eq!(st.last_note_key, None);
-        assert!(matches!(
+        // Not a detector verdict: status and note key untouched.
+        assert_eq!(st, before);
+        assert_eq!(
             main_call(&mut st, &bash("x"), &[], Some(351_000)),
+            Output::Silent
+        );
+        // Running: nothing to change either.
+        let mut st = AgentState::default();
+        on_prompt(&mut st);
+        assert_eq!(st, AgentState::default());
+    }
+
+    #[test]
+    fn on_prompt_resumes_after_detector_warning() {
+        let mut st = AgentState::default();
+        assert!(matches!(
+            main_call(&mut st, &bash("x"), &errs(3), None),
             Output::Note(_)
         ));
+        on_prompt(&mut st);
+        assert_eq!(st.status, Status::Resumed);
+        assert_eq!(st.resumed_calls, 1);
+        assert_eq!(st.last_note_key, None);
+    }
+
+    #[test]
+    fn release_lifts_subagent_hard_quota_until_a_new_full_quota() {
+        let sub = |st: &mut AgentState, tokens: u64| {
+            st.sub_tokens = tokens;
+            decide(st, &bash("x"), &[], Some(tokens), None, true, None, &s())
+        };
+        let mut st = AgentState::default();
+        assert!(matches!(sub(&mut st, 240_000), Output::Deny(_)));
+        release(&mut st);
+        assert_eq!(
+            (st.status, st.resumed_calls, st.quota_base),
+            (Status::Resumed, 1, 240_000)
+        );
+        assert_eq!(st.last_note_key, None);
+        // No new tokens: not denied.
+        assert_eq!(sub(&mut st, 240_000), Output::Silent);
+        assert_eq!(sub(&mut st, 300_000), Output::Silent);
+        // Soft quota counts from the release too.
+        assert!(matches!(sub(&mut st, 350_000), Output::Note(_)));
+        // Another full hard quota of new tokens: stopped again.
+        assert!(matches!(sub(&mut st, 470_000), Output::Deny(_)));
     }
 }

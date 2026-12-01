@@ -596,7 +596,9 @@ fn write_state(home: &std::path::Path, session: &str, agent: &str, status: &str,
     fs::create_dir_all(&d).unwrap();
     fs::write(
         d.join(format!("{agent}.state.json")),
-        serde_json::json!({"status": status, "reason": reason, "last_note_key": "k"}).to_string(),
+        serde_json::json!({"status": status, "reason": reason, "last_note_key": "k",
+            "sub_tokens": 240_000})
+        .to_string(),
     )
     .unwrap();
     fs::write(d.join(format!("{agent}.jsonl")), "{\"x\":1}\n").unwrap();
@@ -627,6 +629,8 @@ fn sched_release_resumes_stopped_agent() {
         serde_json::from_slice(&fs::read(d.join("main.state.json")).unwrap()).unwrap();
     assert_eq!(st["status"], "resumed");
     assert!(st["last_note_key"].is_null());
+    assert_eq!(st["resumed_calls"], 1);
+    assert_eq!(st["quota_base"], 240_000, "quota counts from the release");
     assert_eq!(fs::read(d.join("main.jsonl")).unwrap().len(), 0);
     // the other session is untouched
     let other =

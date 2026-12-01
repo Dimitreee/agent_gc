@@ -497,8 +497,7 @@ pub fn release(engine: &Engine, id: &str) -> anyhow::Result<usize> {
         anyhow::bail!("{id} matches more than one session:\n{}", list.join("\n"));
     }
     for (session, agent, mut st) in hits.clone() {
-        st.status = Status::Resumed;
-        st.last_note_key = None;
+        decide::release(&mut st);
         let spath = decide::state_path(&dir, &session, &agent);
         write_atomic(&spath, &serde_json::to_vec(&st)?)?;
         write_atomic(&journal::journal_path(&dir, &session, &agent), b"")?;
