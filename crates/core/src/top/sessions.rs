@@ -8,7 +8,7 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::procs::Proc;
+use crate::procs::{is_agent, Proc};
 
 const PROC_START_FORMAT: &str = "%a %b %e %H:%M:%S %Y";
 const START_TOLERANCE_SECS: i64 = 2;
@@ -99,10 +99,16 @@ pub fn read_sessions(config_dir: &Path, procs: &[Proc]) -> Option<Vec<LiveSessio
         let Ok(raw) = serde_json::from_str::<RawSession>(&text) else {
             continue;
         };
-        if let Some(written) = raw.proc_start.as_deref().and_then(parse_proc_start) {
-            if !start_matches(written, proc.start_time as i64, local_offset_at(written)) {
-                continue;
+        match raw.proc_start.as_deref().and_then(parse_proc_start) {
+            Some(written) => {
+                if !start_matches(written, proc.start_time as i64, local_offset_at(written)) {
+                    continue;
+                }
             }
+            // Without a start time a reused pid would pass: the process must
+            // at least be Claude Code.
+            None if !is_agent(proc) => continue,
+            None => {}
         }
         // The pid that was checked against the process list is the file's.
         if raw
@@ -276,6 +282,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_sessions(d.path(), &[proc(5, 1)]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn without_proc_start_the_pid_must_be_claude() {
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("5.json"), r#"{"pid":5,"status":"idle"}"#).unwrap();
+        std::fs::write(
+            sessions.join("6.json"),
+            r#"{"pid":6,"procStart":"garbage","status":"idle"}"#,
+        )
+        .unwrap();
+        let other = |pid| Proc {
+            name: "vim".into(),
+            cmdline: "/usr/bin/vim notes.txt".into(),
+            ..proc(pid, 1)
+        };
+        assert!(read_sessions(d.path(), &[other(5), other(6)])
+            .unwrap()
+            .is_empty());
+        let got = read_sessions(d.path(), &[proc(5, 1), proc(6, 1)]).unwrap();
+        assert_eq!(got.len(), 2);
     }
 
     #[cfg(unix)]
