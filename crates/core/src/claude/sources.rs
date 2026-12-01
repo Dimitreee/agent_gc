@@ -88,7 +88,16 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
         ),
     };
     let n_sessions = recent.len().max(1) as u32;
-    let seen = newest_seen(&recent);
+    let mut seen = newest_seen(&recent);
+    // A skill switched on (skillOverrides, enabledPlugins) after the newest
+    // listing was off when it was made: its absence proves nothing.
+    let toggled_at = fs::metadata(cfg.join("settings.json"))
+        .and_then(|m| m.modified())
+        .ok()
+        .map(DateTime::<Utc>::from);
+    if toggled_at.is_some_and(|t| seen.listing_at.is_some_and(|l| t > l)) {
+        seen.listing_at = None;
+    }
     let all_runs: HashSet<String> = recent
         .iter()
         .flat_map(|s| s.commands.iter().cloned())
@@ -174,9 +183,10 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
         {
             flags.push(Flag::Duplicate);
         }
-        let mut tokens =
-            estimate_tokens_n(plugin_chars.get(&p.key).copied().unwrap_or(0)) / n_sessions;
-        let mut approx = false;
+        let hook_chars = plugin_chars.get(&p.key).copied().unwrap_or(0);
+        let mut tokens = estimate_tokens_n(hook_chars) / n_sessions;
+        // Hook output is counted at an estimated 4 characters per token.
+        let mut approx = hook_chars > 0;
         if p.enabled {
             for (name, server) in &p.mcp {
                 let part = format!(
@@ -1561,6 +1571,7 @@ mod tests {
         )
         .unwrap();
         age(&cfg.join("skills/x/SKILL.md"), 2);
+        age(&cfg.join("settings.json"), 1);
         transcript(cfg, "s.jsonl", &[listing(&["mine"])], 0);
         let list = sources(&f.inst, &f.store);
         let x = by_id(&list, "skill:x");
@@ -1572,6 +1583,30 @@ mod tests {
             crate::tokens::measured_tokens("- mine: does things\n".len())
         );
         assert!(!mine.approx);
+    }
+
+    #[test]
+    fn skill_switched_on_after_the_listing_is_estimated() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        fs::create_dir_all(cfg.join("skills/x")).unwrap();
+        let description = "off during that session";
+        fs::write(
+            cfg.join("skills/x/SKILL.md"),
+            format!("---\nname: x\ndescription: {description}\n---\n"),
+        )
+        .unwrap();
+        age(&cfg.join("skills/x/SKILL.md"), 3);
+        transcript(cfg, "s.jsonl", &[listing(&["mine"])], 2);
+        // Switched back on since: settings.json written after the listing.
+        let path = cfg.join("settings.json");
+        let mut v = read_json(&path);
+        v["skillOverrides"]["x"] = Value::String("on".into());
+        fs::write(&path, v.to_string()).unwrap();
+        let list = sources(&f.inst, &f.store);
+        let x = by_id(&list, "skill:x");
+        assert_eq!(x.tokens, estimate_tokens_n(1 + description.len()));
+        assert!(x.approx);
     }
 
     #[test]
@@ -1823,6 +1858,41 @@ mod tests {
         let mut over = vec![row("a", 1000), row("b", 1000)];
         calibrate(&mut over, Some(1000));
         assert!(over.iter().filter(|s| s.id != "other").all(|s| s.approx));
+    }
+
+    #[test]
+    fn plugin_with_hook_output_is_approx() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let root = cfg.join("plugins/cache/m/tiny/0.1");
+        fs::write(
+            root.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"web": {"type": "http", "url": "https://example.com/w"}}}).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("hooks")).unwrap();
+        fs::write(
+            root.join("hooks/hooks.json"),
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"tiny-start"}]}]}}"#,
+        )
+        .unwrap();
+        let hook = attachment(
+            serde_json::json!({"type": "hook_success", "hookEvent": "SessionStart", "hookName": "SessionStart:startup", "command": "tiny-start", "content": "h".repeat(400)}),
+        );
+        transcript(
+            cfg,
+            "s.jsonl",
+            &[
+                instructions("plugin_tiny_web", 700),
+                deferred("other"),
+                hook,
+            ],
+            0,
+        );
+        let list = sources(&f.inst, &f.store);
+        let tiny = by_id(&list, "plugin:tiny@m");
+        assert!(tiny.tokens > crate::tokens::measured_tokens(700));
+        assert!(tiny.approx, "hook output is an estimate");
     }
 
     #[test]
