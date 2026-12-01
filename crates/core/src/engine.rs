@@ -184,6 +184,23 @@ impl Engine {
         s
     }
 
+    /// A cheap look at the processes: remember the helpers of running agents
+    /// (so they are known once their agent dies) and return the agents' pids.
+    pub fn observe(&self) -> Vec<u32> {
+        let table = self.procs.list();
+        let mut registry = self.store.registry();
+        let before = registry.clone();
+        procs::update_registry(&table, &mut registry);
+        if registry != before {
+            let _ = self.store.save_registry(&registry);
+        }
+        table
+            .iter()
+            .filter(|p| procs::is_agent(p))
+            .map(|p| p.pid)
+            .collect()
+    }
+
     /// Every heap on this machine.
     pub fn heaps(&self) -> Vec<Box<dyn Heap + '_>> {
         let mut heaps: Vec<Box<dyn Heap + '_>> = vec![

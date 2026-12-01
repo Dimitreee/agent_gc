@@ -19,7 +19,6 @@ use anyhow::Result;
 
 use crate::engine::{CleanedSummary, Due, Engine};
 use crate::gc::Generation;
-use crate::procs;
 
 pub struct Config {
     /// After an agent exits, wait this long for its helpers to be re-parented.
@@ -40,6 +39,8 @@ pub struct Config {
     pub more_wait: Duration,
     /// While automatic cleaning is not confirmed, look again this often.
     pub recheck: Duration,
+    /// How often new agents (and their helpers) are looked for.
+    pub agent_poll: Duration,
 }
 
 impl Default for Config {
@@ -54,6 +55,7 @@ impl Default for Config {
             min_pass: Duration::from_secs(5 * 60),
             more_wait: Duration::from_secs(5),
             recheck: Duration::from_secs(60),
+            agent_poll: Duration::from_secs(10),
         }
     }
 }
@@ -62,7 +64,8 @@ impl Default for Config {
 pub trait Host {
     /// `None` until automatic cleaning is confirmed.
     fn next_due(&self) -> Option<Due>;
-    fn agent_pids(&self) -> Vec<u32>;
+    /// Running agents' pids; also remembers their helper processes.
+    fn observe(&self) -> Vec<u32>;
     fn watch_paths(&self) -> Vec<PathBuf>;
     fn collect(&self, generation: Generation) -> Result<CleanedSummary>;
     /// The generation the pacer says is due (disk pressure included).
@@ -73,13 +76,8 @@ impl Host for Engine {
     fn next_due(&self) -> Option<Due> {
         Engine::next_due(self)
     }
-    fn agent_pids(&self) -> Vec<u32> {
-        self.procs
-            .list()
-            .iter()
-            .filter(|p| procs::is_agent(p))
-            .map(|p| p.pid)
-            .collect()
+    fn observe(&self) -> Vec<u32> {
+        Engine::observe(self)
     }
     fn watch_paths(&self) -> Vec<PathBuf> {
         let mut out = vec![self.tmp_root()];
@@ -99,8 +97,8 @@ impl<H: Host> Host for std::sync::Mutex<H> {
     fn next_due(&self) -> Option<Due> {
         lock(self).next_due()
     }
-    fn agent_pids(&self) -> Vec<u32> {
-        lock(self).agent_pids()
+    fn observe(&self) -> Vec<u32> {
+        lock(self).observe()
     }
     fn watch_paths(&self) -> Vec<PathBuf> {
         lock(self).watch_paths()
@@ -190,11 +188,12 @@ pub fn run(
     if let Some(g) = left.take() {
         (due, due_gen) = (SystemTime::now() + cfg.more_wait, Some(g));
     }
-    exits.set(&host.agent_pids());
+    exits.set(&host.observe());
     let mut last_recompute = Instant::now();
     let mut agent_exit: Option<Instant> = None;
     let mut fs_dirty: Option<Instant> = None;
     let mut next_disk = Instant::now() + cfg.disk_every;
+    let mut next_poll = Instant::now() + cfg.agent_poll;
     while !stop.load(Ordering::Relaxed) {
         let wait = sleep_for(
             cfg,
@@ -205,6 +204,7 @@ pub fn run(
                 agent_exit.map(|t| t + cfg.grace),
                 fs_dirty.map(|t| (t + cfg.debounce).max(last_recompute + cfg.min_recompute)),
                 Some(next_disk),
+                Some(next_poll),
             ],
         );
         if !exits.wait(wait).is_empty() {
@@ -241,9 +241,15 @@ pub fn run(
             fs_dirty = None;
             recompute = true;
         }
+        if now >= next_poll {
+            next_poll = now + cfg.agent_poll;
+            if !recompute {
+                exits.set(&host.observe());
+            }
+        }
         if recompute {
             (due, due_gen) = schedule(not_before);
-            exits.set(&host.agent_pids());
+            exits.set(&host.observe());
             last_recompute = Instant::now();
         }
         if let Some(g) = left.take() {
@@ -270,6 +276,7 @@ mod tests {
             min_pass: Duration::from_millis(400),
             more_wait: Duration::from_millis(50),
             recheck: Duration::from_millis(100),
+            agent_poll: Duration::from_millis(100),
         }
     }
 
@@ -337,7 +344,7 @@ mod tests {
         fn next_due(&self) -> Option<Due> {
             *self.due.lock().unwrap()
         }
-        fn agent_pids(&self) -> Vec<u32> {
+        fn observe(&self) -> Vec<u32> {
             self.agents.lock().unwrap().clone()
         }
         fn watch_paths(&self) -> Vec<PathBuf> {
@@ -391,6 +398,25 @@ mod tests {
         agent.kill().unwrap();
         agent.wait().unwrap();
         std::thread::sleep(Duration::from_millis(600));
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert_eq!(host.log(), ["Young", "Young"]);
+    }
+
+    #[test]
+    fn an_agent_started_later_is_watched_too() {
+        let host = Fake::new(far());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s) = (host.clone(), stop.clone());
+        let t = std::thread::spawn(move || run(h.as_ref(), &fast(), &s, &|_, _| {}).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        // A new agent appears after the loop started, then exits.
+        let mut agent = crate::testchild::sleep();
+        *host.agents.lock().unwrap() = vec![agent.id()];
+        std::thread::sleep(Duration::from_millis(300));
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         assert_eq!(host.log(), ["Young", "Young"]);
