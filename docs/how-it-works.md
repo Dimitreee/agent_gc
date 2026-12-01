@@ -239,6 +239,12 @@ Context sources are switched off automatically only after the user has turned au
 - **Budget.** `agent-gc budget <install-id> <tokens>|off` sets an optional start-up budget: only the heaviest unused sources are switched off, until the start cost fits.
 - **Notice (opt-in).** `agent-gc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 16k tokens). `agent-gc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
 
+### 8.1 Repository budget
+
+A repository can set `max_start_tokens` in `.agent-gc.toml`. Sessions are attributed to a repository by the `cwd` recorded in the first line of a transcript (the project folder name is a lossy encoding of the path, so it only selects which folders to open and the `cwd` decides). The repository's start cost is the median of its sessions in the last 7 days, or of its last 10 when fewer than 3 are recent, per installation. Sources carry a scope: the repository's own files (`CLAUDE.md`, `.claude/skills`, `.mcp.json`, project hooks) are the repo part; everything else belongs to the machine. The machine part is the measured total minus the repo part, which makes it an estimate on top of a measured total.
+
+The result is a warning, never a lever: it appears in `scan`, in the tray (repositories seen in transcripts of the last 30 days, the budget file read before any transcript is opened), in `agent-gc budget repo`, and at session start through the opt-in hook, which reads `cwd` and `transcript_path` from its stdin. Nothing is blocked or switched off, because the sources it would remove are shared with every other repository.
+
 ## 9. Evaluation
 
 **Unit and integration tests.**

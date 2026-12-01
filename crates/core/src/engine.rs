@@ -85,6 +85,18 @@ pub struct Report {
     /// What can still be put back, newest first.
     #[serde(default)]
     pub restorable: Vec<Entry>,
+    /// Repositories seen in the last 30 days whose budget file says they start
+    /// over budget, one line per installation.
+    #[serde(default)]
+    pub repo_budgets: Vec<RepoBudgetLine>,
+}
+
+/// One over-budget repository as the tray shows it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RepoBudgetLine {
+    pub repo: PathBuf,
+    pub install: String,
+    pub line: String,
 }
 
 pub const TREND_WEEKS: usize = 8;
@@ -174,7 +186,52 @@ impl Engine {
             auto_switch_off_confirmed: self.store.settings().auto_switch_off_confirmed,
             clean_errors: self.store.last_clean_errors(),
             restorable: self.graveyard().list(),
+            repo_budgets: self.over_budget_repos(),
         }
+    }
+
+    /// Repositories seen in recent transcripts that have a budget file and are
+    /// over it. The budget file is read first: most repos have none, and only
+    /// those that do get their transcripts measured.
+    fn over_budget_repos(&self) -> Vec<RepoBudgetLine> {
+        let now = std::time::SystemTime::now();
+        let mut roots: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
+        let mut repos: Vec<PathBuf> = Vec::new();
+        for (_, inst) in self.installs() {
+            if inst.agent != AgentKind::Claude {
+                continue;
+            }
+            for cwd in measure::recent_cwds(&inst.config_dir, now, 30) {
+                let root = roots
+                    .entry(cwd.clone())
+                    .or_insert_with(|| budget::repo_root(&cwd));
+                if let Some(r) = root {
+                    if !repos.contains(r) {
+                        repos.push(r.clone());
+                    }
+                }
+            }
+        }
+        repos.sort();
+        let mut out = Vec::new();
+        for repo in repos {
+            let budget::BudgetFile::Budget(limit) = budget::read_budget(&repo) else {
+                continue;
+            };
+            let Some(rb) = self.repo_budget(&repo) else {
+                continue;
+            };
+            for i in rb.installs.iter().filter(|i| i.over) {
+                if let Some(line) = budget::budget_line(i, limit) {
+                    out.push(RepoBudgetLine {
+                        repo: repo.clone(),
+                        install: i.label.clone(),
+                        line,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Start-cost report for the repository containing `path`; `None` when
@@ -658,6 +715,44 @@ mod tests {
         let e = engine(d.path());
         assert!(e.repo_budget(&d.path().join("nowhere")).is_none());
         assert!(e.repo_budget(d.path()).is_none());
+    }
+
+    #[test]
+    fn report_lists_over_budget_repos_only() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let cfg = home.join(".claude");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(4000)).unwrap();
+        let mk = |name: &str, budget: Option<u32>| {
+            let repo = d.path().join(name);
+            fs::create_dir_all(repo.join(".git")).unwrap();
+            if let Some(b) = budget {
+                fs::write(
+                    repo.join(".agent-gc.toml"),
+                    format!("[budget]\nmax_start_tokens = {b}\n"),
+                )
+                .unwrap();
+            }
+            let proj = cfg
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo));
+            fs::create_dir_all(&proj).unwrap();
+            let user = serde_json::json!({"type":"user","cwd":repo});
+            let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+                "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+                "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+            fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+            repo
+        };
+        let over = mk("over", Some(5000));
+        mk("under", Some(20000));
+        mk("nofile", None);
+        let r = engine(&home).scan();
+        assert_eq!(r.repo_budgets.len(), 1, "{:?}", r.repo_budgets);
+        assert_eq!(r.repo_budgets[0].repo, over);
+        assert!(r.repo_budgets[0].line.starts_with("repo budget: 9k of 5k"));
+        assert!(!r.repo_budgets[0].install.is_empty());
     }
 
     #[test]

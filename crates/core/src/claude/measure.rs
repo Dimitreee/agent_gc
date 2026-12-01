@@ -245,6 +245,33 @@ fn transcript_cwd(path: &Path) -> Option<PathBuf> {
         })
 }
 
+/// The working directories of sessions active in the last `days` days: one
+/// per project folder, from its newest recent transcript.
+pub fn recent_cwds(config_dir: &Path, now: std::time::SystemTime, days: u64) -> Vec<PathBuf> {
+    let cutoff = now - std::time::Duration::from_secs(days * 86400);
+    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for project in projects.filter_map(|e| e.ok()) {
+        let Ok(files) = fs::read_dir(project.path()) else {
+            continue;
+        };
+        let newest = files
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .filter(|(t, _)| *t >= cutoff)
+            .max();
+        if let Some(cwd) = newest.and_then(|(_, p)| transcript_cwd(&p)) {
+            if !out.contains(&cwd) {
+                out.push(cwd);
+            }
+        }
+    }
+    out
+}
+
 /// Start-cost measurements of the sessions that ran in `repo` or inside it.
 /// Project directories named like the repo are opened, and so are others whose
 /// first transcripts' `cwd` is inside it; each transcript's own `cwd` decides

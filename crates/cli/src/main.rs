@@ -648,6 +648,7 @@ mod tests {
             auto_switch_off_confirmed: false,
             clean_errors: vec![],
             restorable: vec![],
+            repo_budgets: vec![],
         };
         let line = switch_off_consent_line(&r).unwrap();
         assert!(line.contains("agent-gc auto switch-off on"));
