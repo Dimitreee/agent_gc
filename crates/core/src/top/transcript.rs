@@ -11,6 +11,8 @@ use serde_json::Value;
 
 /// How much of the file's end the first frame reads.
 pub const TAIL_BYTES: u64 = 256 * 1024;
+/// The first frame stops widening its window here.
+pub const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// History older than this (relative to the newest entry) is dropped.
 const HISTORY_WINDOW_MINUTES: i64 = 60;
@@ -50,6 +52,9 @@ pub struct TranscriptReader {
     incremental: u32,
     /// Bumped every time the reader starts over (open, shrunk file).
     generation: u64,
+    /// First window and widening cap of the first frame.
+    tail: u64,
+    max_tail: u64,
 }
 
 fn is_compaction(v: &Value) -> bool {
@@ -59,8 +64,14 @@ fn is_compaction(v: &Value) -> bool {
 }
 
 impl TranscriptReader {
-    /// First frame: only the last `TAIL_BYTES` of the file are read.
+    /// First frame: the end of the file is read in growing windows (256 KB,
+    /// 512 KB, ...) until one holds a model reply with usage, at most
+    /// `MAX_TAIL_BYTES`.
     pub fn open(path: PathBuf) -> TranscriptReader {
+        Self::open_with(path, TAIL_BYTES, MAX_TAIL_BYTES)
+    }
+
+    fn open_with(path: PathBuf, tail: u64, max_tail: u64) -> TranscriptReader {
         let mut r = TranscriptReader {
             path,
             offset: 0,
@@ -72,6 +83,8 @@ impl TranscriptReader {
             head: None,
             incremental: 0,
             generation: 0,
+            tail,
+            max_tail,
         };
         r.read_from_tail();
         r
@@ -112,23 +125,31 @@ impl TranscriptReader {
     }
 
     fn read_from_tail(&mut self) {
-        self.stats = TranscriptStats::default();
         self.generation += 1;
-        self.head = None;
-        self.incremental = 0;
-        self.head_end = 0;
-        self.open_tool_ids.clear();
-        self.last_message_id = None;
-        self.pending.clear();
-        let Ok(len) = std::fs::metadata(&self.path).map(|m| m.len()) else {
-            self.offset = 0;
-            return;
-        };
-        let start = len.saturating_sub(TAIL_BYTES);
-        self.offset = start;
-        self.head_end = start;
-        // A read that starts mid-file begins inside a line: drop that line.
-        self.read_new(start, start > 0);
+        let len = std::fs::metadata(&self.path).map(|m| m.len()).ok();
+        let mut window = self.tail;
+        loop {
+            self.stats = TranscriptStats::default();
+            self.head = None;
+            self.incremental = 0;
+            self.head_end = 0;
+            self.open_tool_ids.clear();
+            self.last_message_id = None;
+            self.pending.clear();
+            let Some(len) = len else {
+                self.offset = 0;
+                return;
+            };
+            let start = len.saturating_sub(window);
+            self.offset = start;
+            self.head_end = start;
+            // A read that starts mid-file begins inside a line: drop that line.
+            self.read_new(start, start > 0);
+            if self.stats.ctx_tokens.is_some() || start == 0 || window >= self.max_tail {
+                return;
+            }
+            window = (window * 2).min(self.max_tail);
+        }
     }
 
     fn read_new(&mut self, from: u64, drop_first_line: bool) {
@@ -394,6 +415,35 @@ mod tests {
         ));
         lines.push(BOUNDARY.to_string());
         fixture(&lines)
+    }
+
+    fn user_lines(n: usize) -> Vec<String> {
+        let pad = "x".repeat(900);
+        (0..n)
+            .map(|_| format!(r#"{{"type":"user","message":{{"content":"{pad}"}}}}"#))
+            .collect()
+    }
+
+    #[test]
+    fn first_frame_finds_usage_far_before_eof() {
+        let mut lines = vec![assistant("m", 777, 0, 0)];
+        lines.extend(user_lines(450)); // about 400 KB
+        let (_d, p) = fixture(&lines);
+        assert!(std::fs::metadata(&p).unwrap().len() > 2 * TAIL_BYTES / 2 + 100_000);
+        let r = TranscriptReader::open(p);
+        assert_eq!(r.stats.ctx_tokens, Some(777));
+    }
+
+    #[test]
+    fn first_frame_gives_up_at_cap() {
+        let (_d, p) = fixture(&user_lines(300)); // about 270 KB, no usage
+        let len = std::fs::metadata(&p).unwrap().len();
+        let (tail, max) = (20_000, 80_000);
+        assert!(len > max);
+        let r = TranscriptReader::open_with(p, tail, max);
+        assert_eq!(r.stats.ctx_tokens, None);
+        assert!(r.head_end() >= len - max);
+        assert!(r.head_end() < len);
     }
 
     #[test]
