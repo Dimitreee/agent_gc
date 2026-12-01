@@ -2,9 +2,11 @@
 
 pub mod discover;
 pub mod measure;
+pub mod sources;
+pub mod toggle;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 
@@ -14,15 +16,7 @@ use crate::store::Store;
 
 pub struct ClaudeAgent;
 
-/// The user-level `.claude.json` of an installation: `~/.claude.json` for the
-/// default `~/.claude`, `<dir>/.claude.json` for a custom `CLAUDE_CONFIG_DIR`.
-pub fn claude_json(inst: &Installation, home: &Path) -> PathBuf {
-    if inst.config_dir == home.join(".claude") {
-        home.join(".claude.json")
-    } else {
-        inst.config_dir.join(".claude.json")
-    }
-}
+pub use sources::claude_json;
 
 impl Agent for ClaudeAgent {
     fn discover(&self, home: &Path, env: &HashMap<String, String>) -> Vec<Installation> {
@@ -31,11 +25,11 @@ impl Agent for ClaudeAgent {
     fn measured(&self, inst: &Installation) -> Vec<Measurement> {
         measure::measure_dir(&inst.config_dir)
     }
-    fn sources(&self, _inst: &Installation, _store: &Store) -> Vec<Source> {
-        vec![]
+    fn sources(&self, inst: &Installation, store: &Store) -> Vec<Source> {
+        sources::sources(inst, store)
     }
-    fn set_enabled(&self, _inst: &Installation, _store: &Store, _source_id: &str, _on: bool) -> Result<()> {
-        anyhow::bail!("not implemented")
+    fn set_enabled(&self, inst: &Installation, store: &Store, source_id: &str, on: bool) -> Result<()> {
+        toggle::set_enabled(inst, store, source_id, on)
     }
     fn garbage(&self, _inst: &Installation, _ctx: &GarbageCtx) -> Vec<GarbageItem> {
         vec![]

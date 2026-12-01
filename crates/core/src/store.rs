@@ -102,6 +102,9 @@ impl Store {
         }
         Ok(taken)
     }
+    pub fn stash_peek(&self, key: &str) -> Option<Value> {
+        self.stash().get(key).cloned()
+    }
     pub fn stash_keys(&self, prefix: &str) -> Vec<String> {
         self.stash().into_keys().filter(|k| k.starts_with(prefix)).collect()
     }

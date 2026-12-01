@@ -1,5 +1,6 @@
 //! Real session start cost from Claude Code transcripts.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use crate::model::Measurement;
 pub struct HookOutput {
     pub event: String,
     pub name: String,
+    pub command: Option<String>,
     pub text: String,
 }
 
@@ -58,9 +60,21 @@ pub fn hook_outputs(lines: impl BufRead) -> Vec<HookOutput> {
             Some(HookOutput {
                 event: a["hookEvent"].as_str().unwrap_or_default().to_string(),
                 name: a["hookName"].as_str().unwrap_or_default().to_string(),
+                command: a["command"].as_str().map(String::from),
                 text: text.to_string(),
             })
         })
+        .collect()
+}
+
+/// Commands of every hook that ran, whether or not it printed anything.
+pub fn hook_commands(lines: impl BufRead) -> HashSet<String> {
+    lines
+        .lines()
+        .map_while(|l| l.ok())
+        .filter(|l| l.contains("\"hook_") && l.contains("\"command\""))
+        .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
+        .filter_map(|v| v["attachment"]["command"].as_str().map(String::from))
         .collect()
 }
 
