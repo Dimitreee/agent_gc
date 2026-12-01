@@ -1,0 +1,136 @@
+//! Runs the pipeline over a set of heaps.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::cleanup::Trasher;
+use crate::engine::CleanedSummary;
+use crate::gc::mark::{mark, mark_untenured, Verdict};
+use crate::gc::plan::{plan, MAX_OBJECTS_PER_TICK, MAX_YOUNG_TICK};
+use crate::gc::{Generation, Heap, Object, ReclaimEnv, Snapshot};
+use crate::model::{GarbageItem, GarbageKind};
+use crate::procs::ProcessTable;
+use crate::store::Store;
+
+pub struct Collector<'a> {
+    pub heaps: Vec<Box<dyn Heap + 'a>>,
+    pub store: &'a Store,
+}
+
+impl<'a> Collector<'a> {
+    fn selected(&self, gen: Option<Generation>) -> impl Iterator<Item = (usize, &dyn Heap)> {
+        self.heaps
+            .iter()
+            .enumerate()
+            .filter(move |(_, h)| gen.is_none_or(|g| h.generation() == g))
+            .map(|(i, h)| (i, h.as_ref()))
+    }
+
+    /// Every object with its verdict. Keeps tenure bookkeeping current:
+    /// an object that stops looking dead starts its wait again.
+    fn marked(&self, snap: &Snapshot, gen: Option<Generation>) -> Vec<(usize, Object, Verdict)> {
+        let mut out = Vec::new();
+        let mut tenured: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+        for (i, heap) in self.selected(gen) {
+            let policy = heap.policy();
+            for obj in heap.enumerate(snap) {
+                let mut dead_since = None;
+                if !policy.tenure.is_zero() && mark_untenured(&obj, &policy, snap).is_none() {
+                    let key = format!("{}{}", policy.tenure_prefix, obj.id);
+                    dead_since = Some(SystemTime::from(self.store.first_seen(&key)));
+                    tenured.entry(policy.tenure_prefix).or_default().push(key);
+                }
+                if !policy.tenure.is_zero() {
+                    tenured.entry(policy.tenure_prefix).or_default();
+                }
+                let v = mark(&obj, &policy, snap, dead_since);
+                out.push((i, obj, v));
+            }
+        }
+        for (prefix, keys) in tenured {
+            let _ = self.store.retain_first_seen(prefix, &keys);
+        }
+        out
+    }
+
+    /// What the user sees: every dead object.
+    pub fn garbage(&self, snap: &Snapshot) -> Vec<GarbageItem> {
+        self.marked(snap, None)
+            .into_iter()
+            .filter(|(_, _, v)| *v == Verdict::Dead)
+            .map(|(i, o, _)| o.item(self.heaps[i].policy().auto))
+            .collect()
+    }
+
+    /// Act on dead objects that may go without the user. `gen: None` runs
+    /// every heap. Each object passes the barrier first: its facts are
+    /// re-read and judged against a fresh look at the processes.
+    pub fn collect(
+        &self,
+        gen: Option<Generation>,
+        mut snap: Snapshot,
+        trasher: &dyn Trasher,
+        procs: &dyn ProcessTable,
+    ) -> CleanedSummary {
+        let mut summary = CleanedSummary::default();
+        let mut dead_since: BTreeMap<String, SystemTime> = BTreeMap::new();
+        let cands: Vec<(usize, Object)> = self
+            .marked(&snap, gen)
+            .into_iter()
+            .filter(|(i, _, v)| *v == Verdict::Dead && self.heaps[*i].policy().auto)
+            .map(|(i, o, _)| (i, o))
+            .collect();
+        for (i, o) in &cands {
+            let p = self.heaps[*i].policy();
+            if !p.tenure.is_zero() {
+                let key = format!("{}{}", p.tenure_prefix, o.id);
+                dead_since.insert(o.id.clone(), SystemTime::from(self.store.first_seen(&key)));
+            }
+        }
+        let started = Instant::now();
+        let mut refreshed: Option<Instant> = None;
+        for (i, obj) in plan(cands, MAX_OBJECTS_PER_TICK) {
+            if gen == Some(Generation::Young) && started.elapsed() >= MAX_YOUNG_TICK {
+                break;
+            }
+            if refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                snap.refresh_procs(procs);
+                snap.taken_at = SystemTime::now();
+                refreshed = Some(Instant::now());
+            }
+            let heap = self.heaps[i].as_ref();
+            let Some(now) = heap.refresh(&obj, &snap) else {
+                continue;
+            };
+            if mark(
+                &now,
+                &heap.policy(),
+                &snap,
+                dead_since.get(&obj.id).copied(),
+            ) != Verdict::Dead
+            {
+                continue;
+            }
+            let env = ReclaimEnv {
+                store: self.store,
+                trasher,
+                procs,
+                snap: &snap,
+            };
+            match heap.reclaim(&now, &env) {
+                Ok(bytes) => {
+                    summary.bytes += bytes;
+                    match now.kind {
+                        GarbageKind::OrphanProcess => summary.processes += 1,
+                        GarbageKind::Worktree | GarbageKind::WorktreePrune => {
+                            summary.worktrees += 1
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => summary.errors.push(format!("{}: {e:#}", now.label)),
+            }
+        }
+        summary
+    }
+}

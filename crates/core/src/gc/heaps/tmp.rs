@@ -1,0 +1,199 @@
+//! Agent temp session dirs: `<tmp_root>/-<project>/<session>`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use chrono::Utc;
+
+use crate::cleanup::{children, newest_mtime, size_of, TMP_IDLE};
+use crate::gc::{Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
+use crate::model::GarbageKind;
+use crate::store::JournalEntry;
+use crate::worktrees;
+
+pub struct TmpHeap {
+    pub root: PathBuf,
+}
+
+impl TmpHeap {
+    fn object(&self, session: &Path) -> Object {
+        Object {
+            kind: GarbageKind::TmpDir,
+            id: session.display().to_string(),
+            label: format!(
+                "temp files · {}",
+                session.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            bytes: size_of(session),
+            last_touch: newest_mtime(session),
+            anchors: vec![Anchor::Path(session.to_path_buf())],
+            // A temp dir holding git work (a dirty or unmerged worktree, a
+            // local repo) is never garbage, whether or not its repo is known.
+            intrinsic: if worktrees::holds_work(session) {
+                Intrinsic::Live("holds git work".into())
+            } else {
+                Intrinsic::Garbage
+            },
+        }
+    }
+
+    /// Claude names per-project dirs after the absolute path ("-Users-me-x");
+    /// anything else (bundled-skills, ...) belongs to Claude Code itself.
+    fn sessions(&self) -> Vec<PathBuf> {
+        children(&self.root)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with('-'))
+            })
+            .flat_map(|project| children(&project))
+            .collect()
+    }
+}
+
+impl Heap for TmpHeap {
+    fn kind(&self) -> GarbageKind {
+        GarbageKind::TmpDir
+    }
+    fn generation(&self) -> Generation {
+        Generation::Young
+    }
+    fn policy(&self) -> Policy {
+        Policy {
+            agent_epoch: true,
+            ..Policy::new(TMP_IDLE)
+        }
+    }
+    fn enumerate(&self, _: &Snapshot) -> Vec<Object> {
+        self.sessions().iter().map(|s| self.object(s)).collect()
+    }
+    fn refresh(&self, obj: &Object, _: &Snapshot) -> Option<Object> {
+        let path = Path::new(&obj.id);
+        (path.is_dir() && !path.is_symlink()).then(|| self.object(path))
+    }
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
+        let path = Path::new(&obj.id);
+        let bytes = size_of(path);
+        fs::remove_dir_all(path)?;
+        let _ = worktrees::prune_worktrees_under(path, &env.snap.repos);
+        env.store.journal(&JournalEntry {
+            at: Utc::now(),
+            action: "delete".into(),
+            target: obj.id.clone(),
+            bytes,
+        })?;
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gc::mark::{mark, Verdict};
+    use crate::gc::testkit::*;
+    use std::time::{Duration, SystemTime};
+
+    fn session(root: &Path, name: &str, days: u64) -> PathBuf {
+        let d = root.join("tmp/-Users-me-proj").join(name);
+        fs::create_dir_all(d.join("scratchpad")).unwrap();
+        fs::write(d.join("scratchpad/out.txt"), "x".repeat(1000)).unwrap();
+        age(&d, days);
+        d
+    }
+
+    fn heap(root: &Path) -> TmpHeap {
+        TmpHeap {
+            root: root.join("tmp"),
+        }
+    }
+
+    #[test]
+    fn old_tmp_session_is_auto() {
+        let root = tempfile::tempdir().unwrap();
+        let old = session(root.path(), "old", 4);
+        let items = garbage_of(heap(root.path()), snap(vec![]));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, GarbageKind::TmpDir);
+        assert_eq!(items[0].id, old.display().to_string());
+        assert!(items[0].auto);
+        assert!(items[0].bytes >= 1000);
+    }
+
+    #[test]
+    fn recent_tmp_session_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let d = session(root.path(), "recent", 4);
+        fs::write(d.join("scratchpad/new.txt"), "fresh").unwrap();
+        session(root.path(), "young", 1);
+        assert!(garbage_of(heap(root.path()), snap(vec![])).is_empty());
+    }
+
+    #[test]
+    fn tmp_session_with_live_cwd_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let d = session(root.path(), "live", 10);
+        let items = garbage_of(heap(root.path()), snap(vec![d.join("scratchpad")]));
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn non_project_tmp_dirs_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("tmp/bundled-skills/2.1.326");
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(skills.join("SKILL.md"), "x").unwrap();
+        age(&root.path().join("tmp/bundled-skills"), 10);
+        assert!(garbage_of(heap(root.path()), snap(vec![])).is_empty());
+    }
+
+    #[test]
+    fn tmp_session_touched_after_live_agent_started_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        session(root.path(), "four-days", 4);
+        session(root.path(), "ten-days", 10);
+        let mut s = snap(vec![]);
+        // An agent running for five days may still own the four-day-old dir.
+        s.agent_starts = vec![SystemTime::now() - Duration::from_secs(5 * 86400)];
+        let items = garbage_of(heap(root.path()), s);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].id.ends_with("ten-days"));
+    }
+
+    #[test]
+    fn tmp_refresh_sees_new_git_work() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = session(root.path(), "has-repo", 5);
+        let h = heap(root.path());
+        let s = snap(vec![]);
+        let obj = h.enumerate(&s).remove(0);
+        assert_eq!(mark(&obj, &h.policy(), &s, None), Verdict::Dead);
+        // Between the scan and the action, someone cloned a repo into it.
+        git_repo(&dir.join("scratchpad/clone"));
+        let now = h.refresh(&obj, &s).unwrap();
+        assert_ne!(mark(&now, &h.policy(), &s, None), Verdict::Dead);
+    }
+
+    #[test]
+    fn tmp_reclaim_deletes_and_journals() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, trash) = store_and_trash(root.path());
+        let tmp = session(root.path(), "gone", 5);
+        let h = heap(root.path());
+        let s = snap(vec![]);
+        let obj = h.enumerate(&s).remove(0);
+        let bytes = h.reclaim(&obj, &env(&store, &trash, &s)).unwrap();
+        assert!(bytes >= 1000);
+        assert!(!tmp.exists());
+        assert!(
+            trash.0.borrow().is_empty(),
+            "temp files are deleted, not trashed"
+        );
+        assert_eq!(
+            store
+                .journal_since(Utc::now() - chrono::Duration::minutes(1))
+                .len(),
+            1
+        );
+    }
+}

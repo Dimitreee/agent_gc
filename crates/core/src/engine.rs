@@ -13,6 +13,8 @@ use crate::agent::Agent;
 use crate::claude::measure;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
+use crate::gc::heaps::TmpHeap;
+use crate::gc::{Collector, Heap, Snapshot};
 use crate::model::{GarbageCtx, GarbageItem, GarbageKind, Installation, Source};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
@@ -123,49 +125,71 @@ impl Engine {
         }
     }
 
-    fn tmp_root(&self) -> PathBuf {
+    pub fn tmp_root(&self) -> PathBuf {
         match self.env.get("CLAUDE_CODE_TMPDIR") {
             Some(dir) => PathBuf::from(dir),
             None => PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() })),
         }
     }
 
-    pub fn garbage(&self) -> Vec<GarbageItem> {
+    /// The roots: what is alive right now. Also keeps the registry of
+    /// agent helper processes current.
+    pub fn snapshot(&self) -> Snapshot {
         let installs: Vec<Installation> = self.installs().into_iter().map(|(_, i)| i).collect();
         let table = self.procs.list();
         let mut registry = self.store.registry();
         procs::update_registry(&table, &mut registry);
         let _ = self.store.save_registry(&registry);
+        let mut s = Snapshot::empty(SystemTime::now());
+        s.mcp_commands = mcp_commands(&installs);
+        s.repos = worktrees::repos_from_installs(&installs);
+        s.installs = installs;
+        s.registry = registry;
+        s.referenced = None;
+        s.tmp_root = self.tmp_root();
+        s.set_procs(table);
+        s
+    }
+
+    /// Every heap on this machine.
+    pub fn heaps(&self) -> Vec<Box<dyn Heap + '_>> {
+        vec![Box::new(TmpHeap {
+            root: self.tmp_root(),
+        })]
+    }
+
+    fn collector(&self) -> Collector<'_> {
+        Collector {
+            heaps: self.heaps(),
+            store: &self.store,
+        }
+    }
+
+    pub fn garbage(&self) -> Vec<GarbageItem> {
+        let snap = self.snapshot();
+        let installs = snap.installs.clone();
+        let table = snap.procs.clone();
+        let registry = snap.registry.clone();
         let ctx = GarbageCtx {
-            now: SystemTime::now(),
+            now: snap.taken_at,
             installs: installs.clone(),
             live_cwds: table.iter().filter_map(|p| p.cwd.clone()).collect(),
-            live_agent_starts: table
-                .iter()
-                .filter(|p| procs::is_agent(p))
-                .map(|p| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(p.start_time))
-                .collect(),
-            tmp_root: self.tmp_root(),
+            live_agent_starts: snap.agent_starts.clone(),
+            tmp_root: snap.tmp_root.clone(),
         };
-        let repos = worktrees::repos_from_installs(&installs);
-
-        // A temp dir holding git work (a dirty or unmerged worktree, a local
-        // repo) is never a candidate, whether or not its repo is known.
-        let mut out: Vec<GarbageItem> = cleanup::tmp_garbage(&ctx)
-            .into_iter()
-            .filter(|g| !worktrees::holds_work(Path::new(&g.id)))
-            .collect();
+        let mut out = self.collector().garbage(&snap);
+        let mut legacy = Vec::new();
         for (i, inst) in self.installs() {
-            out.extend(self.agents[i].garbage(&inst, &ctx));
+            legacy.extend(self.agents[i].garbage(&inst, &ctx));
         }
-        out = self.wait_for_unreferenced(out, &ctx);
-        out.extend(procs::orphans(&table, &registry, &mcp_commands(&installs)));
+        out.extend(self.wait_for_unreferenced(legacy, &ctx));
+        out.extend(procs::orphans(&table, &registry, &snap.mcp_commands));
         out.extend(procs::idle_sessions(
             &table,
             |p| last_write(&installs, p.cwd.as_deref()?),
             SystemTime::now(),
         ));
-        for repo in &repos {
+        for repo in &snap.repos {
             out.extend(worktrees::worktree_garbage(repo, &ctx.live_cwds, ctx.now));
         }
         out
@@ -176,21 +200,14 @@ impl Engine {
         if !self.store.settings().auto_clean_confirmed {
             return Ok(summary);
         }
-        let installs: Vec<Installation> = self.installs().into_iter().map(|(_, i)| i).collect();
-        let repos = worktrees::repos_from_installs(&installs);
-        let live_cwds: Vec<PathBuf> = self
-            .procs
-            .list()
-            .into_iter()
-            .filter_map(|p| p.cwd)
-            .collect();
+        let snap = self.snapshot();
+        let live_cwds: Vec<PathBuf> = snap.procs.iter().filter_map(|p| p.cwd.clone()).collect();
+        summary = self
+            .collector()
+            .collect(None, snap, self.trasher.as_ref(), self.procs.as_ref());
         for item in self.garbage().into_iter().filter(|g| g.auto) {
             let result = match item.kind {
-                GarbageKind::TmpDir => cleanup::apply(&item, &self.store, self.trasher.as_ref())
-                    .map(|b| {
-                        let _ = worktrees::prune_worktrees_under(Path::new(&item.id), &repos);
-                        summary.bytes += b;
-                    }),
+                GarbageKind::TmpDir => continue,
                 GarbageKind::PluginTemp | GarbageKind::PluginVersion | GarbageKind::Transcript => {
                     cleanup::apply(&item, &self.store, self.trasher.as_ref())
                         .map(|b| summary.bytes += b)

@@ -41,48 +41,6 @@ impl Trasher for SystemTrash {
     }
 }
 
-/// Session dirs under the agent temp root that nobody touched for 3 days
-/// and no live process works in.
-pub fn tmp_garbage(ctx: &GarbageCtx) -> Vec<GarbageItem> {
-    let live: Vec<PathBuf> = ctx.live_cwds.iter().map(|p| canonical(p)).collect();
-    let mut out = Vec::new();
-    // Claude names per-project dirs after the absolute path ("-Users-me-x");
-    // anything else (bundled-skills, ...) belongs to Claude Code itself.
-    let projects = children(&ctx.tmp_root).into_iter().filter(|p| {
-        p.file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with('-'))
-    });
-    for project in projects {
-        for session in children(&project) {
-            if !older_than(&session, TMP_IDLE, ctx.now) {
-                continue;
-            }
-            let touched = newest_mtime(&session);
-            if ctx
-                .live_agent_starts
-                .iter()
-                .any(|start| touched.is_some_and(|t| *start <= t))
-            {
-                continue;
-            }
-            let c = canonical(&session);
-            if live.iter().any(|l| l.starts_with(&c)) {
-                continue;
-            }
-            out.push(item(
-                GarbageKind::TmpDir,
-                &session,
-                format!(
-                    "temp files · {}",
-                    session.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                true,
-            ));
-        }
-    }
-    out
-}
-
 /// Interrupted installs and plugin versions no installation points at.
 pub fn plugin_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {
     let cache = inst.config_dir.join("plugins/cache");
@@ -181,8 +139,7 @@ pub fn transcript_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageI
         .collect()
 }
 
-/// Remove one file item; returns bytes freed. Temp dirs are deleted, anything
-/// else goes to the trash.
+/// Move one file item to the trash; returns bytes freed.
 pub fn apply(item: &GarbageItem, store: &Store, trasher: &dyn Trasher) -> Result<u64> {
     let path = Path::new(&item.id);
     if !path.exists() {
@@ -190,15 +147,6 @@ pub fn apply(item: &GarbageItem, store: &Store, trasher: &dyn Trasher) -> Result
     }
     let bytes = size_of(path);
     let action = match item.kind {
-        GarbageKind::TmpDir => {
-            // Checked again right before deleting: a repo or worktree with
-            // work in it may have appeared since the scan.
-            if crate::worktrees::holds_work(path) {
-                bail!("{} holds git work; kept", path.display());
-            }
-            fs::remove_dir_all(path)?;
-            "delete"
-        }
         GarbageKind::PluginTemp | GarbageKind::PluginVersion | GarbageKind::Transcript => {
             trasher.trash(path)?;
             "trash"
@@ -224,7 +172,7 @@ fn item(kind: GarbageKind, path: &Path, label: String, auto: bool) -> GarbageIte
     }
 }
 
-fn children(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn children(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = fs::read_dir(dir)
         .map(|it| {
             it.filter_map(|e| e.ok())
@@ -324,66 +272,6 @@ pub(crate) mod tests {
             live_agent_starts: vec![],
             tmp_root: root.join("tmp"),
         }
-    }
-
-    fn session(root: &Path, name: &str, days: u64) -> PathBuf {
-        let d = root.join("tmp/-Users-me-proj").join(name);
-        fs::create_dir_all(d.join("scratchpad")).unwrap();
-        fs::write(d.join("scratchpad/out.txt"), "x".repeat(1000)).unwrap();
-        age(&d, days);
-        d
-    }
-
-    #[test]
-    fn old_tmp_session_is_auto() {
-        let root = tempfile::tempdir().unwrap();
-        let old = session(root.path(), "old", 4);
-        let items = tmp_garbage(&ctx(root.path(), vec![], vec![]));
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].kind, GarbageKind::TmpDir);
-        assert_eq!(items[0].id, old.display().to_string());
-        assert!(items[0].auto);
-        assert!(items[0].bytes >= 1000);
-    }
-
-    #[test]
-    fn recent_tmp_session_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let d = session(root.path(), "recent", 4);
-        fs::write(d.join("scratchpad/new.txt"), "fresh").unwrap();
-        session(root.path(), "young", 1);
-        assert!(tmp_garbage(&ctx(root.path(), vec![], vec![])).is_empty());
-    }
-
-    #[test]
-    fn tmp_session_with_live_cwd_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let d = session(root.path(), "live", 10);
-        let items = tmp_garbage(&ctx(root.path(), vec![], vec![d.join("scratchpad")]));
-        assert!(items.is_empty());
-    }
-
-    #[test]
-    fn non_project_tmp_dirs_are_kept() {
-        let root = tempfile::tempdir().unwrap();
-        let skills = root.path().join("tmp/bundled-skills/2.1.326");
-        fs::create_dir_all(&skills).unwrap();
-        fs::write(skills.join("SKILL.md"), "x").unwrap();
-        age(&root.path().join("tmp/bundled-skills"), 10);
-        assert!(tmp_garbage(&ctx(root.path(), vec![], vec![])).is_empty());
-    }
-
-    #[test]
-    fn tmp_session_touched_after_live_agent_started_is_kept() {
-        let root = tempfile::tempdir().unwrap();
-        session(root.path(), "four-days", 4);
-        session(root.path(), "ten-days", 10);
-        let mut c = ctx(root.path(), vec![], vec![]);
-        // An agent running for five days may still own the four-day-old dir.
-        c.live_agent_starts = vec![SystemTime::now() - Duration::from_secs(5 * 86400)];
-        let items = tmp_garbage(&c);
-        assert_eq!(items.len(), 1);
-        assert!(items[0].id.ends_with("ten-days"));
     }
 
     fn plugin_install(
@@ -580,47 +468,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn tmp_apply_refuses_dir_holding_work() {
-        let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path().join("gc")).unwrap();
-        let dir = session(root.path(), "has-repo", 5);
-        let repo = dir.join("scratchpad/clone");
-        fs::create_dir_all(&repo).unwrap();
-        for args in [
-            &["init", "-q"][..],
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@e.com",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "x",
-            ],
-        ] {
-            assert!(std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .status()
-                .unwrap()
-                .success());
-        }
-        let item = GarbageItem {
-            kind: GarbageKind::TmpDir,
-            id: dir.display().to_string(),
-            label: "x".into(),
-            bytes: 1,
-            auto: true,
-        };
-        assert!(apply(&item, &store, &FakeTrash(RefCell::new(vec![]))).is_err());
-        assert!(repo.join(".git").exists());
-    }
-
-    #[test]
-    fn apply_moves_to_trash_outside_tmp() {
+    fn apply_moves_to_trash() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path().join("gc")).unwrap();
         let trash = FakeTrash(RefCell::new(vec![]));
@@ -636,22 +484,11 @@ pub(crate) mod tests {
         assert_eq!(apply(&item, &store, &trash).unwrap(), 5);
         assert_eq!(*trash.0.borrow(), vec![file.clone()]);
 
-        let tmp = session(root.path(), "gone", 5);
-        let item = GarbageItem {
-            kind: GarbageKind::TmpDir,
-            id: tmp.display().to_string(),
-            label: "gone".into(),
-            bytes: 1000,
-            auto: true,
-        };
-        apply(&item, &store, &trash).unwrap();
-        assert!(!tmp.exists());
-        assert_eq!(trash.0.borrow().len(), 1);
         assert_eq!(
             store
                 .journal_since(Utc::now() - chrono::Duration::minutes(1))
                 .len(),
-            2
+            1
         );
     }
 }
