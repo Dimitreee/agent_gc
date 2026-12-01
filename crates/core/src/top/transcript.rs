@@ -38,12 +38,15 @@ pub struct TranscriptReader {
     pending: Vec<u8>,
     /// `tool_use` ids of the latest model reply still without a result.
     open_tool_ids: HashSet<String>,
+    /// `message.id` of the latest assistant line; one reply spans several lines.
+    last_message_id: Option<String>,
     stats: TranscriptStats,
 }
 
 fn is_compaction(v: &Value) -> bool {
-    v["isCompactSummary"] == true
-        || (v["type"] == "system" && v["subtype"].as_str().is_some_and(|s| s.contains("compact")))
+    // One /compact writes a compact_boundary line and an isCompactSummary line;
+    // only the system line is counted.
+    v["type"] == "system" && v["subtype"].as_str().is_some_and(|s| s.contains("compact"))
 }
 
 impl TranscriptReader {
@@ -54,6 +57,7 @@ impl TranscriptReader {
             offset: 0,
             pending: Vec::new(),
             open_tool_ids: HashSet::new(),
+            last_message_id: None,
             stats: TranscriptStats::default(),
         };
         r.read_from_tail();
@@ -85,7 +89,7 @@ impl TranscriptReader {
             .map_while(|l| l.ok())
             .filter(|l| {
                 let text = String::from_utf8_lossy(l);
-                (text.contains("isCompactSummary") || text.contains("compact"))
+                text.contains("compact")
                     && serde_json::from_str::<Value>(&text).is_ok_and(|v| is_compaction(&v))
             })
             .count() as u32
@@ -98,6 +102,7 @@ impl TranscriptReader {
     fn read_from_tail(&mut self) {
         self.stats = TranscriptStats::default();
         self.open_tool_ids.clear();
+        self.last_message_id = None;
         self.pending.clear();
         let Ok(len) = std::fs::metadata(&self.path).map(|m| m.len()) else {
             self.offset = 0;
@@ -172,7 +177,11 @@ impl TranscriptReader {
 
     fn apply_assistant(&mut self, v: &Value, ts: Option<DateTime<Utc>>) {
         let msg = &v["message"];
-        self.open_tool_ids.clear();
+        let id = msg["id"].as_str().map(String::from);
+        if id.is_none() || id != self.last_message_id {
+            self.open_tool_ids.clear();
+        }
+        self.last_message_id = id;
         for block in msg["content"].as_array().into_iter().flatten() {
             if block["type"] != "tool_use" {
                 continue;
@@ -337,16 +346,46 @@ mod tests {
 
     #[test]
     fn full_pass_counts_compactions() {
+        let boundary = r#"{"type":"system","subtype":"compact_boundary"}"#;
+        let summary = r#"{"type":"user","isCompactSummary":true,"message":{"content":"s"}}"#;
         let (_d, p) = fixture(&[
             assistant("m", 1, 1, 1),
-            r#"{"type":"user","isCompactSummary":true,"message":{"content":"s"}}"#.into(),
-            r#"{"type":"system","subtype":"compact_boundary"}"#.into(),
+            boundary.into(),
+            summary.into(),
             r#"{"type":"system","subtype":"info"}"#.into(),
+            boundary.into(),
+            summary.into(),
         ]);
         let mut r = TranscriptReader::open(p);
         assert_eq!(r.count_compactions_full(), 2);
         r.set_compactions(2);
         assert_eq!(r.stats.compactions, Some(2));
+    }
+
+    #[test]
+    fn compact_summary_line_alone_is_not_counted() {
+        let (_d, p) = fixture(&[
+            r#"{"type":"user","isCompactSummary":true,"message":{"content":"s"}}"#.into(),
+        ]);
+        let mut r = TranscriptReader::open(p.clone());
+        assert_eq!(r.count_compactions_full(), 0);
+        r.set_compactions(0);
+        append(&p, "{\"type\":\"user\",\"isCompactSummary\":true}\n");
+        assert_eq!(r.refresh().compactions, Some(0));
+    }
+
+    #[test]
+    fn parallel_tool_calls_split_across_lines() {
+        let line = |id: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"id":"msg_1","model":"m","content":[{{"type":"tool_use","id":"{id}","name":"Bash","input":{{}}}}],"usage":{{"input_tokens":1}}}}}}"#
+            )
+        };
+        let (_d, p) = fixture(&[line("t1"), line("t2"), tool_result("t2")]);
+        let mut r = TranscriptReader::open(p.clone());
+        assert!(r.stats.dangling_tool_use);
+        append(&p, &format!("{}\n", tool_result("t1")));
+        assert!(!r.refresh().dangling_tool_use);
     }
 
     #[test]
