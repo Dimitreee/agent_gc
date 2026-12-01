@@ -68,11 +68,47 @@ pub fn snapshot_path(data_dir: &Path, install_id: &str) -> PathBuf {
         .join(format!("{}.json", slug(install_id)))
 }
 
-/// Ok(false) = debounced (same windows written less than 10 s ago).
+/// Merges one session's numbers into what is already known for the install.
+pub fn merge(
+    existing: Option<&Snapshot>,
+    incoming_five: Option<Window>,
+    incoming_seven: Option<Window>,
+    now: DateTime<Utc>,
+) -> Snapshot {
+    let merge_one = |old: Option<&Window>, new: Option<Window>| -> Option<Window> {
+        let old = old.filter(|w| now.timestamp() < w.resets_at);
+        match (old, new) {
+            (old, None) => old.cloned(),
+            (None, new) => new,
+            (Some(o), Some(n)) => {
+                if n.resets_at == o.resets_at {
+                    Some(Window {
+                        used_percentage: o.used_percentage.max(n.used_percentage),
+                        resets_at: o.resets_at,
+                    })
+                } else if n.resets_at > o.resets_at {
+                    Some(n)
+                } else {
+                    Some(o.clone())
+                }
+            }
+        }
+    };
+    Snapshot {
+        at: now,
+        five_hour: merge_one(existing.and_then(|e| e.five_hour.as_ref()), incoming_five),
+        seven_day: merge_one(existing.and_then(|e| e.seven_day.as_ref()), incoming_seven),
+    }
+}
+
+/// Merges `s`'s windows into the file (see `merge`). Ok(false) = debounced
+/// (nothing changed and the file was written less than 10 s ago).
 pub fn write_snapshot(path: &Path, s: &Snapshot, now: DateTime<Utc>) -> Result<bool> {
-    if let Some(old) = read_snapshot(path) {
-        if old.five_hour == s.five_hour
-            && old.seven_day == s.seven_day
+    let old = read_snapshot(path);
+    let merged = merge(old.as_ref(), s.five_hour.clone(), s.seven_day.clone(), now);
+    if let Some(old) = &old {
+        if old.five_hour == merged.five_hour
+            && old.seven_day == merged.seven_day
             && now - old.at < Duration::seconds(10)
         {
             return Ok(false);
@@ -81,7 +117,7 @@ pub fn write_snapshot(path: &Path, s: &Snapshot, now: DateTime<Utc>) -> Result<b
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    crate::config_edit::write_atomic(path, &serde_json::to_vec(s)?)?;
+    crate::config_edit::write_atomic(path, &serde_json::to_vec(&merged)?)?;
     Ok(true)
 }
 
@@ -324,6 +360,106 @@ mod tests {
         let t2 = t1 + Duration::seconds(10);
         let s4 = Snapshot { at: t2, ..s3 };
         assert!(write_snapshot(&p, &s4, t2).unwrap());
+    }
+
+    #[test]
+    fn null_does_not_erase_known_window() {
+        let t = at("2026-12-01T10:00:00Z");
+        let r = t.timestamp() + 3600;
+        let old = Snapshot {
+            at: t,
+            five_hour: Some(win(26.0, r)),
+            seven_day: Some(win(5.0, r)),
+        };
+        let m = merge(
+            Some(&old),
+            None,
+            Some(win(6.0, r)),
+            t + Duration::seconds(3),
+        );
+        assert_eq!(m.five_hour, Some(win(26.0, r)));
+        assert_eq!(m.seven_day, Some(win(6.0, r)));
+        assert_eq!(m.at, t + Duration::seconds(3));
+        let fresh = merge(None, Some(win(1.0, r)), None, t);
+        assert_eq!(fresh.five_hour, Some(win(1.0, r)));
+        assert_eq!(fresh.seven_day, None);
+    }
+
+    #[test]
+    fn same_block_takes_max() {
+        let t = at("2026-12-01T10:00:00Z");
+        let r = t.timestamp() + 3600;
+        let old = Snapshot {
+            at: t,
+            five_hour: Some(win(26.0, r)),
+            seven_day: Some(win(35.0, r)),
+        };
+        let m = merge(Some(&old), Some(win(20.0, r)), Some(win(40.0, r)), t);
+        assert_eq!(m.five_hour, Some(win(26.0, r)));
+        assert_eq!(m.seven_day, Some(win(40.0, r)));
+    }
+
+    #[test]
+    fn newer_block_replaces_older() {
+        let t = at("2026-12-01T10:00:00Z");
+        let r = t.timestamp() + 3600;
+        let old = Snapshot {
+            at: t,
+            five_hour: Some(win(90.0, r)),
+            seven_day: None,
+        };
+        let m = merge(Some(&old), Some(win(3.0, r + 18000)), None, t);
+        assert_eq!(m.five_hour, Some(win(3.0, r + 18000)));
+    }
+
+    #[test]
+    fn older_block_never_replaces_newer() {
+        let t = at("2026-12-01T10:00:00Z");
+        let r = t.timestamp() + 3600;
+        let old = Snapshot {
+            at: t,
+            five_hour: Some(win(3.0, r + 18000)),
+            seven_day: None,
+        };
+        let m = merge(Some(&old), Some(win(90.0, r)), None, t);
+        assert_eq!(m.five_hour, Some(win(3.0, r + 18000)));
+    }
+
+    #[test]
+    fn expired_window_is_dropped() {
+        let t = at("2026-12-01T10:00:00Z");
+        let past = t.timestamp() - 10;
+        let old = Snapshot {
+            at: t - Duration::hours(1),
+            five_hour: Some(win(50.0, past)),
+            seven_day: Some(win(50.0, past)),
+        };
+        let m = merge(Some(&old), None, Some(win(1.0, t.timestamp() + 100)), t);
+        assert_eq!(m.five_hour, None);
+        assert_eq!(m.seven_day, Some(win(1.0, t.timestamp() + 100)));
+    }
+
+    #[test]
+    fn write_snapshot_merges_with_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = snapshot_path(d.path(), "x");
+        let t = at("2026-12-01T10:00:00Z");
+        let r = t.timestamp() + 3600;
+        let a = Snapshot {
+            at: t,
+            five_hour: Some(win(26.0, r)),
+            seven_day: None,
+        };
+        write_snapshot(&p, &a, t).unwrap();
+        let b = Snapshot {
+            at: t,
+            five_hour: None,
+            seven_day: Some(win(7.0, r)),
+        };
+        assert!(write_snapshot(&p, &b, t + Duration::seconds(20)).unwrap());
+        let s = read_snapshot(&p).unwrap();
+        assert_eq!(s.five_hour, Some(win(26.0, r)));
+        assert_eq!(s.seven_day, Some(win(7.0, r)));
     }
 
     #[test]

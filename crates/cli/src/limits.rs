@@ -352,7 +352,7 @@ pub fn limits(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use agent_gc_core::chrono::Duration;
-    use agent_gc_core::top::limits::{write_snapshot, Snapshot};
+    use agent_gc_core::top::limits::Snapshot;
     use std::fs;
 
     const ID: &str = "claude:~/.claude";
@@ -547,7 +547,10 @@ mod tests {
             five_hour: None,
             seven_day: None,
         };
-        write_snapshot(&snapshot_path(e.store.root(), ID), &snap, now).unwrap();
+        // Written raw: `write_snapshot` stamps `at` with the current time.
+        let sp = snapshot_path(e.store.root(), ID);
+        std::fs::create_dir_all(sp.parent().unwrap()).unwrap();
+        std::fs::write(&sp, serde_json::to_vec(&snap).unwrap()).unwrap();
         assert_eq!(
             status(&e, now),
             vec!["~/.claude: on, wraps your status line, snapshot 2m old"]

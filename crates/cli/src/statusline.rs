@@ -479,6 +479,43 @@ mod tests {
     }
 
     #[test]
+    fn two_sessions_alternating_keep_highest_numbers() {
+        let d = tempfile::tempdir().unwrap();
+        let mk = |f: Option<f64>, s: Option<f64>| {
+            let mut rl = serde_json::Map::new();
+            let w =
+                |p: f64| serde_json::json!({"used_percentage": p, "resets_at": 4_000_000_000i64});
+            rl.insert("five_hour".into(), f.map_or(serde_json::Value::Null, w));
+            if let Some(s) = s {
+                rl.insert("seven_day".into(), w(s));
+            }
+            serde_json::json!({ "rate_limits": rl })
+                .to_string()
+                .into_bytes()
+        };
+        let base = Utc::now();
+        for i in 0..4i64 {
+            let now = base + agent_gc_core::chrono::Duration::seconds(i * 20);
+            let a = if i % 2 == 0 {
+                mk(Some(26.0), Some(22.0))
+            } else {
+                mk(None, Some(35.0))
+            };
+            render(&a, None, Some(d.path()), "inst", now, &none);
+            let b = if i % 2 == 0 {
+                mk(None, Some(35.0))
+            } else {
+                mk(Some(26.0), Some(22.0))
+            };
+            render(&b, None, Some(d.path()), "inst", now, &none);
+            let s = agent_gc_core::top::limits::read_snapshot(&snapshot_path(d.path(), "inst"))
+                .unwrap();
+            assert_eq!(s.five_hour.unwrap().used_percentage, 26.0);
+            assert_eq!(s.seven_day.unwrap().used_percentage, 35.0);
+        }
+    }
+
+    #[test]
     fn real_wrapped_command_success_failure_timeout() {
         let l = Duration::from_secs(5);
         assert_eq!(
