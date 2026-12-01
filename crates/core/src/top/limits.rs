@@ -48,9 +48,10 @@ pub fn parse_status_input(json: &serde_json::Value) -> Option<(Option<Window>, O
     Some((five, seven))
 }
 
-pub fn snapshot_path(data_dir: &Path, install_id: &str) -> PathBuf {
-    let slug: String = install_id
-        .chars()
+/// A file-name-safe form of an id: anything but ASCII letters, digits, `.`,
+/// `_` and `-` becomes `_`.
+pub fn slug(id: &str) -> String {
+    id.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
                 c
@@ -58,8 +59,13 @@ pub fn snapshot_path(data_dir: &Path, install_id: &str) -> PathBuf {
                 '_'
             }
         })
-        .collect();
-    data_dir.join("limits").join(format!("{slug}.json"))
+        .collect()
+}
+
+pub fn snapshot_path(data_dir: &Path, install_id: &str) -> PathBuf {
+    data_dir
+        .join("limits")
+        .join(format!("{}.json", slug(install_id)))
 }
 
 /// Ok(false) = debounced (same windows written less than 10 s ago).

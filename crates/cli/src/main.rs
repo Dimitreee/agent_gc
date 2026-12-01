@@ -48,12 +48,13 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("statusline") {
-        let id = args
-            .iter()
-            .position(|a| a == "--install")
-            .and_then(|i| args.get(i + 1))
-            .map_or("", String::as_str);
-        statusline::main(id);
+        let opt = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+        };
+        statusline::main(opt("--install").unwrap_or(""), opt("--data-dir"));
         return Ok(());
     }
     let engine = Engine::system()?;

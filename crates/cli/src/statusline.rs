@@ -1,10 +1,11 @@
-//! `agent-gc statusline --install <id>`: the Claude Code status line command.
-//! It records the plan limits Claude Code passes in and prints them, after the
-//! output of the status line command that was wrapped, if any. It never fails:
-//! every error path prints a line (possibly empty) and exits 0.
+//! `agent-gc statusline --install <id> [--data-dir <dir>]`: the Claude Code
+//! status line command. It records the plan limits Claude Code passes in and
+//! prints them, after the output of the status line command that was
+//! wrapped, if any. It never fails: every error path prints a line (possibly
+//! empty) and exits 0.
 
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -12,24 +13,44 @@ use agent_gc_core::chrono::{DateTime, Utc};
 use agent_gc_core::config_edit::write_atomic;
 use agent_gc_core::engine::data_dir_for;
 use agent_gc_core::store::Settings;
-use agent_gc_core::top::limits::{parse_status_input, snapshot_path, write_snapshot, Snapshot};
-use agent_gc_core::top::terminal::output_within_stdin;
+use agent_gc_core::top::limits::{
+    parse_status_input, slug, snapshot_path, write_snapshot, Snapshot,
+};
+use agent_gc_core::top::terminal::{output_within_stdin, TermError};
 
 const MAX_INPUT: u64 = 1_048_576;
 const WRAPPED_LIMIT: Duration = Duration::from_secs(5);
+/// Per-session cached lines older than this are removed.
+const CACHE_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// Runs the wrapped command (`sh -c`) with `stdin`, killed after `limit`;
-/// its first stdout line, trimmed. `None` on failure, timeout or no output.
-pub fn run_wrapped(command: &str, stdin: &[u8], limit: Duration) -> Option<String> {
+/// What one run of the wrapped command gave.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Wrapped {
+    /// Its first stdout line, trimmed and not empty (whatever the exit status).
+    Line(String),
+    /// It finished without printing anything.
+    Empty,
+    /// It could not be started.
+    Failed,
+    /// Cut off at the time limit.
+    TimedOut,
+}
+
+/// Runs the wrapped command (`sh -c`) with `stdin`, killed after `limit`.
+pub fn run_wrapped(command: &str, stdin: &[u8], limit: Duration) -> Wrapped {
     let mut cmd = Command::new("sh");
     cmd.arg("-c").arg(command);
-    let out = output_within_stdin(cmd, limit, stdin).ok()?;
-    if !out.status.success() {
-        return None;
+    match output_within_stdin(cmd, limit, stdin) {
+        Ok(out) => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            match text.lines().next().map(str::trim) {
+                Some(line) if !line.is_empty() => Wrapped::Line(line.to_string()),
+                _ => Wrapped::Empty,
+            }
+        }
+        Err(TermError::Other(m)) if m == "timed out" => Wrapped::TimedOut,
+        Err(_) => Wrapped::Failed,
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().next()?.trim();
-    (!line.is_empty()).then(|| line.to_string())
 }
 
 /// Floored, so a limit is never shown as reached before it is.
@@ -43,46 +64,116 @@ fn read_cached(cache: &Path) -> Option<String> {
     (!line.is_empty()).then(|| line.to_string())
 }
 
+/// Last good line of the wrapped command, per session: a line is never shown
+/// in another session. Without a session id, one line per install.
+pub fn cache_path(data_dir: &Path, install_id: &str, session: Option<&str>) -> PathBuf {
+    match session {
+        Some(s) => data_dir
+            .join("limits")
+            .join("wrapped")
+            .join(slug(install_id))
+            .join(format!("{}.txt", slug(s))),
+        None => snapshot_path(data_dir, install_id).with_extension("wrapped.txt"),
+    }
+}
+
+/// Present (with the time) when the wrapped command was last cut off at the
+/// time limit and has not completed since.
+pub fn timeout_marker(data_dir: &Path, install_id: &str) -> PathBuf {
+    snapshot_path(data_dir, install_id).with_extension("wrapped-timeout")
+}
+
+/// Removes per-session cached lines not touched for a week.
+fn prune(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > CACHE_KEEP);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+fn store_cached(cache: &Path, line: &str) {
+    if read_cached(cache).as_deref() == Some(line) {
+        return;
+    }
+    if let Some(dir) = cache.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        if dir.file_name().is_some_and(|n| n != "limits") {
+            prune(dir);
+        }
+    }
+    let _ = write_atomic(cache, line.as_bytes());
+}
+
+/// The status line. `data_dir` is `None` when no data folder can be found:
+/// then nothing is written and only the limits from stdin are shown.
 pub fn render(
     input: &[u8],
     wrapped: Option<&str>,
-    data_dir: &Path,
+    data_dir: Option<&Path>,
     install_id: &str,
     now: DateTime<Utc>,
-    run: &dyn Fn(&str, &[u8]) -> Option<String>,
+    run: &dyn Fn(&str, &[u8]) -> Wrapped,
 ) -> String {
-    let path = snapshot_path(data_dir, install_id);
-    let cache = path.with_extension("wrapped.txt");
-    // Truncated input is never handed to the wrapped command.
-    let oversized = input.len() as u64 > MAX_INPUT;
+    // Truncated input is never handed to the wrapped command, and has no
+    // session id to pick a cached line by: nothing from the wrapped command.
+    if input.len() as u64 > MAX_INPUT {
+        return String::new();
+    }
+    let json = serde_json::from_slice::<serde_json::Value>(input).ok();
+    let session = json
+        .as_ref()
+        .and_then(|v| v.get("session_id")?.as_str())
+        .filter(|s| !s.is_empty());
     let mut parts: Vec<String> = Vec::new();
     if let Some(command) = wrapped {
-        let fresh = if oversized { None } else { run(command, input) };
-        match fresh {
-            Some(w) => {
-                if read_cached(&cache).as_deref() != Some(w.as_str()) {
-                    let _ = std::fs::create_dir_all(data_dir.join("limits"));
-                    let _ = write_atomic(&cache, w.as_bytes());
+        let cache = data_dir.map(|d| cache_path(d, install_id, session));
+        let marker = data_dir.map(|d| timeout_marker(d, install_id));
+        match run(command, input) {
+            Wrapped::Line(w) => {
+                if let Some(c) = &cache {
+                    store_cached(c, &w);
+                }
+                if let Some(m) = &marker {
+                    let _ = std::fs::remove_file(m);
                 }
                 parts.push(w);
             }
-            None => parts.extend(read_cached(&cache)),
+            Wrapped::Empty => {
+                if let Some(m) = &marker {
+                    let _ = std::fs::remove_file(m);
+                }
+            }
+            Wrapped::Failed => {}
+            Wrapped::TimedOut => {
+                if let Some(m) = &marker {
+                    if let Some(dir) = m.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = write_atomic(m, now.to_rfc3339().as_bytes());
+                }
+                parts.extend(cache.as_deref().and_then(read_cached));
+            }
         }
     }
-    if oversized {
-        return parts.join(" \u{b7} ");
-    }
-    let limits = serde_json::from_slice::<serde_json::Value>(input)
-        .ok()
-        .and_then(|v| parse_status_input(&v));
-    if let Some((five, seven)) = limits {
-        let _ = std::fs::create_dir_all(data_dir.join("limits"));
-        let snap = Snapshot {
-            at: now,
-            five_hour: five.clone(),
-            seven_day: seven.clone(),
-        };
-        let _ = write_snapshot(&path, &snap, now);
+    if let Some((five, seven)) = json.as_ref().and_then(parse_status_input) {
+        if let Some(d) = data_dir {
+            let snap = Snapshot {
+                at: now,
+                five_hour: five.clone(),
+                seven_day: seven.clone(),
+            };
+            let _ = write_snapshot(&snapshot_path(d, install_id), &snap, now);
+        }
         let mut ours = Vec::new();
         if let Some(w) = five {
             ours.push(format!("5h {}", pct(w.used_percentage)));
@@ -108,7 +199,32 @@ fn wrapped_command(data_dir: &Path, install_id: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-pub fn main(install_id: &str) {
+/// The line for `input`, with the data folder already resolved (`None`: no
+/// data folder, so no wrapped command and no writes).
+pub fn line_for(
+    input: &[u8],
+    install_id: &str,
+    data_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    run: &dyn Fn(&str, &[u8]) -> Wrapped,
+) -> String {
+    let wrapped = data_dir.and_then(|d| wrapped_command(d, install_id));
+    render(input, wrapped.as_deref(), data_dir, install_id, now, run)
+}
+
+/// The data folder: `--data-dir` when given (as installed by `limits on`
+/// under `AGENT_GC_DATA_DIR`), else the usual one; `None` when there is none.
+pub fn resolve_data_dir(
+    arg: Option<&str>,
+    env: &std::collections::HashMap<String, String>,
+) -> Option<PathBuf> {
+    match arg {
+        Some(d) if !d.is_empty() => Some(PathBuf::from(d)),
+        _ => data_dir_for(env).filter(|d| !d.as_os_str().is_empty()),
+    }
+}
+
+pub fn main(install_id: &str, data_dir_arg: Option<&str>) {
     use std::io::Write as _;
     let line = if install_id.is_empty() {
         String::new()
@@ -120,13 +236,11 @@ pub fn main(install_id: &str) {
             .read_to_end(&mut input);
         let env: std::collections::HashMap<String, String> = std::env::vars().collect();
         // Not Engine/Store::open: that creates and renames files on every refresh.
-        let data_dir = data_dir_for(&env).unwrap_or_default();
-        let wrapped = wrapped_command(&data_dir, install_id);
-        render(
+        let data_dir = resolve_data_dir(data_dir_arg, &env);
+        line_for(
             &input,
-            wrapped.as_deref(),
-            &data_dir,
             install_id,
+            data_dir.as_deref(),
             Utc::now(),
             &|c, i| run_wrapped(c, i, WRAPPED_LIMIT),
         )
@@ -145,16 +259,20 @@ mod tests {
         .to_string()
         .into_bytes()
     }
-    fn none(_: &str, _: &[u8]) -> Option<String> {
-        None
+    fn in_session(sid: &str) -> Vec<u8> {
+        serde_json::json!({"session_id": sid}).to_string().into_bytes()
     }
-    fn r(
-        i: &[u8],
-        w: Option<&str>,
-        d: &Path,
-        run: &dyn Fn(&str, &[u8]) -> Option<String>,
-    ) -> String {
-        render(i, w, d, "inst", Utc::now(), run)
+    fn none(_: &str, _: &[u8]) -> Wrapped {
+        Wrapped::Failed
+    }
+    fn ok(_: &str, _: &[u8]) -> Wrapped {
+        Wrapped::Line("main ok".into())
+    }
+    fn timeout(_: &str, _: &[u8]) -> Wrapped {
+        Wrapped::TimedOut
+    }
+    fn r(i: &[u8], w: Option<&str>, d: &Path, run: &dyn Fn(&str, &[u8]) -> Wrapped) -> String {
+        render(i, w, Some(d), "inst", Utc::now(), run)
     }
 
     #[test]
@@ -185,11 +303,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let big = vec![b' '; 2 * 1_048_576];
         assert_eq!(r(&big, None, d.path(), &none), "");
-        // Wrapped command is not run on it; the cached line is printed.
-        let ok = |_: &str, _: &[u8]| Some("main ok".to_string());
+        // The wrapped command is not run on it, and no cached line (which
+        // could be another session's) is shown.
         r(&input(1.0, 2.0), Some("x"), d.path(), &ok);
-        let boom = |_: &str, _: &[u8]| -> Option<String> { panic!("must not run") };
-        assert_eq!(r(&big, Some("x"), d.path(), &boom), "main ok");
+        let boom = |_: &str, _: &[u8]| -> Wrapped { panic!("must not run") };
+        assert_eq!(r(&big, Some("x"), d.path(), &boom), "");
     }
 
     #[test]
@@ -204,9 +322,8 @@ mod tests {
     #[test]
     fn cache_not_rewritten_when_unchanged() {
         let d = tempfile::tempdir().unwrap();
-        let ok = |_: &str, _: &[u8]| Some("main ok".to_string());
         r(b"{}", Some("x"), d.path(), &ok);
-        let cache = snapshot_path(d.path(), "inst").with_extension("wrapped.txt");
+        let cache = cache_path(d.path(), "inst", None);
         let m1 = std::fs::metadata(&cache).unwrap().modified().unwrap();
         std::thread::sleep(Duration::from_millis(30));
         r(b"{}", Some("x"), d.path(), &ok);
@@ -217,13 +334,47 @@ mod tests {
     fn unreadable_data_dir_still_prints_wrapped_or_empty() {
         let f = tempfile::NamedTempFile::new().unwrap();
         let bad = f.path().join("sub"); // parent is a file
-        let ok = |_: &str, _: &[u8]| Some("main ok".to_string());
         assert_eq!(
             r(&input(42.0, 18.0), Some("x"), &bad, &ok),
             "main ok \u{b7} 5h 42% \u{b7} 7d 18%"
         );
         assert_eq!(r(b"nope", None, &bad, &none), "");
         assert_eq!(wrapped_command(&bad, "inst"), None);
+    }
+
+    #[test]
+    fn no_data_dir_writes_nothing_and_shows_stdin_limits() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("settings.json"),
+            r#"{"wrapped_status_line":{"inst":{"command":"echo hi"}}}"#,
+        )
+        .unwrap();
+        let boom = |_: &str, _: &[u8]| -> Wrapped { panic!("must not run") };
+        assert_eq!(
+            line_for(&input(42.0, 18.0), "inst", None, Utc::now(), &boom),
+            "5h 42% \u{b7} 7d 18%"
+        );
+        // Not even relative to the working directory.
+        assert!(!Path::new("limits").exists());
+        // An empty AGENT_GC_DATA_DIR resolves to nothing, not to the cwd.
+        let env = [("AGENT_GC_DATA_DIR".to_string(), String::new())].into();
+        assert_eq!(resolve_data_dir(None, &env), None);
+        // --data-dir wins over the environment.
+        let env = [("AGENT_GC_DATA_DIR".to_string(), "/elsewhere".to_string())].into();
+        assert_eq!(
+            resolve_data_dir(Some("/given"), &env),
+            Some(PathBuf::from("/given"))
+        );
+        assert_eq!(
+            resolve_data_dir(None, &env),
+            Some(PathBuf::from("/elsewhere"))
+        );
+        // With a data dir the same call runs the wrapped command.
+        assert_eq!(
+            line_for(&input(42.0, 18.0), "inst", Some(d.path()), Utc::now(), &ok),
+            "main ok \u{b7} 5h 42% \u{b7} 7d 18%"
+        );
     }
 
     #[test]
@@ -244,21 +395,73 @@ mod tests {
     #[test]
     fn wrapped_output_joined() {
         let d = tempfile::tempdir().unwrap();
-        let run = |_: &str, _: &[u8]| Some("main ok".to_string());
         assert_eq!(
-            r(&input(42.0, 18.0), Some("x"), d.path(), &run),
+            r(&input(42.0, 18.0), Some("x"), d.path(), &ok),
             "main ok \u{b7} 5h 42% \u{b7} 7d 18%"
         );
-        assert_eq!(r(b"{}", Some("x"), d.path(), &run), "main ok");
+        assert_eq!(r(b"{}", Some("x"), d.path(), &ok), "main ok");
     }
 
     #[test]
-    fn wrapped_failure_reuses_last_good() {
+    fn timeout_reuses_last_good_line_of_same_session() {
         let d = tempfile::tempdir().unwrap();
-        let ok = |_: &str, _: &[u8]| Some("main ok".to_string());
-        r(&input(1.0, 2.0), Some("x"), d.path(), &ok);
-        let line = r(&input(42.0, 18.0), Some("x"), d.path(), &none);
-        assert!(line.starts_with("main ok"), "{line}");
+        r(&in_session("s1"), Some("x"), d.path(), &ok);
+        assert_eq!(r(&in_session("s1"), Some("x"), d.path(), &timeout), "main ok");
+    }
+
+    #[test]
+    fn failure_or_empty_output_does_not_reuse_cached_line() {
+        let d = tempfile::tempdir().unwrap();
+        r(&in_session("s1"), Some("x"), d.path(), &ok);
+        assert_eq!(r(&in_session("s1"), Some("x"), d.path(), &none), "");
+        let empty = |_: &str, _: &[u8]| Wrapped::Empty;
+        assert_eq!(r(&in_session("s1"), Some("x"), d.path(), &empty), "");
+    }
+
+    #[test]
+    fn sessions_never_see_each_others_cached_line() {
+        let d = tempfile::tempdir().unwrap();
+        let a = |_: &str, _: &[u8]| Wrapped::Line("line of A".into());
+        r(&in_session("sess-a"), Some("x"), d.path(), &a);
+        assert_eq!(r(&in_session("sess-b"), Some("x"), d.path(), &timeout), "");
+        assert_eq!(
+            r(&in_session("sess-a"), Some("x"), d.path(), &timeout),
+            "line of A"
+        );
+        // Nor does a session-less run, nor a session-less cached line leak in.
+        assert_eq!(r(b"{}", Some("x"), d.path(), &timeout), "");
+        r(b"{}", Some("x"), d.path(), &ok);
+        assert_eq!(r(&in_session("sess-c"), Some("x"), d.path(), &timeout), "");
+    }
+
+    #[test]
+    fn timeout_marker_written_and_cleared() {
+        let d = tempfile::tempdir().unwrap();
+        let m = timeout_marker(d.path(), "inst");
+        r(&in_session("s"), Some("x"), d.path(), &timeout);
+        let at: DateTime<Utc> = std::fs::read_to_string(&m).unwrap().parse().unwrap();
+        assert!((Utc::now() - at).num_seconds() < 60);
+        r(&in_session("s"), Some("x"), d.path(), &none);
+        assert!(m.exists(), "a failure to start is not a successful run");
+        r(&in_session("s"), Some("x"), d.path(), &ok);
+        assert!(!m.exists());
+        r(&in_session("s"), Some("x"), d.path(), &timeout);
+        let empty = |_: &str, _: &[u8]| Wrapped::Empty;
+        r(&in_session("s"), Some("x"), d.path(), &empty);
+        assert!(!m.exists());
+    }
+
+    #[test]
+    fn old_session_lines_pruned() {
+        let d = tempfile::tempdir().unwrap();
+        r(&in_session("old"), Some("x"), d.path(), &ok);
+        let old = cache_path(d.path(), "inst", Some("old"));
+        let f = std::fs::File::options().write(true).open(&old).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600))
+            .unwrap();
+        r(&in_session("new"), Some("x"), d.path(), &ok);
+        assert!(!old.exists());
+        assert!(cache_path(d.path(), "inst", Some("new")).exists());
     }
 
     #[test]
@@ -274,19 +477,34 @@ mod tests {
     fn real_wrapped_command_success_failure_timeout() {
         let l = Duration::from_secs(5);
         assert_eq!(
-            run_wrapped("echo main ok", b"", l).as_deref(),
-            Some("main ok")
+            run_wrapped("echo main ok", b"", l),
+            Wrapped::Line("main ok".into())
         );
         assert_eq!(
-            run_wrapped("cat", b"from stdin\nsecond", l).as_deref(),
-            Some("from stdin")
+            run_wrapped("cat", b"from stdin\nsecond", l),
+            Wrapped::Line("from stdin".into())
         );
-        assert_eq!(run_wrapped("exit 3", b"", l), None);
+        // Output counts whatever the exit status.
+        assert_eq!(
+            run_wrapped("echo \"user line\"; exit 1", b"", l),
+            Wrapped::Line("user line".into())
+        );
+        assert_eq!(run_wrapped("exit 3", b"", l), Wrapped::Empty);
         let t = std::time::Instant::now();
         assert_eq!(
             run_wrapped("sleep 10", b"", Duration::from_millis(200)),
-            None
+            Wrapped::TimedOut
         );
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn failing_wrapped_command_with_output_is_shown() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |c: &str, i: &[u8]| run_wrapped(c, i, Duration::from_secs(5));
+        assert_eq!(
+            r(&input(42.0, 18.0), Some("echo \"user line\"; exit 1"), d.path(), &run),
+            "user line \u{b7} 5h 42% \u{b7} 7d 18%"
+        );
     }
 }

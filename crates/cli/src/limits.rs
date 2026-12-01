@@ -243,6 +243,16 @@ pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
         if wrapped.contains_key(&inst.id) {
             line.push_str(", wraps your status line");
         }
+        let marker = crate::statusline::timeout_marker(engine.store.root(), &inst.id);
+        if let Some(at) = std::fs::read_to_string(marker)
+            .ok()
+            .and_then(|t| t.trim().parse::<DateTime<Utc>>().ok())
+        {
+            line.push_str(&format!(
+                ", your status line timed out {} ago",
+                age((now - at).num_seconds())
+            ));
+        }
         match read_snapshot(&snapshot_path(engine.store.root(), &inst.id)) {
             Some(s) => line.push_str(&format!(
                 ", snapshot {} old",
@@ -472,6 +482,27 @@ mod tests {
         assert_eq!(
             status(&e, now),
             vec!["~/.claude: on, wraps your status line, snapshot 2m old"]
+        );
+    }
+
+    #[test]
+    fn status_reports_wrapped_timeout_until_next_success() {
+        let (_d, e, _path) = setup(Some(USER));
+        let now = Utc::now();
+        set_limits(&e, Path::new(EXE), true).unwrap();
+        let data = e.store.root();
+        let input = br#"{"session_id":"s"}"#;
+        let t = |_: &str, _: &[u8]| crate::statusline::Wrapped::TimedOut;
+        crate::statusline::line_for(input, ID, Some(data), now - Duration::minutes(3), &t);
+        assert_eq!(
+            status(&e, now),
+            vec!["~/.claude: on, wraps your status line, your status line timed out 3m ago, no snapshot yet"]
+        );
+        let ok = |_: &str, _: &[u8]| crate::statusline::Wrapped::Line("x".into());
+        crate::statusline::line_for(input, ID, Some(data), now, &ok);
+        assert_eq!(
+            status(&e, now),
+            vec!["~/.claude: on, wraps your status line, no snapshot yet"]
         );
     }
 
