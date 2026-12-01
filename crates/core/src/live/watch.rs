@@ -45,7 +45,7 @@ mod tests {
     fn fs_change_is_seen() {
         let d = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(d.path()).unwrap();
-        let w = FsWatcher::new(&[dir.clone()]).unwrap();
+        let w = FsWatcher::new(std::slice::from_ref(&dir)).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         w.changed();
         std::fs::write(dir.join("new.txt"), "x").unwrap();
