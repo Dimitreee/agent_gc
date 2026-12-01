@@ -97,13 +97,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                     });
                 println!("{} — {cost}", inst.install.label);
                 for s in inst.sources.iter().take(10) {
-                    let state = if s.enabled { "on " } else { "off" };
-                    println!(
-                        "  [{state}] ≈{:>6}  {}  {}",
-                        tokens(s.tokens),
-                        s.name,
-                        tui::flags_text(&s.flags)
-                    );
+                    println!("{}", scan_row(s));
                 }
                 if let Some(line) = switched_off_line(&report.restorable, &inst.install.id) {
                     println!("  {line}");
@@ -493,6 +487,18 @@ fn thousands(n: u32) -> String {
     out
 }
 
+/// One `scan` row; `≈` only on estimates, with the column kept aligned.
+fn scan_row(s: &agent_gc_core::Source) -> String {
+    let state = if s.enabled { "on " } else { "off" };
+    let mark = if s.approx { '≈' } else { ' ' };
+    format!(
+        "  [{state}] {mark}{:>6}  {}  {}",
+        tokens(s.tokens),
+        s.name,
+        tui::flags_text(&s.flags)
+    )
+}
+
 /// A repository source named relative to the repository.
 fn repo_source_label(s: &agent_gc_core::Source) -> String {
     use agent_gc_core::SourceKind;
@@ -606,6 +612,36 @@ fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn row_source(approx: bool) -> agent_gc_core::Source {
+        agent_gc_core::Source {
+            id: "meshy".into(),
+            kind: agent_gc_core::model::SourceKind::Plugin,
+            name: "meshy".into(),
+            tokens: 19_000,
+            approx,
+            enabled: true,
+            toggleable: true,
+            flags: vec![],
+            last_used: None,
+            scope: Default::default(),
+        }
+    }
+
+    #[test]
+    fn scan_row_marks_only_estimates() {
+        let measured = scan_row(&row_source(false));
+        assert!(!measured.contains('≈'), "{measured}");
+        assert!(measured.contains("[on ]"), "{measured}");
+        let estimate = scan_row(&row_source(true));
+        assert!(estimate.contains("≈"), "{estimate}");
+        // Same column for the name either way.
+        assert_eq!(
+            measured.chars().count(),
+            estimate.chars().count(),
+            "{measured} / {estimate}"
+        );
+    }
 
     fn install_budget(
         measured: Option<u32>,

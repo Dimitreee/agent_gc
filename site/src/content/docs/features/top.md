@@ -9,13 +9,13 @@ Start cost is half the story; the other half is how much a session piles up as i
 ```
 agent-gc top · 3 sessions · 2 agents running                                             h service  q quit
 ~/.claude  5h 42% resets 17:00 · 7d 18% resets Thu · other ~8%
-~/.claude-personal  limits unknown: run agent-gc limits on · %u = share of usage, last 5h
+~/.claude-work  limits unknown: run agent-gc limits on · %u = share of usage, last 5h
 SESSION / AGENT                        CTX               5h   +10m STATE   CMP MODEL      AGO WAITING ON
-▼ emcd-18      ~/EMCD                 712k ████████    ~12%   +40k busy      1 opus-5-5    4m subagent a95598f5 (general-purpose): last write 10s ago
-    └ a95598f5 general-purpose Geo gap 130k ██                   — running   0 opus-5-5   10s
+▼ blog-18      ~/blog                 712k ████████    ~12%   +40k busy      1 opus-5-5    4m subagent ac9ed17e (general-purpose): last write 10s ago
+    └ ac9ed17e general-purpose Fix bug 130k ██                   — running   0 opus-5-5   10s
     +12 done
-▶ emcd-7b      ~/EMCD                  23k ▍            ~1%      — idle      0 opus-5-5    2h
-▼ personal-46  ~/Personal             415k ██████▌      31%u     — busy      0 opus-5-5    8m Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
+▶ blog-7b      ~/blog                  23k ▍            ~1%      — idle      0 opus-5-5    2h
+▼ notes-46     ~/notes                415k ██████▌      31%u     — busy      0 opus-5-5    8m Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
 ```
 
 - **CTX** is the context the last model reply carried (input + cache read + cache write tokens): yellow from 150k, red from 300k or after a compaction (`top_warn_tokens` / `top_alert_tokens` in the settings). **+10m** is how much it grew in the last 10 minutes, **CMP** how many times it was compacted (`…` while still counting).
@@ -67,7 +67,7 @@ Without fresh numbers the header says `limits unknown: run agent-gc limits on` w
 
 A session is stalled when it is `busy` and its own transcript has not been written for 2 minutes (`top_stall_secs` in the settings). For a stalled session the **WAITING ON** column says what it is waiting on; the first line that applies wins:
 
-- `subagent a95598f5 (general-purpose): last write 10s ago`: a subagent of this session is still working (its own last write). `no writes yet` instead of the time: it started but has not written anything. `, also stalled: …` follows when the subagent itself has been silent past the threshold, with what that subagent is waiting on (a pending tool call, or `no local activity`).
+- `subagent ac9ed17e (general-purpose): last write 10s ago`: a subagent of this session is still working (its own last write). `no writes yet` instead of the time: it started but has not written anything. `, also stalled: …` follows when the subagent itself has been silent past the threshold, with what that subagent is waiting on (a pending tool call, or `no local activity`).
 - `hook running: <command>` / `MCP <name> busy`: a child process of Claude Code that runs one of your configured hook commands (directly or as `sh -c <command>`) is using CPU, or an MCP server is using CPU while no tool call is pending or the pending call is to that server.
 - `Bash: cargo test --workspace (8m)`: a tool call has no result yet: the tool, the start of its main input (the command, file path or URL) and how long ago it was made. When the call started child processes, the busiest one follows: `· child cargo 97% CPU`. `<1% CPU` means it is barely running; `CPU ?` means it has been sampled only once so far (CPU needs two samples, 2 s apart). `, may be waiting for input` is added when the child has stayed below 1% CPU for over a minute: often a command waiting on a prompt nobody can see.
 - `child sh running (started after last write, 1m) · <1% CPU`: no tool call is pending, but a process under Claude Code (other than an MCP server) started after the session's last write, so something local is still going on. agent-gc's own status line runs (`agent-gc statusline --install …`, started by Claude Code every 30 s when `limits` or `sched` is on) and the commands they wrap are ignored.

@@ -540,12 +540,12 @@ mod tests {
         let s = TopScreen::new(two(), t0());
         let t = text(&s);
         for want in [
-            "emcd-18",
+            "blog-18",
             "712k",
             "idle",
             "busy",
             "└ ac9ed17e",
-            "Geo gap",
+            "Fix bug",
             "personal-46",
             "SESSION / AGENT",
             "CTX",
@@ -589,14 +589,14 @@ mod tests {
     fn stats_sit_next_to_names_on_wide_terminal() {
         let s = TopScreen::new(two(), t0());
         let t = text_at(&s, 200);
-        assert!(col_of(&t, "emcd-18", "712k") < 90, "{t}");
+        assert!(col_of(&t, "blog-18", "712k") < 90, "{t}");
     }
 
     #[test]
     fn long_names_capped_at_60() {
         let desc = "x".repeat(120);
         let rows = vec![session(
-            "emcd-18",
+            "blog-18",
             11,
             712_000,
             "idle",
@@ -613,7 +613,7 @@ mod tests {
         assert!(text(&s).contains("assistant Bash ls -la"));
         assert_eq!(s.on_key(key(KeyCode::Esc)), TopAction::None);
         assert!(s.tail.is_none());
-        assert!(text(&s).contains("emcd-18"));
+        assert!(text(&s).contains("blog-18"));
     }
 
     #[test]
@@ -750,13 +750,13 @@ mod tests {
         let cols = t.lines().find(|l| l.contains("SESSION / AGENT")).unwrap();
         assert!(cols.contains(" 5h "), "{cols}");
         assert!(
-            col_of(&t, "emcd-18", "~12%") > col_of(&t, "emcd-18", "712k"),
+            col_of(&t, "blog-18", "~12%") > col_of(&t, "blog-18", "712k"),
             "{t}"
         );
         assert!(col_of(&t, "personal-46", "31%u") > col_of(&t, "personal-46", "180k"));
         assert_eq!(
             col_of(&t, "SESSION", " 5h") + 2,
-            col_of(&t, "emcd-18", "~12%") + 3
+            col_of(&t, "blog-18", "~12%") + 3
         );
         // A subagent line has no share of its own.
         let agent = t.lines().find(|l| l.contains("ac9ed17e")).unwrap();
@@ -771,7 +771,7 @@ mod tests {
         let t = text(&TopScreen::new(rows, t0()));
         assert!(!t.contains("-0"), "{t}");
         let line = |n: &str| t.lines().find(|l| l.contains(n)).unwrap().to_string();
-        assert!(line("emcd-18").contains(" 0%u"), "{t}");
+        assert!(line("blog-18").contains(" 0%u"), "{t}");
         assert!(line("personal-46").contains(" ~0%"), "{t}");
     }
 
@@ -788,7 +788,7 @@ mod tests {
             line.contains("waiting on model/API, no local activity (6m)"),
             "{line}"
         );
-        let other = t.lines().find(|l| l.contains("emcd-18")).unwrap();
+        let other = t.lines().find(|l| l.contains("blog-18")).unwrap();
         assert!(!other.contains("waiting"), "{other}");
         // Newlines in a tool summary never break the line.
         rows[1].stall = Some(Stall::Tool {

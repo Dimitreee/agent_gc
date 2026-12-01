@@ -4,7 +4,7 @@
 
 **Documentation:** https://dimitreee.github.io/agent_gc/
 
-Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP tool schemas, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.
+Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP servers, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.
 
 Agent GC is a small tray app for macOS and Linux that
 
