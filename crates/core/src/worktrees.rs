@@ -6,12 +6,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use anyhow::{bail, Result};
 
 use crate::claude::sources::{claude_json, read_json};
-use crate::model::{GarbageItem, GarbageKind, Installation};
-use crate::store::{JournalEntry, Store};
+use crate::gc::canonical_lenient;
+use crate::model::Installation;
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
@@ -170,7 +169,7 @@ pub const WORKTREE_IDLE: std::time::Duration = std::time::Duration::from_secs(3 
 
 /// Latest sign of use: the checkout dir, its HEAD and its reflog. Not the
 /// index: our own `git status` may rewrite it.
-fn last_activity(worktree: &Path) -> Option<SystemTime> {
+pub(crate) fn last_activity(worktree: &Path) -> Option<SystemTime> {
     let gitdir = PathBuf::from(git(worktree, &["rev-parse", "--absolute-git-dir"]).ok()?);
     [
         worktree.to_path_buf(),
@@ -182,51 +181,8 @@ fn last_activity(worktree: &Path) -> Option<SystemTime> {
     .max()
 }
 
-fn in_use(worktree: &Path, live_cwds: &[PathBuf], now: SystemTime) -> bool {
-    let wt = canonical_lenient(worktree);
-    let live = live_cwds
-        .iter()
-        .any(|c| canonical_lenient(c).starts_with(&wt));
-    let recent = last_activity(worktree)
-        .is_none_or(|t| now.duration_since(t).map_or(true, |d| d < WORKTREE_IDLE));
-    live || recent
-}
-
-pub fn worktree_garbage(repo: &Path, live_cwds: &[PathBuf], now: SystemTime) -> Vec<GarbageItem> {
-    let repo = &canonical_lenient(repo);
-    let worktrees = list(repo);
-    let mut out = Vec::new();
-    if worktrees.iter().any(|w| w.prunable && !w.locked) {
-        out.push(GarbageItem {
-            kind: GarbageKind::WorktreePrune,
-            id: repo.display().to_string(),
-            label: format!("stale worktree records · {}", repo.display()),
-            bytes: 0,
-            auto: true,
-        });
-    }
-    let Some(default) = default_ref(repo) else {
-        return out;
-    };
-    for w in worktrees
-        .iter()
-        .filter(|w| !w.main && !w.prunable && !w.locked)
-    {
-        if !in_use(&w.path, live_cwds, now) && is_disposable(&w.path, &default) {
-            out.push(GarbageItem {
-                kind: GarbageKind::Worktree,
-                id: w.path.display().to_string(),
-                label: format!("merged worktree · {}", w.path.display()),
-                bytes: crate::cleanup::size_of(&w.path),
-                auto: true,
-            });
-        }
-    }
-    out
-}
-
 /// `origin/HEAD`'s target, else `main`, else `master`.
-fn default_ref(repo: &Path) -> Option<String> {
+pub(crate) fn default_ref(repo: &Path) -> Option<String> {
     if let Ok(r) = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
         return Some(r);
     }
@@ -237,7 +193,7 @@ fn default_ref(repo: &Path) -> Option<String> {
 }
 
 /// Clean (no changes, no untracked files) and fully contained in `default`.
-fn is_disposable(worktree: &Path, default: &str) -> bool {
+pub(crate) fn is_disposable(worktree: &Path, default: &str) -> bool {
     let clean = git(
         worktree,
         &["status", "--porcelain", "--untracked-files=all"],
@@ -285,80 +241,14 @@ pub fn prune_worktrees_under(path: &Path, repos: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
-/// Canonical form of a path that may no longer exist: canonicalize the
-/// nearest existing ancestor and re-append the rest.
-fn canonical_lenient(path: &Path) -> PathBuf {
-    let mut rest = Vec::new();
-    let mut cur = path;
-    loop {
-        if let Ok(c) = std::fs::canonicalize(cur) {
-            return rest.iter().rev().fold(c, |acc, part| acc.join(part));
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(parent), Some(name)) => {
-                rest.push(name.to_os_string());
-                cur = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
-}
-
-pub fn apply(
-    item: &GarbageItem,
-    store: &Store,
-    trasher: &dyn crate::cleanup::Trasher,
-    live_cwds: &[PathBuf],
-) -> Result<u64> {
-    let path = Path::new(&item.id);
-    let bytes = match item.kind {
-        GarbageKind::WorktreePrune => {
-            git(path, &["worktree", "prune"])?;
-            0
-        }
-        GarbageKind::Worktree => {
-            // Re-check right before acting: work may have appeared since the scan.
-            let common = PathBuf::from(git(
-                path,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            )?);
-            let repo = common
-                .parent()
-                .context("worktree without a repository")?
-                .to_path_buf();
-            let default = default_ref(&repo).context("no default branch")?;
-            if !is_disposable(path, &default) {
-                bail!("{} has work that is not in {default}; kept", path.display());
-            }
-            if in_use(path, live_cwds, SystemTime::now()) {
-                bail!("{} is in use; kept", path.display());
-            }
-            let bytes = crate::cleanup::size_of(path);
-            // To the trash rather than `git worktree remove`, so ignored files
-            // (.env, local data) stay recoverable.
-            trasher.trash(path)?;
-            git(&repo, &["worktree", "prune"])?;
-            bytes
-        }
-        other => bail!("{other:?} is not a worktree item"),
-    };
-    store.journal(&JournalEntry {
-        at: Utc::now(),
-        action: "worktree".into(),
-        target: item.id.clone(),
-        bytes,
-    })?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::time::{Duration, SystemTime};
 
     /// Moves into `<dir>/.trash/<n>` like a real trash would.
-    struct MoveTrash(PathBuf);
+    pub(crate) struct MoveTrash(pub PathBuf);
     impl crate::cleanup::Trasher for MoveTrash {
         fn trash(&self, path: &Path) -> Result<()> {
             fs::create_dir_all(&self.0)?;
@@ -370,7 +260,7 @@ mod tests {
         }
     }
 
-    fn run(dir: &Path, args: &[&str]) {
+    pub(crate) fn run(dir: &Path, args: &[&str]) {
         let ok = Command::new("git")
             .arg("-C")
             .arg(dir)
@@ -393,7 +283,7 @@ mod tests {
     }
 
     /// A repo on main with one commit and a worktree on branch `wt` at `<tmp>/wt`.
-    fn repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    pub(crate) fn repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -412,7 +302,7 @@ mod tests {
     const DAY: Duration = Duration::from_secs(86400);
 
     /// Make a worktree look untouched for `days`.
-    fn age_worktree(wt: &Path, days: u64) {
+    pub(crate) fn age_worktree(wt: &Path, days: u64) {
         let t = SystemTime::now() - DAY * days as u32;
         let gitdir = PathBuf::from(git(wt, &["rev-parse", "--absolute-git-dir"]).unwrap());
         for p in [
@@ -425,28 +315,6 @@ mod tests {
                 crate::cleanup::tests::set_mtime(&p, t);
             }
         }
-    }
-
-    fn garbage(repo: &Path) -> Vec<GarbageItem> {
-        worktree_garbage(repo, &[], SystemTime::now())
-    }
-
-    #[test]
-    fn fresh_worktree_is_kept() {
-        let (_d, repo, _wt) = repo();
-        assert!(ids(&garbage(&repo), GarbageKind::Worktree).is_empty());
-    }
-
-    #[test]
-    fn worktree_with_live_cwd_is_kept() {
-        let (_d, repo, wt) = repo();
-        age_worktree(&wt, 4);
-        assert!(!ids(&garbage(&repo), GarbageKind::Worktree).is_empty());
-        assert!(ids(
-            &worktree_garbage(&repo, &[wt.join("src")], SystemTime::now()),
-            GarbageKind::Worktree
-        )
-        .is_empty());
     }
 
     #[test]
@@ -484,87 +352,8 @@ mod tests {
         assert!(holds_work(&broken));
     }
 
-    fn ids(items: &[GarbageItem], kind: GarbageKind) -> Vec<String> {
-        items
-            .iter()
-            .filter(|i| i.kind == kind)
-            .map(|i| i.id.clone())
-            .collect()
-    }
-
-    fn canon(p: &Path) -> String {
+    pub(crate) fn canon(p: &Path) -> String {
         fs::canonicalize(p).unwrap().display().to_string()
-    }
-
-    #[test]
-    fn merged_clean_worktree_is_garbage() {
-        let (_d, repo, wt) = repo();
-        age_worktree(&wt, 4);
-        let items = garbage(&repo);
-        assert_eq!(ids(&items, GarbageKind::Worktree), [canon(&wt)]);
-        assert!(items[0].auto);
-    }
-
-    #[test]
-    fn worktree_with_untracked_files_is_kept() {
-        let (_d, repo, wt) = repo();
-        fs::write(wt.join("new.txt"), "work").unwrap();
-        assert!(ids(&garbage(&repo), GarbageKind::Worktree).is_empty());
-        assert_eq!(
-            protected_paths(&[repo])
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>(),
-            [canon(&wt)]
-        );
-    }
-
-    #[test]
-    fn merged_then_new_commit_is_kept() {
-        let (_d, repo, wt) = repo();
-        fs::write(wt.join("b.txt"), "b").unwrap();
-        run(&wt, &["add", "."]);
-        run(&wt, &["commit", "-qm", "b"]);
-        assert!(ids(&garbage(&repo), GarbageKind::Worktree).is_empty());
-    }
-
-    #[test]
-    fn missing_dir_is_prunable() {
-        let (_d, repo, wt) = repo();
-        fs::remove_dir_all(&wt).unwrap();
-        let items = garbage(&repo);
-        assert_eq!(ids(&items, GarbageKind::WorktreePrune), [canon(&repo)]);
-        let store = Store::open(_d.path().join("gc")).unwrap();
-        apply(&items[0], &store, &MoveTrash(_d.path().join(".trash")), &[]).unwrap();
-        assert_eq!(list(&repo).len(), 1);
-    }
-
-    #[test]
-    fn main_worktree_is_never_garbage() {
-        let (_d, repo, wt) = repo();
-        run(&repo, &["worktree", "remove", wt.to_str().unwrap()]);
-        assert!(garbage(&repo).is_empty());
-    }
-
-    #[test]
-    fn apply_removes_worktree_without_force() {
-        let (d, repo, wt) = repo();
-        let store = Store::open(d.path().join("gc")).unwrap();
-        age_worktree(&wt, 4);
-        let item = garbage(&repo)
-            .into_iter()
-            .find(|i| i.kind == GarbageKind::Worktree)
-            .unwrap();
-        // Work appears between scan and apply: git refuses, nothing is lost.
-        fs::write(wt.join("late.txt"), "late").unwrap();
-        let trash = MoveTrash(d.path().join(".trash"));
-        assert!(apply(&item, &store, &trash, &[]).is_err());
-        assert!(wt.join("late.txt").exists());
-        fs::remove_file(wt.join("late.txt")).unwrap();
-        age_worktree(&wt, 4);
-        apply(&item, &store, &trash, &[]).unwrap();
-        assert!(!wt.exists());
-        assert_eq!(list(&repo).len(), 1);
     }
 
     #[test]

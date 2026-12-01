@@ -3,10 +3,12 @@
 pub mod plugin;
 pub mod tmp;
 pub mod transcript;
+pub mod worktree;
 
 pub use plugin::{PluginTempHeap, PluginVersionHeap};
 pub use tmp::TmpHeap;
 pub use transcript::TranscriptHeap;
+pub use worktree::{WorktreeHeap, WorktreeRecordsHeap};
 
 use std::path::Path;
 

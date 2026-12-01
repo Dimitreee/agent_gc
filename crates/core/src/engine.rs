@@ -13,7 +13,7 @@ use crate::agent::Agent;
 use crate::claude::measure;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
-use crate::gc::heaps::TmpHeap;
+use crate::gc::heaps::{TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::{Collector, Heap, Snapshot};
 use crate::model::{GarbageItem, GarbageKind, Installation, Source};
 use crate::procs::{self, ProcessTable};
@@ -156,7 +156,13 @@ impl Engine {
         let mut heaps: Vec<Box<dyn Heap + '_>> = vec![Box::new(TmpHeap {
             root: self.tmp_root(),
         })];
-        for (i, inst) in self.installs() {
+        let installs = self.installs();
+        let all: Vec<Installation> = installs.iter().map(|(_, i)| i.clone()).collect();
+        for repo in worktrees::repos_from_installs(&all) {
+            heaps.push(Box::new(WorktreeRecordsHeap { repo: repo.clone() }));
+            heaps.push(Box::new(WorktreeHeap { repo }));
+        }
+        for (i, inst) in installs {
             heaps.extend(self.agents[i].heaps(&inst));
         }
         heaps
@@ -182,10 +188,6 @@ impl Engine {
             |p| last_write(&snap.installs, p.cwd.as_deref()?),
             SystemTime::now(),
         ));
-        let live_cwds: Vec<PathBuf> = snap.procs.iter().filter_map(|p| p.cwd.clone()).collect();
-        for repo in &snap.repos {
-            out.extend(worktrees::worktree_garbage(repo, &live_cwds, snap.taken_at));
-        }
         out
     }
 
@@ -195,28 +197,14 @@ impl Engine {
             return Ok(summary);
         }
         let snap = self.snapshot();
-        let live_cwds: Vec<PathBuf> = snap.procs.iter().filter_map(|p| p.cwd.clone()).collect();
         summary = self
             .collector()
             .collect(None, snap, self.trasher.as_ref(), self.procs.as_ref());
         for item in self.garbage().into_iter().filter(|g| g.auto) {
-            let result = match item.kind {
-                GarbageKind::TmpDir => continue,
-                GarbageKind::Transcript => continue,
-                GarbageKind::PluginTemp | GarbageKind::PluginVersion => continue,
-                GarbageKind::Worktree | GarbageKind::WorktreePrune => {
-                    worktrees::apply(&item, &self.store, self.trasher.as_ref(), &live_cwds).map(
-                        |b| {
-                            summary.bytes += b;
-                            summary.worktrees += 1;
-                        },
-                    )
-                }
-                GarbageKind::OrphanProcess => {
-                    self.kill(&item.id, "kill").map(|_| summary.processes += 1)
-                }
-                GarbageKind::IdleSession => continue,
-            };
+            if item.kind != GarbageKind::OrphanProcess {
+                continue;
+            }
+            let result = self.kill(&item.id, "kill").map(|_| summary.processes += 1);
             if let Err(e) = result {
                 summary.errors.push(format!("{}: {e:#}", item.label));
             }
