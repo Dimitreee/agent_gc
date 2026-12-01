@@ -61,7 +61,7 @@ The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee
 - [Quick start](https://dimitreee.github.io/agent_gc/quick-start/) — install, see your own start cost, switch something off, in five minutes
 - [Start cost & context sources](https://dimitreee.github.io/agent_gc/features/start-cost/) — what the notes mean, switching off and back on, per-installation budget
 - [Repository budget](https://dimitreee.github.io/agent_gc/features/repo-budget/) — `.agent-gc.toml`: how many tokens a session in this repo should cost
-- [agent-gc top](https://dimitreee.github.io/agent_gc/features/top/) — live view of running Claude Code sessions and subagents
+- [agent-gc top](https://dimitreee.github.io/agent_gc/features/top/) — live view of running Claude Code sessions and subagents, plan limits per session, why a stalled session is stuck
 - [agent-gc sched](https://dimitreee.github.io/agent_gc/features/sched/) — warn and stop stuck or runaway agents
 - [CLI reference](https://dimitreee.github.io/agent_gc/cli/) — every command and flag
 - [How it works](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's design, safety argument and evaluation

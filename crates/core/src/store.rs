@@ -1,7 +1,7 @@
 //! Agent GC's own data: settings, stashed (disabled) config entries, the
 //! action journal, the process registry and a small TTL cache.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -34,10 +34,21 @@ pub struct Settings {
     /// Context size where `top` turns a row red (default 300_000).
     #[serde(default)]
     pub top_alert_tokens: Option<u32>,
+    /// Seconds of transcript silence before a busy session counts as stalled (default 120).
+    #[serde(default)]
+    pub top_stall_secs: Option<u64>,
     /// Start-cost budget per installation id: unused context sources are
     /// switched off, heaviest first, only until the start cost fits.
     #[serde(default)]
     pub max_start_tokens: BTreeMap<String, u32>,
+    /// The status line command that was in place per installation id before
+    /// Agent GC wrapped it (`{"command": "..."}`).
+    #[serde(default)]
+    pub wrapped_status_line: BTreeMap<String, serde_json::Value>,
+    /// Features that use Agent GC's status line (`limits`, `sched`). The
+    /// wrapped line is put back only when the last one lets go.
+    #[serde(default)]
+    pub status_line_users: BTreeSet<String>,
     /// When the user was last told about automatic switch-offs (the
     /// session-start notice).
     #[serde(default)]

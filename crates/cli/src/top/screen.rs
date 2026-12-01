@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use agent_gc_core::chrono::{DateTime, Duration, Utc};
+use agent_gc_core::top::limits::AccountLimits;
 use agent_gc_core::top::snapshot::{AgentRow, SessionRow};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -147,6 +148,12 @@ pub struct TopScreen {
     /// (title, lines) of an open transcript tail.
     pub tail: Option<(String, Vec<String>)>,
     pub show_service: bool,
+    /// Plan limits per account, for the header.
+    pub limits: Vec<AccountLimits>,
+    /// The limits worker has not delivered yet: header says `limits: loading`.
+    pub limits_loading: bool,
+    /// Install labels by install id.
+    pub labels: HashMap<String, String>,
     pub(super) folded: HashSet<String>,
     open_done: HashSet<String>,
     sel: Option<Sel>,
@@ -166,6 +173,9 @@ impl TopScreen {
             focusing: false,
             tail: None,
             show_service: false,
+            limits: Vec::new(),
+            limits_loading: false,
+            labels: HashMap::new(),
             folded: HashSet::new(),
             open_done: HashSet::new(),
             sel: None,
@@ -590,10 +600,10 @@ mod tests {
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
         s.on_key(key(KeyCode::End));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(1));
-        assert_eq!(s.sending_names(), "blog-18, personal-46");
+        assert_eq!(s.sending_names(), "blog-18, notes-46");
         // A's result does not end B's send
         s.send_done(&k0(), "sent to blog-18".into());
-        assert_eq!(s.sending_names(), "personal-46");
+        assert_eq!(s.sending_names(), "notes-46");
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::None);
         s.on_key(key(KeyCode::Home));
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::StartInput(0));
@@ -616,7 +626,7 @@ mod tests {
         s.send_submitted(&k0());
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
         assert!(
-            s.status.contains("being typed into personal-46"),
+            s.status.contains("being typed into notes-46"),
             "{}",
             s.status
         );
@@ -785,7 +795,7 @@ mod tests {
         assert!(text(&s).contains("blog-18"));
         s.update(only_second, t0() + Duration::seconds(71));
         assert!(!text(&s).contains("blog-18"), "{}", text(&s));
-        assert!(text(&s).contains("personal-46"));
+        assert!(text(&s).contains("notes-46"));
     }
 
     #[test]

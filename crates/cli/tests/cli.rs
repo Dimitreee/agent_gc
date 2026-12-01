@@ -365,7 +365,7 @@ fn scan_elsewhere_never_runs_that_folders_script_for_a_repo_server() {
 }
 
 #[test]
-fn top_json_lists_a_fixture_session() {
+fn top_json_has_limits_and_sessions() {
     use agent_gc_core::chrono::{TimeZone, Utc};
     use agent_gc_core::procs::{ProcessTable, SystemProcesses};
     let pid = std::process::id();
@@ -392,8 +392,17 @@ fn top_json_lists_a_fixture_session() {
         session.to_string(),
     )
     .unwrap();
-    let line = r#"{"type":"assistant","timestamp":"2026-12-01T10:00:00Z","message":{"id":"m","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":1234,"output_tokens":1}}}"#;
+    let now = Utc::now().to_rfc3339();
+    let line = format!(
+        r#"{{"type":"assistant","timestamp":"{now}","message":{{"id":"m","model":"claude-opus-5-5","content":[],"usage":{{"input_tokens":1234,"output_tokens":1}}}}}}"#
+    );
     fs::write(claude.join("projects/p/sid-top.jsonl"), format!("{line}\n")).unwrap();
+    // The account id groups installs and is never printed.
+    fs::write(
+        home.path().join(".claude.json"),
+        r#"{"oauthAccount":{"accountUuid":"acct-uuid-secret-7f3a"}}"#,
+    )
+    .unwrap();
     let out = Command::cargo_bin("agent-gc")
         .unwrap()
         .env("HOME", home.path())
@@ -408,16 +417,48 @@ fn top_json_lists_a_fixture_session() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("acct-uuid-secret-7f3a"), "{stdout}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v[0]["name"], "fixture-name");
-    assert_eq!(v[0]["stats"]["ctx_tokens"], 1234);
-    assert_eq!(v[0]["stats"]["compactions"], 0);
+    let s = &v["sessions"][0];
+    assert_eq!(s["name"], "fixture-name");
+    assert_eq!(s["stats"]["ctx_tokens"], 1234);
+    assert_eq!(s["stats"]["compactions"], 0);
+    // No limits snapshot: the share is relative to local usage.
+    assert_eq!(s["share_5h"]["Relative"], 100.0, "{s}");
+    assert!(s.get("stall").is_some(), "{s}");
+    let limits = v["limits"].as_array().expect("limits array");
+    assert_eq!(limits.len(), 1, "{v}");
+    assert_eq!(limits[0]["installs"][0], "claude:~/.claude");
+    assert_eq!(limits[0]["fresh"], false);
 }
 
+#[test]
+fn statusline_without_install_prints_empty_line_and_writes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let out = assert_cmd::Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("AGENT_GC_DATA_DIR", d.path())
+        .args(["statusline"])
+        .write_stdin(
+            r#"{"rate_limits":{"five_hour":{"used_percentage":5,"resets_at":4000000000}}}"#,
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(out, b"\n");
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+/// sched's former status line command, still installed in older settings:
+/// an alias of `statusline --install claude:/cfg`.
 fn statusline(data: &std::path::Path, stdin: &str) -> std::process::Output {
     Command::cargo_bin("agent-gc")
         .unwrap()
         .env("AGENT_GC_DATA_DIR", data)
+        .env("HOME", data)
         .args(["sched", "--statusline", "--install", "/cfg"])
         .write_stdin(stdin.to_string())
         .output()
@@ -425,22 +466,35 @@ fn statusline(data: &std::path::Path, stdin: &str) -> std::process::Output {
 }
 
 #[test]
-fn statusline_passes_stdin_to_previous_command() {
+fn legacy_sched_statusline_prints_wrapped_line_and_records_snapshot() {
     let d = tempfile::tempdir().unwrap();
+    // Not migrated yet: the user's line is still where sched kept it.
     fs::write(
         d.path().join("settings.json"),
-        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"cat"}}}}"#,
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"head -c 4"}}}}"#,
     )
     .unwrap();
     let input =
         r#"{"x":1,"rate_limits":{"five_hour":{"used_percentage":64,"resets_at":4102444800}}}"#;
     let out = statusline(d.path(), input);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), input);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{\"x\" \u{b7} 5h 64%\n"
+    );
     let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(d.path().join("sched/rate_limits.json")).unwrap())
+        serde_json::from_slice(&fs::read(d.path().join("limits/claude__cfg.json")).unwrap())
             .unwrap();
-    assert_eq!(saved["five_hour_pct"], 64.0);
+    assert_eq!(saved["five_hour"]["used_percentage"], 64.0);
+    assert!(!d.path().join("sched/rate_limits.json").exists());
+    // Migrated: the unified saved line is used.
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"wrapped_status_line":{"claude:/cfg":{"type":"command","command":"echo mine"}}}"#,
+    )
+    .unwrap();
+    let out = statusline(d.path(), "{}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "mine\n");
 }
 
 #[test]
@@ -483,6 +537,65 @@ fn statusline_does_not_hang_on_background_stdout_holder() {
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(s == "hi\n" || s == "\n", "{s:?}");
     assert!(t.elapsed().as_secs() < 7);
+}
+
+/// A fresh limits snapshot for `install_id` (what the status line records).
+fn write_limits_snapshot(data: &std::path::Path, install_id: &str, five_pct: f64) {
+    let p = agent_gc_core::top::limits::snapshot_path(data, install_id);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(
+        p,
+        serde_json::json!({"at": chrono_now(), "five_hour":
+            {"used_percentage": five_pct, "resets_at": 4102444800i64}, "seven_day": null})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn chrono_now() -> String {
+    agent_gc_core::chrono::Utc::now().to_rfc3339()
+}
+
+fn pre_hook_with_config_dir(
+    data: &std::path::Path,
+    config_dir: Option<&str>,
+    stdin: &str,
+) -> String {
+    let mut c = Command::cargo_bin("agent-gc").unwrap();
+    c.env("AGENT_GC_DATA_DIR", data).env("HOME", data);
+    match config_dir {
+        Some(d) => c.env("CLAUDE_CONFIG_DIR", d),
+        None => c.env_remove("CLAUDE_CONFIG_DIR"),
+    };
+    let out = c
+        .args(["sched", "--hook", "pre"])
+        .write_stdin(stdin.to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn hook_reads_window_from_the_install_limits_snapshot() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    let call = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"ls"}});
+    let input = hook_input(&t, "PreToolUse", call);
+    write_limits_snapshot(d.path(), "claude:~/.claude", 85.0);
+    write_limits_snapshot(d.path(), "claude:~/.claude-work", 91.0);
+    let out = pre_hook_with_config_dir(d.path(), None, &input);
+    assert!(
+        out.contains("85% of the 5-hour subscription window used"),
+        "{out}"
+    );
+    let work = d.path().join(".claude-work").display().to_string();
+    let out = pre_hook_with_config_dir(d.path(), Some(&work), &input);
+    assert!(
+        out.contains("91% of the 5-hour subscription window used"),
+        "{out}"
+    );
 }
 
 fn hook(data: &std::path::Path, kind: &str, stdin: &str) -> std::process::Output {
@@ -729,7 +842,7 @@ fn sched_on_off_restores_settings_byte_for_byte() {
     assert!(on["statusLine"]["command"]
         .as_str()
         .unwrap()
-        .contains("sched --statusline --install"));
+        .contains(" statusline --install claude:~/.claude"));
     let out = agc(home.path()).args(["sched", "off"]).output().unwrap();
     assert!(
         out.status.success(),
@@ -786,7 +899,7 @@ fn sched_on_keeps_other_statusline_fields() {
     assert!(on["statusLine"]["command"]
         .as_str()
         .unwrap()
-        .contains("sched --statusline --install"));
+        .contains(" statusline --install claude:~/.claude"));
     // on again keeps it wrapped without losing the field
     assert!(agc(home.path())
         .args(["sched", "on", "--yes"])
@@ -995,7 +1108,7 @@ fn sched_on_failing_midway_keeps_previous_statusline_recoverable() {
     assert!(!out.status.success());
     let mid = fs::read_to_string(cfg.join("settings.json")).unwrap();
     assert!(
-        mid.contains("sched --statusline"),
+        mid.contains(" statusline --install claude:~/.claude"),
         "first install was wrapped: {mid}"
     );
     // a second attempt must not overwrite the saved previous value either
@@ -1049,4 +1162,202 @@ fn sched_statusline_works_for_config_dir_with_space() {
         fs::read_to_string(spaced.join("settings.json")).unwrap(),
         original
     );
+}
+
+/// Kills every process whose command line names `marker` when dropped,
+/// until none is left: a test that fails must not leave a runaway chain.
+struct Reaper(String);
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        for _ in 0..200 {
+            let _ = std::process::Command::new("pkill")
+                .args(["-9", "-f", &self.0])
+                .status();
+            let left = std::process::Command::new("pgrep")
+                .args(["-f", &self.0])
+                .output()
+                .map(|o| o.stdout.is_empty())
+                .unwrap_or(true);
+            if left {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("processes matching {} survived", self.0);
+    }
+}
+
+fn pids(args: &[&str]) -> std::collections::BTreeSet<String> {
+    std::process::Command::new("pgrep")
+        .args(args)
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// agent-gc processes whose command line names `marker`.
+fn agent_gc_count(marker: &str) -> usize {
+    let named = pids(&["-x", "agent-gc"]);
+    pids(&["-f", marker]).intersection(&named).count()
+}
+
+/// Runs `command` (an installed status line) under `sh` with `home` as HOME.
+/// A watchdog stops it (and everything naming `marker`) as soon as more
+/// than `limit` agent-gc processes name `marker`. Returns (stdout, the most
+/// agent-gc processes seen, elapsed).
+fn run_counting(
+    command: &str,
+    home: &std::path::Path,
+    marker: &str,
+    limit: usize,
+) -> (String, usize, std::time::Duration) {
+    use std::io::{Read as _, Write as _};
+    let reaper = Reaper(marker.to_string());
+    let start = std::time::Instant::now();
+    let mut child = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .env("HOME", home)
+        .env_remove("AGENT_GC_IN_STATUSLINE")
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"{"session_id":"s","rate_limits":{"five_hour":{"used_percentage":42,"resets_at":4102444800}}}"#,
+        )
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stdout.read_to_string(&mut s);
+        s
+    });
+    let mut most = 0;
+    while child.try_wait().unwrap().is_none() && start.elapsed().as_secs() < 8 {
+        most = most.max(agent_gc_count(marker));
+        if most > limit {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(reaper);
+    let out = reader.join().unwrap_or_default();
+    (out, most, start.elapsed())
+}
+
+/// A temp HOME with a data folder whose path is unique to this run (the
+/// marker every process of the run names), and our installed command.
+fn statusline_home() -> (tempfile::TempDir, std::path::PathBuf, String, String) {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join(format!(
+        "data-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&data).unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("agent-gc");
+    let ours = format!(
+        "'{}' statusline --install claude:~/.claude --data-dir '{}'",
+        bin.display(),
+        data.display()
+    );
+    let marker = data.display().to_string();
+    (home, data, ours, marker)
+}
+
+#[test]
+fn status_line_never_calls_itself_without_end() {
+    let (home, data, ours, marker) = statusline_home();
+    let bin = assert_cmd::cargo::cargo_bin("agent-gc");
+    let cfg = home.path().join(".claude").display().to_string();
+    // 1. Old `sched on`, then the old `limits on`: sched's former line saved
+    //    as the user's, the user's real line still in prev_status_line.
+    let legacy = format!("'{}' sched --statusline --install '{cfg}'", bin.display());
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({
+            "wrapped_status_line": {"claude:~/.claude": {"type": "command", "command": legacy}},
+            "sched": {"prev_status_line": {cfg.clone(): {"type": "command", "command": "echo mine"}}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (out, most, took) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
+    assert_eq!(out, "mine \u{b7} 5h 42%\n");
+    assert!(took.as_secs() < 5, "{took:?}");
+    // 2. A user line that runs ours through a script no matcher can see:
+    //    the guard stops the nested run from running a wrapped command.
+    let script = home.path().join("wrap.sh");
+    fs::write(&script, format!("exec {ours}\n")).unwrap();
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({"wrapped_status_line": {"claude:~/.claude":
+            {"type": "command", "command": format!("sh '{}'", script.display())}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (out, most, took) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
+    assert_eq!(out, "5h 42% \u{b7} 5h 42%\n");
+    assert!(took.as_secs() < 5, "{took:?}");
+    assert_eq!(agent_gc_count(&marker), 0);
+}
+
+/// A saved line that strips the guard variable and hides from the matcher
+/// behind a script: only the process ancestry can stop it.
+fn guard_strip_is_bounded(strip: &str) {
+    let (home, data, ours, marker) = statusline_home();
+    let script = home.path().join("wrap.sh");
+    fs::write(&script, format!("exec {strip} {ours}\n")).unwrap();
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({"wrapped_status_line": {"claude:~/.claude":
+            {"type": "command", "command": format!("sh '{}'", script.display())}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (out, most, took) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
+    assert_eq!(out, "5h 42% \u{b7} 5h 42%\n");
+    assert!(took.as_secs() < 5, "{took:?}");
+    assert_eq!(agent_gc_count(&marker), 0);
+    // And written plainly, the matcher alone refuses it.
+    fs::write(
+        data.join("settings.json"),
+        serde_json::json!({"wrapped_status_line": {"claude:~/.claude":
+            {"type": "command", "command": format!("{strip} {ours}")}}})
+        .to_string(),
+    )
+    .unwrap();
+    let (out, most, _) = run_counting(&ours, home.path(), &marker, 3);
+    assert!(most <= 3, "{most} agent-gc processes");
+    assert_eq!(out, "5h 42%\n");
+}
+
+#[test]
+fn env_u_guard_strip_is_bounded() {
+    guard_strip_is_bounded("env -u AGENT_GC_IN_STATUSLINE");
+}
+
+#[test]
+fn env_i_guard_strip_is_bounded() {
+    guard_strip_is_bounded("env -i PATH=/usr/bin:/bin");
 }

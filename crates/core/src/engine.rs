@@ -12,7 +12,7 @@ use crate::agent::Agent;
 use crate::budget::{self, RepoBudget, RepoInstallBudget};
 use crate::claude::repo_sources::{self, McpApproval};
 use crate::claude::source_heap::ContextSourceHeap;
-use crate::claude::sources::{claude_json, mcp_scopes, read_json};
+use crate::claude::sources::{claude_json, mcp_command_line, mcp_scopes, read_json};
 use crate::claude::{measure, sources};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
@@ -151,14 +151,18 @@ pub struct Engine {
     pub trasher: Box<dyn Trasher + Send + Sync>,
 }
 
-/// Where Agent GC keeps its own data: `AGENT_GC_DATA_DIR` or the platform data dir.
+/// Where Agent GC keeps its own data: `AGENT_GC_DATA_DIR`, else the platform
+/// data directory. Pure lookup, creates nothing.
+pub fn data_dir_for(env: &HashMap<String, String>) -> Option<PathBuf> {
+    match env.get("AGENT_GC_DATA_DIR") {
+        Some(d) => Some(PathBuf::from(d)),
+        None => dirs::data_dir().map(|d| d.join("agent-gc")),
+    }
+}
+
+/// [`data_dir_for`], erroring when there is no platform data directory.
 pub fn data_dir(env: &HashMap<String, String>) -> Result<PathBuf> {
-    Ok(match env.get("AGENT_GC_DATA_DIR") {
-        Some(d) => PathBuf::from(d),
-        None => dirs::data_dir()
-            .context("no data directory")?
-            .join("agent-gc"),
-    })
+    data_dir_for(env).context("no data directory")
 }
 
 impl Engine {
@@ -813,21 +817,7 @@ pub(crate) fn mcp_commands(installs: &[Installation]) -> Vec<String> {
         .iter()
         .flat_map(|inst| mcp_scopes(&read_json(&claude_json(&inst.config_dir))))
         .flat_map(|(_, servers)| servers)
-        .filter_map(|(_, cfg)| {
-            let cmd = cfg["command"].as_str()?;
-            let args: Vec<&str> = cfg["args"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|a| a.as_str())
-                .collect();
-            Some(
-                std::iter::once(cmd)
-                    .chain(args)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        })
+        .filter_map(|(_, cfg)| mcp_command_line(&cfg))
         .collect()
 }
 

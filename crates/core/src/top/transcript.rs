@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use serde_json::Value;
 
 /// How much of the file's end the first frame reads.
@@ -16,6 +17,40 @@ pub const MAX_TAIL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// History older than this (relative to the newest entry) is dropped.
 const HISTORY_WINDOW_MINUTES: i64 = 60;
+
+/// Entries of `usage_log` older than this (relative to the newest) are dropped.
+pub const USAGE_KEEP: Duration = Duration::hours(7);
+/// The first frame keeps widening until the parsed lines span this much.
+const FIRST_OPEN_SPAN: Duration = Duration::hours(5);
+
+/// Weighted token cost of one reply, from its `usage` object.
+pub fn weight(u: &Value) -> f64 {
+    let f = |k: &str| u[k].as_f64().unwrap_or(0.0);
+    f("input_tokens")
+        + 1.25 * f("cache_creation_input_tokens")
+        + 0.1 * f("cache_read_input_tokens")
+        + 5.0 * f("output_tokens")
+}
+
+/// A `tool_use` of the latest reply that has no result yet.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PendingTool {
+    pub name: String,
+    pub summary: String,
+    pub at: DateTime<Utc>,
+    pub id: String,
+}
+
+fn tool_summary(name: &str, input: &Value) -> String {
+    let key = match name {
+        "Bash" => "command",
+        "Edit" | "Write" | "Read" => "file_path",
+        "WebFetch" => "url",
+        "Agent" | "Task" => "description",
+        _ => return String::new(),
+    };
+    input[key].as_str().unwrap_or("").chars().take(60).collect()
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TranscriptStats {
@@ -30,6 +65,11 @@ pub struct TranscriptStats {
     pub spawned: HashSet<String>,
     /// (reply time, context tokens) for the last hour.
     pub history: Vec<(DateTime<Utc>, u32)>,
+    /// (reply time, weighted tokens), one entry per assistant message id,
+    /// the last `USAGE_KEEP` kept.
+    pub usage_log: Vec<(DateTime<Utc>, f64)>,
+    /// The open `tool_use` of the latest reply (the first one if several).
+    pub pending_tool: Option<PendingTool>,
 }
 
 pub struct TranscriptReader {
@@ -38,8 +78,12 @@ pub struct TranscriptReader {
     offset: u64,
     /// Bytes of a last line that has no newline yet.
     pending: Vec<u8>,
-    /// `tool_use` ids of the latest model reply still without a result.
-    open_tool_ids: HashSet<String>,
+    /// `tool_use` calls of the latest model reply still without a result.
+    open_tools: Vec<PendingTool>,
+    /// `message.id` of the latest reply written to `usage_log`.
+    last_logged_id: Option<String>,
+    /// Oldest timestamp parsed since the last reset.
+    oldest_ts: Option<DateTime<Utc>>,
     /// `message.id` of the latest assistant line; one reply spans several lines.
     last_message_id: Option<String>,
     stats: TranscriptStats,
@@ -55,6 +99,8 @@ pub struct TranscriptReader {
     /// First window and widening cap of the first frame.
     tail: u64,
     max_tail: u64,
+    /// The first frame widens until the parsed lines span at least this.
+    span: Duration,
 }
 
 fn is_compaction(v: &Value) -> bool {
@@ -68,15 +114,23 @@ impl TranscriptReader {
     /// 512 KB, ...) until one holds a model reply with usage, at most
     /// `MAX_TAIL_BYTES`.
     pub fn open(path: PathBuf) -> TranscriptReader {
-        Self::open_with(path, TAIL_BYTES, MAX_TAIL_BYTES)
+        Self::open_spanning(path, TAIL_BYTES, MAX_TAIL_BYTES, FIRST_OPEN_SPAN)
     }
 
+    /// Without a required time span: widens only until a reply with usage.
+    #[cfg(test)]
     fn open_with(path: PathBuf, tail: u64, max_tail: u64) -> TranscriptReader {
+        Self::open_spanning(path, tail, max_tail, Duration::zero())
+    }
+
+    fn open_spanning(path: PathBuf, tail: u64, max_tail: u64, span: Duration) -> TranscriptReader {
         let mut r = TranscriptReader {
             path,
             offset: 0,
             pending: Vec::new(),
-            open_tool_ids: HashSet::new(),
+            open_tools: Vec::new(),
+            last_logged_id: None,
+            oldest_ts: None,
             last_message_id: None,
             stats: TranscriptStats::default(),
             head_end: 0,
@@ -85,6 +139,7 @@ impl TranscriptReader {
             generation: 0,
             tail,
             max_tail,
+            span,
         };
         r.read_from_tail();
         r
@@ -103,6 +158,16 @@ impl TranscriptReader {
             _ => {}
         }
         &self.stats
+    }
+
+    /// Weighted tokens of the replies at or after `t` (within the kept log).
+    pub fn weight_since(&self, t: DateTime<Utc>) -> f64 {
+        self.stats
+            .usage_log
+            .iter()
+            .filter(|(at, _)| *at >= t)
+            .map(|(_, w)| w)
+            .sum()
     }
 
     pub fn head_end(&self) -> u64 {
@@ -133,7 +198,9 @@ impl TranscriptReader {
             self.head = None;
             self.incremental = 0;
             self.head_end = 0;
-            self.open_tool_ids.clear();
+            self.open_tools.clear();
+            self.last_logged_id = None;
+            self.oldest_ts = None;
             self.last_message_id = None;
             self.pending.clear();
             let Some(len) = len else {
@@ -145,7 +212,11 @@ impl TranscriptReader {
             self.head_end = start;
             // A read that starts mid-file begins inside a line: drop that line.
             self.read_new(start, start > 0);
-            if self.stats.ctx_tokens.is_some() || start == 0 || window >= self.max_tail {
+            let spans = matches!(
+                (self.oldest_ts, self.stats.last_activity),
+                (Some(o), Some(n)) if n - o >= self.span
+            );
+            if (self.stats.ctx_tokens.is_some() && spans) || start == 0 || window >= self.max_tail {
                 return;
             }
             window = (window * 2).min(self.max_tail);
@@ -191,6 +262,9 @@ impl TranscriptReader {
             .as_str()
             .and_then(|t| t.parse::<DateTime<Utc>>().ok());
         if let Some(t) = ts {
+            if self.oldest_ts.is_none_or(|o| t < o) {
+                self.oldest_ts = Some(t);
+            }
             if self.stats.last_activity.is_none_or(|l| t > l) {
                 self.stats.last_activity = Some(t);
             }
@@ -207,23 +281,24 @@ impl TranscriptReader {
                 for block in v["message"]["content"].as_array().into_iter().flatten() {
                     if block["type"] == "tool_result" {
                         if let Some(id) = block["tool_use_id"].as_str() {
-                            self.open_tool_ids.remove(id);
+                            self.open_tools.retain(|p| p.id != id);
                         }
                     }
                 }
             }
             _ => {}
         }
-        self.stats.dangling_tool_use = !self.open_tool_ids.is_empty();
+        self.stats.dangling_tool_use = !self.open_tools.is_empty();
+        self.stats.pending_tool = self.open_tools.first().cloned();
     }
 
     fn apply_assistant(&mut self, v: &Value, ts: Option<DateTime<Utc>>) {
         let msg = &v["message"];
         let id = msg["id"].as_str().map(String::from);
         if id.is_none() || id != self.last_message_id {
-            self.open_tool_ids.clear();
+            self.open_tools.clear();
         }
-        self.last_message_id = id;
+        self.last_message_id = id.clone();
         for block in msg["content"].as_array().into_iter().flatten() {
             if block["type"] != "tool_use" {
                 continue;
@@ -231,7 +306,17 @@ impl TranscriptReader {
             let Some(id) = block["id"].as_str() else {
                 continue;
             };
-            self.open_tool_ids.insert(id.to_string());
+            let name = block["name"].as_str().unwrap_or("");
+            if !self.open_tools.iter().any(|p| p.id == id) {
+                self.open_tools.push(PendingTool {
+                    name: name.to_string(),
+                    summary: tool_summary(name, &block["input"]),
+                    at: ts
+                        .or(self.stats.last_activity)
+                        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+                    id: id.to_string(),
+                });
+            }
             if matches!(block["name"].as_str(), Some("Agent" | "Task")) {
                 self.stats.spawned.insert(id.to_string());
             }
@@ -251,6 +336,15 @@ impl TranscriptReader {
         self.stats.model = Some(model.to_string());
         self.stats.ctx_tokens = Some(ctx);
         if let Some(t) = ts {
+            // One log entry per message id: split lines repeat the usage.
+            if id.is_none() || id != self.last_logged_id {
+                self.last_logged_id = id;
+                self.stats.usage_log.push((t, weight(usage)));
+                if let Some(newest) = self.stats.usage_log.iter().map(|(t, _)| *t).max() {
+                    let cutoff = newest - USAGE_KEEP;
+                    self.stats.usage_log.retain(|(t, _)| *t >= cutoff);
+                }
+            }
             self.stats.history.push((t, ctx));
             if let Some(newest) = self.stats.history.iter().map(|(t, _)| *t).max() {
                 let cutoff = newest - Duration::minutes(HISTORY_WINDOW_MINUTES);
@@ -449,7 +543,7 @@ mod tests {
     #[test]
     fn head_count_stops_where_the_reader_begins() {
         let (_d, p) = big_fixture();
-        let r = TranscriptReader::open(p.clone());
+        let r = TranscriptReader::open_with(p.clone(), TAIL_BYTES, MAX_TAIL_BYTES);
         assert!(r.head_end() > 0);
         assert_eq!(count_compactions_until(&p, r.head_end()), 1);
         assert_eq!(r.stats.compactions, None);
@@ -458,7 +552,7 @@ mod tests {
     #[test]
     fn compaction_appended_during_pending_count_is_counted_once() {
         let (_d, p) = big_fixture();
-        let mut r = TranscriptReader::open(p.clone());
+        let mut r = TranscriptReader::open_with(p.clone(), TAIL_BYTES, MAX_TAIL_BYTES);
         let g = r.generation();
         let head = count_compactions_until(&p, r.head_end());
         // appended after the background count started, read before it lands
@@ -474,7 +568,7 @@ mod tests {
     #[test]
     fn result_from_before_a_shrink_is_discarded() {
         let (_d, p) = big_fixture();
-        let mut r = TranscriptReader::open(p.clone());
+        let mut r = TranscriptReader::open_with(p.clone(), TAIL_BYTES, MAX_TAIL_BYTES);
         let g = r.generation();
         write_lines(&p, &[assistant("m", 1, 1, 1)]);
         assert_eq!(r.refresh().compactions, None);
@@ -524,6 +618,118 @@ mod tests {
         ]);
         let r = TranscriptReader::open(p);
         assert_eq!(r.stats.history.len(), 2);
+    }
+
+    fn reply(ts: &str, msg_id: Option<&str>, input: u32, out: u32) -> String {
+        let id = msg_id.map_or(String::new(), |i| format!(r#""id":"{i}","#));
+        format!(
+            r#"{{"type":"assistant","timestamp":"{ts}","message":{{{id}"model":"m","content":[],"usage":{{"input_tokens":{input},"output_tokens":{out}}}}}}}"#
+        )
+    }
+
+    fn at(ts: &str) -> DateTime<Utc> {
+        ts.parse().unwrap()
+    }
+
+    #[test]
+    fn weight_uses_price_ratios() {
+        let u: Value = serde_json::from_str(
+            r#"{"input_tokens":100,"cache_creation_input_tokens":100,"cache_read_input_tokens":1000,"output_tokens":10}"#,
+        )
+        .unwrap();
+        assert_eq!(weight(&u), 375.0);
+    }
+
+    #[test]
+    fn split_reply_weighed_once() {
+        let (_d, p) = fixture(&[
+            reply("2026-12-01T10:00:00Z", Some("msg_1"), 10, 1),
+            reply("2026-12-01T10:00:01Z", Some("msg_1"), 10, 1),
+            reply("2026-12-01T10:00:02Z", None, 10, 1),
+            reply("2026-12-01T10:00:03Z", None, 10, 1),
+            assistant("<synthetic>", 0, 0, 0),
+        ]);
+        let r = TranscriptReader::open(p);
+        assert_eq!(r.stats.usage_log.len(), 3);
+        assert_eq!(r.stats.usage_log[0].1, 15.0);
+    }
+
+    #[test]
+    fn weight_since_sums_window() {
+        let (_d, p) = fixture(&[
+            reply("2026-12-01T04:00:00Z", None, 1, 0),
+            reply("2026-12-01T06:00:00Z", None, 10, 0),
+            reply("2026-12-01T09:00:00Z", None, 100, 0),
+            reply("2026-12-01T10:00:00Z", None, 0, 0),
+        ]);
+        let r = TranscriptReader::open(p);
+        // now = 10:00; entries at now-6h, now-4h, now-1h
+        assert_eq!(r.weight_since(at("2026-12-01T05:00:00Z")), 110.0);
+        assert_eq!(r.weight_since(at("2026-12-01T03:00:00Z")), 111.0);
+    }
+
+    #[test]
+    fn usage_log_prunes_beyond_keep() {
+        let (_d, p) = fixture(&[
+            reply("2026-12-01T01:00:00Z", None, 1, 0),
+            reply("2026-12-01T10:00:00Z", None, 1, 0),
+        ]);
+        let r = TranscriptReader::open(p);
+        assert_eq!(r.stats.usage_log.len(), 1);
+    }
+
+    #[test]
+    fn first_open_reaches_back_five_hours() {
+        let mut lines = vec![reply("2026-12-01T06:00:00Z", None, 42, 0)];
+        let pad = "x".repeat(900);
+        lines.extend((0..700).map(|_| {
+            format!(r#"{{"type":"user","timestamp":"2026-12-01T09:30:00Z","message":{{"content":"{pad}"}}}}"#)
+        }));
+        lines.push(reply("2026-12-01T10:00:00Z", None, 1, 0));
+        let (_d, p) = fixture(&lines);
+        assert!(std::fs::metadata(&p).unwrap().len() > 2 * TAIL_BYTES);
+        let r = TranscriptReader::open(p);
+        assert_eq!(r.weight_since(at("2026-12-01T05:00:00Z")), 43.0);
+    }
+
+    fn tool_use_input(name: &str, id: &str, input: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"2026-12-01T10:00:00.000Z","message":{{"id":"m_{id}","model":"m","content":[{{"type":"tool_use","id":"{id}","name":"{name}","input":{input}}}],"usage":{{"input_tokens":1}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn pending_tool_summary_for_bash() {
+        let (_d, p) = fixture(&[tool_use_input(
+            "Bash",
+            "t1",
+            r#"{"command":"cargo test --workspace"}"#,
+        )]);
+        let mut r = TranscriptReader::open(p.clone());
+        assert_eq!(
+            r.stats.pending_tool,
+            Some(PendingTool {
+                name: "Bash".into(),
+                summary: "cargo test --workspace".into(),
+                at: at("2026-12-01T10:00:00Z"),
+                id: "t1".into(),
+            })
+        );
+        append(&p, &format!("{}\n", tool_result("t1")));
+        assert_eq!(r.refresh().pending_tool, None);
+    }
+
+    #[test]
+    fn pending_agent_tool_uses_description() {
+        let long = "d".repeat(100);
+        let (_d, p) = fixture(&[tool_use_input(
+            "Agent",
+            "a1",
+            &format!(r#"{{"description":"{long}","prompt":"zzz"}}"#),
+        )]);
+        let r = TranscriptReader::open(p);
+        let t = r.stats.pending_tool.unwrap();
+        assert_eq!(t.summary, "d".repeat(60));
     }
 
     #[test]

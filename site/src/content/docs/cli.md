@@ -73,10 +73,20 @@ agent-gc notify off
 
 ```sh
 agent-gc top             # live view of running Claude Code sessions and subagents
-agent-gc top --json      # one snapshot of the same tree
+agent-gc top --json      # one snapshot: account limits and the session tree
 ```
 
 See [agent-gc top](/agent_gc/features/top/).
+
+## agent-gc limits
+
+```sh
+agent-gc limits on       # opt in: record the plan's 5-hour and 7-day limits for `top` (wraps your status line; shared with sched)
+agent-gc limits status   # per installation: installed or not, who uses it (limits, sched), whether your own status line is wrapped, age of the last numbers
+agent-gc limits off      # puts back exactly the status line that was there (or none); kept while sched is on
+```
+
+See [Limits](/agent_gc/features/top/#limits).
 
 ## agent-gc sched
 
@@ -84,7 +94,7 @@ See [agent-gc top](/agent_gc/features/top/).
 agent-gc sched on        # opt in: warn and stop runaway Claude Code agents (asks first; --yes to skip)
 agent-gc sched status    # on/off, hooks per installation, the subscription window, stopped agents
 agent-gc sched release <id>   # let a stopped agent continue
-agent-gc sched off       # remove the hooks and restore your status line
+agent-gc sched off       # remove the hooks; your status line is restored unless limits is still on
 ```
 
 See [agent-gc sched](/agent_gc/features/sched/).

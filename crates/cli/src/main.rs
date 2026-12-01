@@ -1,9 +1,12 @@
 //! `agent-gc scan [--json]`, `agent-gc clean [--dry-run] [--yes]`,
 //! `agent-gc restore [id]` and `agent-gc toggle`.
 
+mod limits;
 mod notice;
 mod sched;
 mod service;
+mod status_line_owner;
+mod statusline;
 mod top;
 mod tui;
 
@@ -12,7 +15,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc budget repo [path] | agent-gc notify on|off | agent-gc sched on [--yes]|off|status|release <id>";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc budget repo [path] | agent-gc notify on|off | agent-gc limits on|off|status | agent-gc sched on [--yes]|off|status|release <id>";
 
 use anyhow::Context as _;
 
@@ -44,6 +47,16 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     if args.first().map(String::as_str) == Some("notice") && has("--hook") {
         notice::run_hook();
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("statusline") {
+        let opt = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .map(String::as_str)
+        };
+        statusline::main(opt("--install").unwrap_or(""), opt("--data-dir"));
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("sched") && has("--statusline") {
@@ -141,6 +154,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             Ok(())
         }
         Some("auto") => auto(&engine, args.get(1).map(String::as_str)),
+        Some("limits") => limits::limits(&engine, args.get(1).map(String::as_str)),
         Some("notify") => notice::notify(&engine, args.get(1).map(String::as_str)),
         Some("sched") => sched::command(&engine, &args),
         Some("daemon") => daemon(&engine),

@@ -53,8 +53,9 @@ pub struct SchedSettings {
     pub same_cmd: (u32, u32),
     pub same_err: (u32, u32),
     pub ping_pong: (u32, u32),
-    /// Per installation `config_dir`: the previous `statusLine`, or null if
-    /// there was none.
+    /// Written by older versions: per installation `config_dir`, the
+    /// `statusLine` before `sched on` (null if none). Read only to migrate it
+    /// to `Settings.wrapped_status_line`.
     pub prev_status_line: BTreeMap<String, Value>,
 }
 
