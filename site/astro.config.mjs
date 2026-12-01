@@ -13,6 +13,11 @@ export default defineConfig({
 				'Your coding agent pays for everything it loads before you type a word. Agent GC measures it, shows where it goes, and switches off what you do not use.',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Dimitreee/agent_gc' }],
 			customCss: ['./src/styles/custom.css'],
+			head: [
+				{ tag: 'meta', attrs: { property: 'og:image', content: 'https://dimitreee.github.io/agent_gc/og.png' } },
+				{ tag: 'meta', attrs: { name: 'twitter:image', content: 'https://dimitreee.github.io/agent_gc/og.png' } },
+				{ tag: 'meta', attrs: { name: 'twitter:card', content: 'summary_large_image' } },
+			],
 			plugins: [starlightLinksValidator()],
 			sidebar: [
 				{ label: 'Quick start', slug: 'quick-start' },

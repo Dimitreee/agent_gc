@@ -42,6 +42,16 @@ const rules = [
 			return null;
 		},
 	},
+	{
+		name: 'landing-numbers',
+		test(files) {
+			const html = files.get('index.html') ?? '';
+			for (const needle of ['68k', '31k', '−55%', 'agent-gc scan']) {
+				if (!html.includes(needle)) return `index.html: missing "${needle}"`;
+			}
+			return null;
+		},
+	},
 ];
 
 const files = existsSync(DIST) ? walk(DIST) : new Map();
