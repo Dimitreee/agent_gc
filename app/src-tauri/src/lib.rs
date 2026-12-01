@@ -1,0 +1,219 @@
+pub mod scheduler;
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use agent_gc_core::engine::{Engine, Report};
+use agent_gc_core::store::JournalEntry;
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_positioner::{Position, WindowExt};
+
+struct AppState {
+    /// One engine operation at a time: they share Agent GC's data files.
+    engine: Mutex<Engine>,
+    report: Mutex<Option<Report>>,
+}
+
+impl AppState {
+    fn publish(&self, app: &AppHandle, report: Report) -> Report {
+        *self.report.lock().unwrap() = Some(report.clone());
+        let _ = app.emit("report-updated", &report);
+        report
+    }
+    fn rescan(&self, app: &AppHandle) -> Report {
+        let report = self.engine.lock().unwrap().scan();
+        self.publish(app, report)
+    }
+}
+
+type CmdResult<T> = Result<T, String>;
+
+#[tauri::command(async)]
+fn get_report(app: AppHandle, state: State<AppState>) -> Report {
+    let cached = state.report.lock().unwrap().clone();
+    cached.unwrap_or_else(|| state.rescan(&app))
+}
+
+#[tauri::command(async)]
+fn rescan(app: AppHandle, state: State<AppState>) -> Report {
+    state.rescan(&app)
+}
+
+#[tauri::command(async)]
+fn set_enabled(app: AppHandle, state: State<AppState>, install_id: String, source_id: String, on: bool) -> CmdResult<Report> {
+    state.engine.lock().unwrap().set_enabled(&install_id, &source_id, on).map_err(|e| format!("{e:#}"))?;
+    Ok(state.rescan(&app))
+}
+
+#[tauri::command(async)]
+fn confirm_auto_clean(app: AppHandle, state: State<AppState>) -> CmdResult<Report> {
+    state.engine.lock().unwrap().confirm_auto_clean().map_err(|e| format!("{e:#}"))?;
+    Ok(state.rescan(&app))
+}
+
+#[tauri::command(async)]
+fn terminate_session(app: AppHandle, state: State<AppState>, pid: u32, start_time: u64) -> CmdResult<Report> {
+    state.engine.lock().unwrap().terminate_session(pid, start_time).map_err(|e| format!("{e:#}"))?;
+    Ok(state.rescan(&app))
+}
+
+#[tauri::command(async)]
+fn journal_today(state: State<AppState>) -> Vec<JournalEntry> {
+    let since = chrono_midnight();
+    state.engine.lock().unwrap().store.journal_since(since)
+}
+
+fn chrono_midnight() -> agent_gc_core::chrono::DateTime<agent_gc_core::chrono::Utc> {
+    use agent_gc_core::chrono::{Local, TimeZone, Utc};
+    Local::now()
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|t| Local.from_local_datetime(&t).single())
+        .map(|t| t.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now)
+}
+
+/// Apps started at login get a bare PATH; MCP servers launched through
+/// `npx`/`uvx` would then look broken. Borrow the login shell's PATH.
+fn import_login_path() {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = std::process::Command::new(shell)
+            .args(["-lic", "printf '__AGENTGC__%s__END__' \"$PATH\""])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        let _ = tx.send(out);
+    });
+    if let Ok(Ok(out)) = rx.recv_timeout(Duration::from_secs(5)) {
+        if let Some(path) = extract_marked(&String::from_utf8_lossy(&out.stdout)) {
+            std::env::set_var("PATH", path);
+        }
+    }
+}
+
+fn extract_marked(output: &str) -> Option<String> {
+    let start = output.rfind("__AGENTGC__")? + "__AGENTGC__".len();
+    let end = output[start..].find("__END__")? + start;
+    let path = &output[start..end];
+    (!path.trim().is_empty()).then(|| path.to_string())
+}
+
+fn toggle_window(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return };
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.hide();
+    } else {
+        let _ = window.move_window(Position::TrayCenter);
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = app.emit("window-shown", ());
+    }
+}
+
+pub fn run() {
+    import_login_path();
+    let engine = Engine::system().expect("Agent GC cannot open its data directory");
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_positioner::init())
+        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
+        .manage(AppState { engine: Mutex::new(engine), report: Mutex::new(None) })
+        .invoke_handler(tauri::generate_handler![get_report, rescan, set_enabled, confirm_auto_clean, terminate_session, journal_today])
+        .on_window_event(|window, event| {
+            if let WindowEvent::Focused(false) = event {
+                let _ = window.hide();
+            }
+        })
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            // Launch at login is on by default; afterwards the menu decides.
+            let state = app.state::<AppState>();
+            {
+                let engine = state.engine.lock().unwrap();
+                let mut settings = engine.store.settings();
+                // Dev builds must not register themselves as a login item.
+                if !settings.autostart_set && !cfg!(debug_assertions) {
+                    let _ = app.autolaunch().enable();
+                    settings.autostart_set = true;
+                    let _ = engine.store.save_settings(&settings);
+                }
+            }
+
+            let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
+            let rescan = MenuItem::with_id(app, "rescan", "Rescan", true, None::<&str>)?;
+            let login = CheckMenuItem::with_id(app, "login", "Launch at login", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &rescan, &login, &PredefinedMenuItem::separator(app)?, &quit])?;
+            let login_item = login.clone();
+
+            TrayIconBuilder::with_id("main")
+                .icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))?)
+                .tooltip("Agent GC")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "open" => toggle_window(app),
+                    "rescan" => {
+                        let app = app.clone();
+                        std::thread::spawn(move || {
+                            app.state::<AppState>().rescan(&app);
+                        });
+                    }
+                    "login" => {
+                        let auto = app.autolaunch();
+                        let on = auto.is_enabled().unwrap_or(false);
+                        let _ = if on { auto.disable() } else { auto.enable() };
+                        let _ = login_item.set_checked(auto.is_enabled().unwrap_or(!on));
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
+                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                        toggle_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            // For screenshots and debugging: open the window right away.
+            if std::env::var_os("AGENT_GC_SHOW").is_some() {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.center();
+                    let _ = w.show();
+                }
+            }
+
+            // Background cycle: clean what is safe, then scan; hourly.
+            let handle = app.handle().clone();
+            std::thread::spawn(move || loop {
+                let state = handle.state::<AppState>();
+                let report = scheduler::tick(&*state.engine.lock().unwrap());
+                state.publish(&handle, report);
+                std::thread::sleep(scheduler::INTERVAL);
+            });
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Agent GC");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_marked;
+
+    #[test]
+    fn login_path_is_taken_between_markers() {
+        let noisy = "zsh: some rc noise\n__AGENTGC__/opt/homebrew/bin:/usr/bin__END__";
+        assert_eq!(extract_marked(noisy).as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(extract_marked("no markers"), None);
+        assert_eq!(extract_marked("__AGENTGC____END__"), None);
+    }
+}

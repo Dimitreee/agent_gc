@@ -1,0 +1,25 @@
+[package]
+name = "agent-gc-app"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[lib]
+name = "agent_gc_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "agent-gc-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+agent-gc-core = { path = "../../crates/core" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-positioner = { version = "2", features = ["tray-icon"] }

@@ -10,6 +10,7 @@ pub mod store;
 pub mod tokens;
 pub mod worktrees;
 
+pub use chrono;
 pub use agent::Agent;
 pub use model::*;
 pub use tokens::estimate_tokens;

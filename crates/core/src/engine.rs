@@ -254,7 +254,7 @@ mod tests {
     use super::*;
     use crate::claude::sources::fixture::build;
     use crate::claude::ClaudeAgent;
-    use filetime::{set_file_mtime, FileTime};
+    use crate::cleanup::tests::set_mtime;
     use std::process::Command;
 
     struct NoProcs;
@@ -287,9 +287,9 @@ mod tests {
         let d = home.join("tmp/-proj").join(name);
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("out.txt"), "x".repeat(2000)).unwrap();
-        let t = FileTime::from_system_time(SystemTime::now() - std::time::Duration::from_secs(5 * 86400));
-        set_file_mtime(d.join("out.txt"), t).unwrap();
-        set_file_mtime(&d, t).unwrap();
+        let t = SystemTime::now() - std::time::Duration::from_secs(5 * 86400);
+        set_mtime(&d.join("out.txt"), t);
+        set_mtime(&d, t);
         d
     }
 
@@ -355,9 +355,9 @@ mod tests {
         git(&repo, &["worktree", "add", "-q", "-b", "feature", wt.to_str().unwrap()]);
         fs::write(wt.join("work.txt"), "unsaved").unwrap();
         // Make the session look old again after the worktree was created.
-        let t = FileTime::from_system_time(SystemTime::now() - std::time::Duration::from_secs(5 * 86400));
+        let t = SystemTime::now() - std::time::Duration::from_secs(5 * 86400);
         for p in [wt.join("work.txt"), wt.join(".git"), wt.clone(), s.join("scratchpad"), s.clone()] {
-            set_file_mtime(&p, t).unwrap();
+            set_mtime(&p, t);
         }
         // Register the repo as a Claude project.
         let cj = f.inst.config_dir.join(".claude.json");

@@ -20,6 +20,10 @@ pub struct Settings {
     pub auto_clean_confirmed: bool,
     #[serde(default)]
     pub language: Option<String>,
+    /// Launch at login was switched on once on first run; after that it is
+    /// the user's choice.
+    #[serde(default)]
+    pub autostart_set: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -179,7 +183,7 @@ mod tests {
     fn settings_default_auto_clean_is_false() {
         let (_d, s) = store();
         assert!(!s.settings().auto_clean_confirmed);
-        s.save_settings(&Settings { auto_clean_confirmed: true, language: None }).unwrap();
+        s.save_settings(&Settings { auto_clean_confirmed: true, ..Settings::default() }).unwrap();
         assert!(s.settings().auto_clean_confirmed);
     }
 

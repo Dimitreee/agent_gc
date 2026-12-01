@@ -1,0 +1,5 @@
+{
+  "extends": "@tsconfig/svelte/tsconfig.json",
+  "compilerOptions": { "target": "ES2022", "module": "ESNext", "moduleResolution": "bundler", "strict": true, "types": ["vitest/globals"] },
+  "include": ["src/**/*.ts", "src/**/*.svelte"]
+}

@@ -402,7 +402,7 @@ fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
         .into_iter()
         .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files
         .into_iter()
         .take(RECENT_SESSIONS)

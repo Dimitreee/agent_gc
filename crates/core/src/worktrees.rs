@@ -305,7 +305,7 @@ mod tests {
     fn prune_after_deleting_parent_dir() {
         let (_d, repo, wt) = repo();
         fs::remove_dir_all(&wt).unwrap();
-        prune_worktrees_under(&wt, &[repo.clone()]).unwrap();
+        prune_worktrees_under(&wt, std::slice::from_ref(&repo)).unwrap();
         assert_eq!(list(&repo).len(), 1);
     }
 

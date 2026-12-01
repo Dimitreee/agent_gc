@@ -185,10 +185,9 @@ pub fn newest_mtime(path: &Path) -> Option<SystemTime> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::AgentKind;
-    use filetime::{set_file_mtime, FileTime};
     use std::cell::RefCell;
 
     struct FakeTrash(RefCell<Vec<PathBuf>>);
@@ -201,10 +200,13 @@ mod tests {
 
     fn age(path: &Path, days: u64) {
         let t = SystemTime::now() - Duration::from_secs(days * 86400);
-        let ft = FileTime::from_system_time(t);
         for entry in walk(path) {
-            set_file_mtime(&entry, ft).unwrap();
+            set_mtime(&entry, t);
         }
+    }
+
+    pub(crate) fn set_mtime(path: &Path, t: SystemTime) {
+        fs::set_times(path, fs::FileTimes::new().set_modified(t)).unwrap();
     }
 
     fn walk(p: &Path) -> Vec<PathBuf> {

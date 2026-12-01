@@ -37,3 +37,26 @@ fn clean_without_confirmation_refuses() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
 }
+
+#[test]
+fn toggle_round_trip_on_a_fixture_home() {
+    let home = tempfile::tempdir().unwrap();
+    fs::create_dir_all(home.path().join(".claude/skills/demo")).unwrap();
+    fs::write(home.path().join(".claude/skills/demo/SKILL.md"), "---\nname: demo\ndescription: d\n---\n").unwrap();
+    let settings = home.path().join(".claude/settings.json");
+    fs::write(&settings, "{\n  \"theme\": \"dark\"\n}\n").unwrap();
+    let run = |state: &str| {
+        Command::cargo_bin("agent-gc")
+            .unwrap()
+            .env("HOME", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+            .args(["toggle", "claude:~/.claude", "skill:demo", state])
+            .assert()
+            .success();
+    };
+    run("off");
+    assert!(fs::read_to_string(&settings).unwrap().contains("skillOverrides"));
+    run("on");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "{\n  \"theme\": \"dark\"\n}\n");
+}

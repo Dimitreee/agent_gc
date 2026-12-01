@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes]";
+const USAGE: &str = "usage: agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc toggle <install-id> <source-id> on|off";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -56,6 +56,17 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             for e in &summary.errors {
                 eprintln!("  skipped: {e}");
             }
+            Ok(())
+        }
+        Some("toggle") => {
+            let [_, install, source, state] = args.as_slice() else { anyhow::bail!(USAGE) };
+            let on = match state.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => anyhow::bail!(USAGE),
+            };
+            engine.set_enabled(install, source, on)?;
+            println!("{source} is {state} in {install}; takes effect in new sessions");
             Ok(())
         }
         _ => anyhow::bail!(USAGE),

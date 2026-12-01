@@ -1,0 +1,35 @@
+import { describe, expect, test } from "vitest";
+import { formatBytes, formatTokens } from "./format";
+import { dict, flagLabel, pickLanguage } from "./i18n";
+
+describe("format", () => {
+  test("tokens", () => {
+    expect(formatTokens(46000)).toBe("46k");
+    expect(formatTokens(950)).toBe("950");
+    expect(formatTokens(1499)).toBe("1k");
+    expect(formatTokens(0)).toBe("0");
+  });
+  test("bytes", () => {
+    expect(formatBytes(3_100_000_000)).toBe("3.1 GB");
+    expect(formatBytes(6_700_000)).toBe("6.7 MB");
+    expect(formatBytes(512)).toBe("512 B");
+  });
+});
+
+describe("i18n", () => {
+  test("ru_has_all_keys", () => {
+    expect(Object.keys(dict.ru).sort()).toEqual(Object.keys(dict.en).sort());
+  });
+  test("flag labels", () => {
+    expect(flagLabel({ type: "duplicate" }, "ru")).toBe("дубль");
+    expect(flagLabel({ type: "not_connecting" }, "en")).toBe("not connecting");
+    expect(flagLabel({ type: "unused", days: 30 }, "ru")).toBe("не вызывался 30 дней");
+    expect(flagLabel({ type: "loaded_while_disabled" }, "ru")).toBe("грузится, хотя выключен");
+    expect(flagLabel({ type: "remote" }, "en")).toBe("remote");
+  });
+  test("language from locale", () => {
+    expect(pickLanguage("ru-RU")).toBe("ru");
+    expect(pickLanguage("en-GB")).toBe("en");
+    expect(pickLanguage("de")).toBe("en");
+  });
+});
