@@ -15,6 +15,8 @@ Nothing leaves your machine. No telemetry, no network calls. The only processes 
 
 Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`). Codex, Cursor and Gemini CLI are next.
 
+**How it works:** [Agent GC: a garbage collector for what coding agents leave behind](docs/how-it-works.md) — the collector's model (roots, one mark function, a barrier, generations, a pacer), the restorable quarantine, live mode, and how it is tested.
+
 ## Install
 
 ```sh

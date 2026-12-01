@@ -1,0 +1,282 @@
+# Agent GC: a garbage collector for what coding agents leave behind
+
+*How it works: design, safety argument and evaluation · December 2026*
+
+## Abstract
+
+People who use coding agents such as Claude Code every day build up two kinds of waste.
+
+- **Context.** Every session starts by loading plugins, skills, MCP tool definitions, hooks and instruction files. On the author's machine, the first reply of a session cost about 55k tokens before the user typed a word. Much of that came from duplicates, servers that never connect, and tools that had not been called for a month.
+- **Leftovers on the machine.** Temp directories, interrupted plugin installs, superseded plugin versions, old transcripts, merged git worktrees, and MCP server processes that outlive the agent that started them.
+
+Agent GC treats the second problem as garbage collection in the runtime sense:
+- there is a root set, a mark phase with a single set of rules, a write barrier, generations and a pacer;
+- unlike a language runtime, nothing is freed immediately. Everything goes through a quarantine from which it can be restored.
+
+For the first problem it measures the real start cost of each session from the agent's own transcripts, and offers a reversible switch for every source of that context.
+
+This document explains the model, the rules, the safety argument and how we test it.
+
+## 1. The problem
+
+**Processes.** The Claude Code issue tracker has reported orphaned MCP server processes for a long time:
+- [#1935](https://github.com/anthropics/claude-code/issues/1935), [#27707](https://github.com/anthropics/claude-code/issues/27707) and [#33947](https://github.com/anthropics/claude-code/issues/33947) report the leak; one report counts 96 orphaned processes after a day of work;
+- [#22612](https://github.com/anthropics/claude-code/issues/22612) was closed as not planned.
+
+When an agent exits, its stdio MCP servers are re-parented to `launchd`/`init` and keep running, holding memory, ports and locks.
+
+**Disk.**
+- `~/.claude` grows without bound ([#24207](https://github.com/anthropics/claude-code/issues/24207)). The agent's temp root and file history can grow much faster ([#10107](https://github.com/anthropics/claude-code/issues/10107)).
+- Worktrees that agents create for parallel work outlive their branches.
+
+**Context.**
+- Every enabled plugin, skill description, MCP tool schema, hook output and `CLAUDE.md` import is paid for at the start of every session. Users rarely see the total, and even more rarely see what it is made of.
+
+The two problems need different treatment:
+- **Leftovers** can be collected automatically, but only if the collector is provably conservative.
+- **Context sources** are the user's choices. The tool shows them, measures them and makes them easy to turn off, but never turns one off by itself.
+
+## 2. Requirements
+
+1. **Never lose work.** A worktree with uncommitted or unmerged changes, a temp directory that contains a repository, a transcript a running session may still write, a process that is not provably an orphan: none of these may be touched.
+2. **Everything automatic can be undone.** Every action Agent GC takes on its own can be reversed for a while.
+3. **Conservative under uncertainty.** If a fact cannot be established (a config file is unreadable, `git` fails, a process's command line cannot be read), the object is alive.
+4. **Cheap.** A background collector that is itself heavy defeats the purpose.
+5. **One decision point.** The rule "is this garbage" lives in exactly one function, so a safety property cannot be forgotten in one of many collectors.
+
+## 3. Architecture
+
+```mermaid
+flowchart LR
+    subgraph Roots["Snapshot (roots)"]
+        P[processes and their cwd]
+        A[agent start times]
+        R[config references<br/>installed plugins, MCP commands]
+        G[git repositories<br/>default branches]
+    end
+    subgraph Heaps
+        H1[tmp]
+        H2[transcripts]
+        H3[plugin temp / versions]
+        H4[worktrees / worktree records]
+        H5[orphaned helpers]
+        H6[idle sessions]
+    end
+    Roots --> M{mark}
+    Heaps -- "enumerate: objects + facts" --> M
+    M -- dead --> PL[plan<br/>budget, order]
+    PL --> B{barrier<br/>refresh + mark again}
+    B -- still dead --> Q[(graveyard<br/>quarantine)]
+    Q -- TTL --> X[reclaim]
+    Q -- user --> U[restore]
+```
+
+The collector is a pipeline:
+
+- **Snapshot.** Once per cycle, Agent GC records what is alive: the process table and every process's working directory, the start times of running agents, the keys that configuration files reference (plugin install paths, MCP command lines), and the user's git repositories.
+- **Heaps.** Each kind of garbage is a *heap*. A heap only enumerates its objects and reports facts about them:
+  - `last_touch`, the newest modification time;
+  - *anchors*: a path a live process may work in, a configuration key, a process identity;
+  - an *intrinsic* verdict: `Garbage`, `Live(reason)` or `Unknown(reason)`.
+
+  A heap never decides that something should be removed.
+- **Mark.** One function judges every object against the snapshot (§4).
+- **Plan.** Dead objects are ordered by benefit (processes first, then by size) within a per-tick budget of 200 objects, and 5 s for young collections.
+- **Barrier.** Right before acting, the heap re-reads the object's facts, the process table is refreshed, and mark runs again (§5).
+- **Quarantine and reclaim.** The object moves to the graveyard, and is finally deleted when its time is up (§6).
+
+Adding support for another agent means adding heaps; the core does not change.
+
+## 4. Mark: when is something garbage
+
+An object is dead only if **every** rule below holds. The first rule that fails keeps it alive.
+
+```mermaid
+flowchart TD
+    S([object]) --> I{intrinsic is Garbage?}
+    I -- "Live / Unknown" --> L1([alive: holds work or unknown])
+    I -- yes --> AN{an anchor reachable<br/>from the roots?}
+    AN -- yes --> L2([alive: in use / referenced])
+    AN -- no --> ID{idle longer than<br/>min_idle?}
+    ID -- no --> L3([alive: recently used])
+    ID -- yes --> EP{epoch rule on, and an agent<br/>started before it went quiet?}
+    EP -- yes --> L4([alive: a running agent may use it])
+    EP -- no --> TE{dead for longer<br/>than tenure?}
+    TE -- no --> L5([alive: not dead long enough])
+    TE -- yes --> D([dead])
+```
+
+1. **Intrinsic.** Only `Garbage` can be dead. Both `Live` and `Unknown` mean alive (conservative mode).
+2. **Anchors.**
+   - `Path(p)` is reachable if any live process works inside `p`.
+   - `Key(k)` is reachable if a configuration file references `k`. If any such file could not be read, every key counts as referenced.
+   - `Process{pid, start}` means there is nothing to collect if no process with that pid *and* start time exists. The start time guards against pid reuse.
+3. **Idle time.** The object must be untouched for the heap's `min_idle`. If there is no `last_touch`, the object is alive.
+4. **Agent epoch.** This is the equivalent of snapshot-at-the-beginning. Let `quiescent = max(last_touch, dead_since)`. If any running agent started at or before `quiescent`, the object stays alive, because that agent may have started using it before it went quiet. This one rule covers three cases:
+   - a temp directory of a running session;
+   - a transcript it may still append to;
+   - a plugin version it loaded before an update.
+5. **Tenure.** Some heaps require an object to *look* dead continuously for a period. `dead_since` is stored per object, and it resets as soon as the object looks alive again.
+
+The heaps and their policies:
+
+| Heap | Generation | min_idle | tenure | epoch | automatic | Notes |
+|---|---|---|---|---|---|---|
+| tmp | young | 3 d | – | yes | yes | only `<tmp_root>/-<project>/<session>`; `Live` if it holds git work |
+| orphaned helper | young | – | – | – | yes | re-parented to init/launchd/systemd **and** either a recorded direct child of an agent or an exact configured MCP command; never pid 0/1 or an unreadable command line |
+| idle session | young | 24 h | – | – | **no** | shown with an *End* button, never ended automatically |
+| plugin temp | old | 1 d | – | – | yes | interrupted installs (`temp_*`) |
+| plugin version | old | 7 d | 7 d | yes | yes | anchored by `installPath` in every installation's `installed_plugins.json` |
+| transcript | old | `cleanupPeriodDays` (≥ 1 d) | – | yes | yes | the agent's own retention setting |
+| worktree | old | 3 d (HEAD, reflog) | – | – | yes | `Garbage` only if clean **and** HEAD is an ancestor of the default branch |
+| worktree records | old | – | – | – | yes | `git worktree prune` for records whose directory is gone |
+
+## 5. The barrier
+
+Agents keep working while the collector runs. Between mark and action:
+- a worktree may get a new commit;
+- a temp directory may get a cloned repository;
+- a pid may be reused.
+
+Before every action, the heap's `refresh` re-reads the object's facts. Examples:
+- the temp heap runs `holds_work` again;
+- the worktree heap checks again that the worktree is clean and merged;
+- the orphan heap looks the process up again by pid and start time.
+
+The process table is refreshed at most once a second, and `mark` runs again with the stored `dead_since`. If anything changed, the object is skipped silently. Ending up alive is not an error.
+
+## 6. The graveyard: quarantine before reclaim
+
+Nothing Agent GC collects automatically is freed right away.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Alive
+    Alive --> Dead: mark
+    Dead --> Alive: facts change
+    Dead --> Quarantined: barrier passes
+    Quarantined --> Alive: restore
+    Quarantined --> Reclaimed: TTL expires / disk pressure / size cap
+    Reclaimed --> [*]
+```
+
+- **Files and directories** are renamed into `<data>/graveyard/<id>/payload`, next to a manifest. A rename on the same file system costs nothing and never leaves a half-moved tree. On another file system (Linux `/tmp` on tmpfs) the rename does not happen:
+  - temp directories are deleted, as before;
+  - everything else goes to the system trash.
+
+  Temp files are kept a day, everything else a week. Under disk pressure files are kept an hour, and the graveyard never holds more than 10 % of free space.
+- **Worktrees** are locked with `git worktree lock` before they move. A locked record survives `git worktree prune`, both ours and git's own, so a restored worktree is whole again. The lock is released on restore, or just before the final prune.
+- **Processes** are suspended with `SIGSTOP`. Within the hour, the user can resume one, and then it is marked *spared* and never taken again. When the hour is up, the process is ended (`SIGTERM`, `SIGCONT`, then `SIGKILL` after 5 s), but only if it is still the same process (pid and start time) and still stopped. Every signal goes through one guard that refuses pid 0, pid 1, process groups, and Agent GC's own process, parent and group.
+- **Restore** refuses if something new now occupies the original path.
+
+The cost is that disk space is freed later. Reports therefore count *freed* bytes and *held* bytes separately.
+
+## 7. Generations, the pacer and live mode
+
+Garbage dies at different speeds.
+- **Young garbage** (temp directories, orphaned helpers) is cheap to find and appears with every session.
+- **Old garbage** (transcripts, plugin versions, worktrees) needs more work to judge (`git`, sizes) and appears slowly.
+
+The pacer collects young garbage every 15 minutes and old garbage daily, and does an extra old collection when the home volume has less than 10 % or 5 GB free.
+
+**Live mode** (`agent-gc auto on`) replaces the timer with events. It runs as a login service (a LaunchAgent on macOS, a systemd user unit on Linux) and inside the menu bar app.
+
+```mermaid
+sequenceDiagram
+    participant K as kernel (kqueue / pidfd)
+    participant L as live loop
+    participant E as engine
+    participant G as graveyard
+    Note over L: every 10 s: observe agents,<br/>record their direct children
+    K-->>L: agent pid exited
+    L->>L: wait 2 s (helpers get re-parented)
+    L->>E: collect(young)
+    E->>E: snapshot, mark, barrier
+    E->>G: SIGSTOP orphaned helper, write manifest
+    L->>E: next_due()
+    E-->>L: earliest deadline and its generation
+    L->>L: sleep until then (≤ 1 h), or until the next event
+```
+
+- **Agent exits.** The loop watches agent pids with kqueue `EVFILT_PROC/NOTE_EXIT` on macOS and `pidfd_open` + `poll` on Linux.
+  - An agent that drops out of the process list counts as exited, so an exit that happens during a collection is not lost.
+  - A zombie that stays listed is reported only once.
+  - Agents are looked for every 10 s, so the helpers of a short session are recorded before it ends.
+- **Deadlines.** `next_due` asks mark *when* each object that is alive only because of time stops being alive:
+  - for `min_idle`, `last_touch + min_idle`;
+  - for tenure, `dead_since + tenure`.
+
+  It takes the earliest of these, the earliest graveyard expiry and the next daily old collection. The loop sleeps exactly until then and collects only that deadline's generation. After a deadline pass, the next one waits at least 5 minutes, so a deadline that cannot be met (say, a file that will not delete) never makes the loop spin.
+- **File changes** under the temp root and the agent configuration directories (FSEvents / inotify) trigger a recomputation of deadlines after 30 s of quiet, at most every 5 minutes.
+- **Leftovers.** A collection that stops at its budget continues after 5 s.
+- **One collector.** Whoever holds `owner.lock` (flock) collects automatically; the service and the app take turns, and the other only reports. Each single collection, including a manual `agent-gc clean`, also holds `collect.lock`.
+- **Confirmation first.** Before the user confirms automatic cleaning once, there are no deadlines and nothing is collected.
+
+## 8. Measuring the start of a session
+
+Agent GC does not estimate the start cost; it reads it. The first assistant message of every interactive session in the agent's transcripts records the tokens the model received: `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`.
+- Headless sessions (`entrypoint` other than `cli`) are excluded, because they are started by tools with a different context.
+- The headline is the median of the last 7 days; the trend is weekly over 8 weeks.
+
+Each source of that context is listed with an estimate:
+- plugins;
+- skills;
+- MCP servers, measured by probing `initialize` and `tools/list` in parallel, cached for 24 h;
+- hooks, measured from their recorded output;
+- `CLAUDE.md` with its imports.
+
+The estimates are scaled down to the measured total when they would exceed it. Sources are flagged as *duplicate*, *not connecting*, *unused for N days*, *loaded while disabled* or *remote*.
+
+Turning a source off is reversible:
+- plugins and skills use the agent's own settings;
+- MCP servers and hooks are moved to a stash, and the config is edited atomically with a backup, retried if the agent wrote the file in between, with symlinks and key order preserved.
+
+## 9. Evaluation
+
+**Unit and integration tests.**
+- 165 Rust tests and 7 UI tests.
+- Every v1 rule kept its test through the migration from five ad-hoc collectors to heaps. Each migration step had to produce the same garbage as the code it replaced, and on the author's machine the old and new versions found the same set.
+- Each fix found in review has a test that we checked fails without the fix.
+
+**End-to-end scenario** (`tests/e2e.sh`, 29 checks). It runs on a generated home directory with real binaries, real processes and real git:
+- confirmation gating;
+- catch-up collection;
+- a fake agent started *after* the daemon, whose helper is suspended 2 s after the agent is killed;
+- restoring a process, which is then not taken again;
+- restoring a worktree, which comes back whole after a `git worktree prune`;
+- restore refusing an occupied path;
+- one collector across two daemons, with takeover when the first stops;
+- the TUI driven through a pseudo-terminal;
+- the menu bar app collecting on the same home.
+
+**Cost.** The idle daemon used 0.0 % CPU and 25 MB of memory on an Apple Silicon Mac.
+
+**Conservatism observed in practice.** During the end-to-end run, a real agent session that had been running for five days on the same machine correctly kept a five-day-old temp directory alive through the epoch rule. The test had to age the directory to 60 days to see it collected.
+
+## 10. Limitations
+
+- **Only Claude Code for now.** Codex CLI, Cursor and Gemini CLI fit the same model as additional heaps.
+- **Agent memory is not collected.** That includes `memory/`, claude-mem and Codex memories: deleting a memory is irreversible, and its value cannot be judged by a rule.
+- **Orphan detection is deliberately narrow.** A process is taken only if Agent GC saw it as a direct child of an agent, or its command line matches a configured MCP server exactly. Helpers that are neither are left alone.
+- **Context sources are never switched off automatically.** Agent GC shows and measures them; the user decides.
+- **macOS and Linux only.**
+
+## 11. Related work
+
+- **Disk and process cleanup for coding agents.** [AI Garbage Collector](https://github.com/MyhreS/AI-Garbage-Collector), [agent-sweep](https://github.com/outerarc-ai/agent-sweep) and [agent-cleanup](https://github.com/luchasarie/agent-cleanup) inventory and clean worktrees, caches and session files. [cc-reaper](https://github.com/Bigzhangbig/cc-reaper), [mcp-reaper](https://github.com/akshay-th/mcp-reaper) and [claude-gc](https://github.com/kojott/claude-gc) find and end orphaned processes. Agent GC differs in four ways:
+  - one decision function with a barrier;
+  - an agent epoch that protects what a running session may still use;
+  - restorable quarantine for processes and worktrees, not only files;
+  - event-driven collection.
+- **Context-window garbage collection.** This is a different problem: what to drop from a *running* conversation. Examples:
+  - [Self-GC](https://www.deeplearning.ai/the-batch/llms-take-out-the-agents-trash) uses an LLM planner;
+  - [Memex](https://arxiv.org/pdf/2603.04257) moves artifacts to an indexed external store;
+  - [Cozempic](https://github.com/Ruya-AI/cozempic) and [SWE-Pruner](https://arxiv.org/pdf/2601.16746) prune sessions;
+  - [AGC](https://github.com/guptasoumya26/AGC-Agentic-Garbage-Collector-) drops committed code from context.
+
+  Agent GC works one level earlier: what gets *loaded* before the conversation starts.
+- **Runtime garbage collectors.** The vocabulary and much of the structure come from tracing collectors: roots and reachability, snapshot-at-the-beginning marking with a write barrier, generational collection, Go's pacer, and G1's benefit-first ordering. The main departure is that "free" means "quarantine" here, because a mistaken free deletes a person's work, not a few bytes of heap.
+
+## 12. Source
+
+The code is at [github.com/Dimitreee/agent_gc](https://github.com/Dimitreee/agent_gc). The collector lives in `crates/core/src/gc/`, live mode in `crates/core/src/live/`, and the design documents in `docs/superpowers/specs/`.
