@@ -546,6 +546,7 @@ mod tests {
             enabled,
             toggleable,
             flags: vec![],
+            last_used: None,
         }
     }
 
