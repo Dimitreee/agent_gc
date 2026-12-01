@@ -1,6 +1,6 @@
 //! Real session start cost from Claude Code transcripts.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -272,11 +272,49 @@ pub fn recent_cwds(config_dir: &Path, now: std::time::SystemTime, days: u64) -> 
     out
 }
 
-/// Start-cost measurements of the sessions that ran in `repo` or inside it.
-/// Project directories named like the repo are opened, and so are others whose
-/// first transcripts' `cwd` is inside it; each transcript's own `cwd` decides
-/// membership (by path components, so `/w/app-old` is not inside `/w/app`).
+/// Start-cost measurements of the sessions that ran in `repo` or inside it
+/// (see [`repo_transcripts`]), peeking into unknown folders.
 pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
+    measurements_of(&repo_transcripts(
+        config_dir,
+        repo,
+        &mut FolderCwds::peeking(),
+    ))
+}
+
+/// Where the sessions of project folders not named like the repository ran,
+/// so such a folder is looked into once, not at every session start.
+#[derive(Clone, Debug, Default)]
+pub struct FolderCwds {
+    /// Folder name -> the `cwd` its first transcript records.
+    pub known: BTreeMap<String, PathBuf>,
+    /// Open one transcript of a folder not in `known` to learn its `cwd`.
+    pub peek: bool,
+    /// `known` gained an entry.
+    pub changed: bool,
+}
+
+impl FolderCwds {
+    pub fn peeking() -> FolderCwds {
+        FolderCwds {
+            peek: true,
+            ..Default::default()
+        }
+    }
+    pub fn cache_only(known: BTreeMap<String, PathBuf>) -> FolderCwds {
+        FolderCwds {
+            known,
+            ..Default::default()
+        }
+    }
+}
+
+/// The transcripts of the sessions that ran in `repo` or inside it. Project
+/// folders named like the repo are listed, and so are others whose `cwd` (in
+/// `cwds`, else from one peeked transcript when `cwds.peek`) is inside it;
+/// each transcript's own `cwd` decides membership (by path components, so
+/// `/w/app-old` is not inside `/w/app`).
+pub fn repo_transcripts(config_dir: &Path, repo: &Path, cwds: &mut FolderCwds) -> Vec<PathBuf> {
     // Claude Code shortens very long folder names and appends a hash, so only
     // the first 180 characters are reliable; the transcript's cwd decides.
     let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
@@ -293,6 +331,33 @@ pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
     for project in projects.filter_map(|e| e.ok()) {
         let name = project.file_name().to_string_lossy().to_string();
         let named_like_repo = prefixes.iter().any(|p| name.starts_with(p.as_str()));
+        // A folder not named like the repo (a renamed or odd spelling) is
+        // still ours when its sessions ran inside it: known, or learnt from
+        // its first transcript (one file per folder, at most).
+        if !named_like_repo {
+            let cwd = match cwds.known.get(&name) {
+                Some(c) => Some(c.clone()),
+                None if cwds.peek => {
+                    let first = fs::read_dir(project.path()).ok().and_then(|files| {
+                        files
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                            .min()
+                    });
+                    let cwd = first.and_then(|f| transcript_cwd(&f));
+                    if let Some(c) = &cwd {
+                        cwds.known.insert(name.clone(), c.clone());
+                        cwds.changed = true;
+                    }
+                    cwd
+                }
+                None => None,
+            };
+            if !cwd.as_deref().is_some_and(inside_cwd) {
+                continue;
+            }
+        }
         let Ok(files) = fs::read_dir(project.path()) else {
             continue;
         };
@@ -302,43 +367,27 @@ pub fn repo_measurements(config_dir: &Path, repo: &Path) -> Vec<Measurement> {
             .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
             .collect();
         files.sort();
-        // A folder not named like the repo (a symlinked spelling, a shortened
-        // name) is still ours when one of its first transcripts says so. The
-        // peeked files' answers are reused below.
-        let mut known: Vec<Option<bool>> = vec![None; files.len()];
-        if !named_like_repo {
-            let mut hit = false;
-            for (i, f) in files.iter().take(3).enumerate() {
-                let cwd = transcript_cwd(f);
-                known[i] = Some(cwd.as_deref().is_some_and(inside_cwd));
-                if cwd.is_some() {
-                    hit = known[i] == Some(true);
-                    break;
-                }
-            }
-            if !hit {
-                continue;
-            }
-        }
-        for (path, known) in files.into_iter().zip(known) {
-            let inside =
-                known.unwrap_or_else(|| transcript_cwd(&path).as_deref().is_some_and(inside_cwd));
-            if !inside {
-                continue;
-            }
-            let Ok(file) = fs::File::open(&path) else {
-                continue;
-            };
-            if let Some((session_id, at, start_tokens)) = start_cost(BufReader::new(file)) {
-                out.push(Measurement {
-                    session_id,
-                    at,
-                    start_tokens,
-                });
-            }
-        }
+        out.extend(
+            files
+                .into_iter()
+                .filter(|p| transcript_cwd(p).as_deref().is_some_and(inside_cwd)),
+        );
     }
     out
+}
+
+/// Start-cost measurements of these transcripts.
+pub fn measurements_of(files: &[PathBuf]) -> Vec<Measurement> {
+    files
+        .iter()
+        .filter_map(|p| fs::File::open(p).ok())
+        .filter_map(|f| start_cost(BufReader::new(f)))
+        .map(|(session_id, at, start_tokens)| Measurement {
+            session_id,
+            at,
+            start_tokens,
+        })
+        .collect()
 }
 
 /// A repository's typical start cost: the 7-day median, or the median of its
@@ -634,15 +683,59 @@ mod tests {
         assert_eq!(ids(repo_measurements(c, Path::new("/w/app"))), ["early"]);
     }
 
+    /// A named pipe: opening it for reading blocks until a writer comes, so a
+    /// test that must not read a file makes it one.
+    #[cfg(unix)]
+    pub(crate) fn fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `f` on a thread; panics when it has not finished in `secs`.
+    pub(crate) fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs))
+            .expect("blocked: it opened a file it must not read")
+    }
+
+    #[cfg(unix)]
     #[test]
-    fn peek_skips_cwdless_files_in_unrelated_folder() {
+    fn peek_opens_one_file_per_unrelated_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let c = tmp.path();
+        let c = tmp.path().to_path_buf();
         let none = [r#"{"type":"x"}"#.to_string()];
-        raw_session(c, "elsewhere", "a.jsonl", &none, "a");
-        raw_session(c, "elsewhere", "b.jsonl", &none, "b");
-        raw_session(c, "elsewhere", "c.jsonl", &[cwd_line("/w/app/sub")], "c");
-        assert_eq!(ids(repo_measurements(c, Path::new("/w/app"))), ["c"]);
+        raw_session(&c, "elsewhere", "a.jsonl", &none, "a");
+        fifo(&c.join("projects/elsewhere/b.jsonl"));
+        raw_session(&c, "renamed", "a.jsonl", &[cwd_line("/w/app/sub")], "r");
+        let got = within(5, move || ids(repo_measurements(&c, Path::new("/w/app"))));
+        assert_eq!(got, ["r"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_only_peek_reads_no_unrelated_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = tmp.path().to_path_buf();
+        raw_session(&c, "-w-app", "a.jsonl", &[cwd_line("/w/app")], "a");
+        raw_session(&c, "renamed", "b.jsonl", &[cwd_line("/w/app/sub")], "b");
+        // A full look learns where each folder's sessions ran.
+        let mut cwds = FolderCwds::peeking();
+        let all = repo_transcripts(&c, Path::new("/w/app"), &mut cwds);
+        assert_eq!(all.len(), 2);
+        assert!(cwds.changed);
+        // Cache only: a folder it does not know is not opened at all.
+        fifo(&c.join("projects/unknown/x.jsonl"));
+        let mut cached = FolderCwds::cache_only(cwds.known.clone());
+        let got = within(5, move || {
+            let files = repo_transcripts(&c, Path::new("/w/app"), &mut cached);
+            ids(measurements_of(&files))
+        });
+        assert_eq!(got, ["a", "b"]);
     }
 
     #[test]
