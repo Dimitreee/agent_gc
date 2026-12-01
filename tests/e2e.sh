@@ -117,7 +117,10 @@ echo "$LIST" | sed 's/^/    /'
 HID=$(echo "$LIST" | awk '/orphaned helper · sleep 778/ {print $1}')
 "$BIN" restore "$HID" >/dev/null
 sleep 1; check "restored helper runs again" '[[ "$(state "$HELPER")" != T* ]]'
-sleep 13; check "restored helper is not taken again" '[[ "$(state "$HELPER")" != T* ]]'
+# Watched over a whole agent poll and more, not sampled once at the end.
+TAKEN=0
+for i in $(seq 1 30); do [[ "$(state "$HELPER")" == T* ]] && { TAKEN=1; break; }; sleep 0.5; done
+check "restored helper is not taken again" '[ "$TAKEN" -eq 0 ] && [[ "$(state "$HELPER")" != T* ]]'
 WID=$(echo "$LIST" | awk '/merged worktree/ {print $1}')
 "$BIN" restore "$WID" >/dev/null
 check "restored worktree is whole" 'git -C "$WT" status --porcelain >/dev/null 2>&1 && ! git -C "$REPO" worktree list --porcelain | grep -qE "^(locked|prunable)"'
@@ -204,7 +207,72 @@ export HOME=$HOME_BAK AGENT_GC_DATA_DIR=$DATA_BAK
 C=$HOME/.claude
 fi
 
+echo "== repository budget"
+# A third home: one repository with a budget file and two installations whose
+# plugin sets differ, each with a session in that repository.
+HOME_BAK=$HOME DATA_BAK=$AGENT_GC_DATA_DIR
+export HOME=$ROOT/home3 AGENT_GC_DATA_DIR=$ROOT/data3
+mkdir -p "$HOME" "$AGENT_GC_DATA_DIR"
+RB=$HOME/code/rb; mkdir -p "$RB"; git -C "$RB" init -q -b main
+printf 'repo rules\n%.0s' $(seq 1 200) > "$RB/CLAUDE.md"
+printf '[budget]\nmax_start_tokens = 1000\n' > "$RB/.agent-gc.toml"
+ENC=$(printf '%s' "$RB" | tr -c 'A-Za-z0-9' '-')
+for spec in "light:3000:1" "heavy:9000:3"; do
+  IFS=: read -r name tokens plugins <<<"$spec"
+  D=$HOME/.claude-$name
+  mkdir -p "$D/projects/$ENC" "$D/plugins/cache/mk/p/1.0/skills"
+  echo '{}' > "$D/settings.json"
+  inst='{"version":2,"plugins":{'
+  for n in $(seq 1 "$plugins"); do
+    mkdir -p "$D/plugins/cache/mk/p$n/1.0/skills/s$n"
+    { printf -- '---\nname: s%s\ndescription: ' "$n"; head -c 6000 /dev/zero | tr '\0' 'x'; printf '\n---\n'; } > "$D/plugins/cache/mk/p$n/1.0/skills/s$n/SKILL.md"
+    inst="$inst\"p$n@mk\":[{\"scope\":\"user\",\"installPath\":\"$D/plugins/cache/mk/p$n/1.0\",\"version\":\"1.0\"}],"
+  done
+  echo "${inst%,}}}" > "$D/plugins/installed_plugins.json"
+  echo '{"enabledPlugins":{}}' > "$D/settings.json"
+  python3 - "$D" "$RB" "$tokens" <<'PY'
+import json, sys, datetime, os
+d, repo, tokens = sys.argv[1:]
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+enc = "".join(c if c.isalnum() and c.isascii() else "-" for c in repo)
+lines = [{"type": "user", "cwd": repo},
+         {"type": "assistant", "sessionId": "rb", "timestamp": now, "entrypoint": "cli", "isSidechain": False,
+          "message": {"usage": {"input_tokens": int(tokens), "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}}]
+open(os.path.join(d, "projects", enc, "rb.jsonl"), "w").write("\n".join(json.dumps(l) for l in lines) + "\n")
+PY
+done
+echo '{"projects": {}}' > "$HOME/.claude.json"
+OUT=$(cd "$RB" && "$BIN" budget repo)
+part() { printf '%s\n' "$OUT" | awk -v inst="$1" -v key="$2" '$0 ~ inst {on=1} on && index($0, key) {sub(/^.*: */, ""); print; exit}'; }
+check "budget repo: both installations are listed with the budget" 'printf "%s" "$OUT" | grep -q "1,000 tokens\|1000 tokens" && printf "%s" "$OUT" | grep -q claude-light && printf "%s" "$OUT" | grep -q claude-heavy'
+RP_L=$(part claude-light "repo part"); RP_H=$(part claude-heavy "repo part")
+YS_L=$(part claude-light "your setup"); YS_H=$(part claude-heavy "your setup")
+check "same repo part for both installations ($RP_L / $RP_H)" '[ -n "$RP_L" ] && [ "$RP_L" = "$RP_H" ]'
+check "different machine parts ($YS_L / $YS_H)" '[ -n "$YS_L" ] && [ -n "$YS_H" ] && [ "$YS_L" != "$YS_H" ]'
+check "scan in the repository prints a repo budget line" '(cd "$RB" && "$BIN" scan | grep -q "^repo budget: ")'
+check "scan --json lists the over-budget repository for the tray" '"$BIN" scan --json | python3 -c "import json,sys; r=json.load(sys.stdin); assert len(r[\"repo_budgets\"])==2, r[\"repo_budgets\"]; assert r[\"repo_budgets\"][0][\"repo\"].endswith(\"/rb\")"'
+hook() { printf '{"cwd":"%s","transcript_path":"%s"}' "$RB" "$HOME/.claude-$1/projects/$ENC/rb.jsonl" | "$BIN" notice --hook; }
+check "session-start hook warns for the heavier installation" 'hook heavy | grep -q "Sessions in this repo start at"'
+check "the hook still exits 0" 'hook heavy >/dev/null'
+printf '[budget]\nmax_start_tokens = 5000\n' > "$RB/.agent-gc.toml"
+check "a lighter installation under a raised budget prints nothing" '[ -z "$(hook light)" ]'
+check "the heavier one is still over the raised budget" 'hook heavy | grep -q "budget 5k"'
+check "bad hook input prints nothing and exits 0" 'OUTB=$(echo "not json" | "$BIN" notice --hook); [ $? -eq 0 ] && [ -z "$OUTB" ]'
+export HOME=$HOME_BAK AGENT_GC_DATA_DIR=$DATA_BAK
+C=$HOME/.claude
+
 echo "== TUI in a terminal"
+# Both consents given (no daemon runs on this data dir any more): the TUI
+# would otherwise first ask for the switch-off consent and take the keys
+# meant for the auto-mode prompt.
+python3 - "$AGENT_GC_DATA_DIR/settings.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+try: s = json.load(open(p))
+except Exception: s = {}
+s.update({"auto_clean_confirmed": True, "auto_switch_off_confirmed": True})
+json.dump(s, open(p, "w"))
+PY
 python3 - "$BIN" > "$ROOT/tui.txt" 2>&1 <<'PY'
 import os, pty, sys, time, select
 pid, fd = pty.fork()

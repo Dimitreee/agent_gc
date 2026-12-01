@@ -635,6 +635,7 @@ mod tests {
             toggleable,
             flags: vec![],
             last_used: None,
+            scope: Default::default(),
         }
     }
 
@@ -678,6 +679,7 @@ mod tests {
             auto_switch_off_confirmed: confirmed,
             clean_errors: vec![],
             restorable: vec![],
+            repo_budgets: vec![],
         }
     }
 
@@ -997,6 +999,7 @@ mod tests {
             auto_switch_off_confirmed: false,
             clean_errors: vec![],
             restorable: vec![],
+            repo_budgets: vec![],
         });
         assert!(s.sources().is_empty());
         assert_eq!(s.on_key(key(KeyCode::Char(' '))), Action::None);

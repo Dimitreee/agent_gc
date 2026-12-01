@@ -288,6 +288,15 @@ impl Store {
             .filter(|e| e.expires > Utc::now())
             .map(|e| e.value.clone())
     }
+    /// Every live entry whose key starts with `prefix`, from one read.
+    pub fn cache_prefixed(&self, prefix: &str) -> Vec<(String, Value)> {
+        let all: BTreeMap<String, CacheEntry> = self.read("cache.json");
+        let now = Utc::now();
+        all.into_iter()
+            .filter(|(k, e)| k.starts_with(prefix) && e.expires > now)
+            .map(|(k, e)| (k, e.value))
+            .collect()
+    }
     pub fn cache_put(&self, key: &str, value: Value, ttl: Duration) -> Result<()> {
         let mut all: BTreeMap<String, CacheEntry> = self.read("cache.json");
         let now = Utc::now();

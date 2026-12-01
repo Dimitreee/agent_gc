@@ -25,7 +25,8 @@ export interface GarbageItem { kind: string; id: string; label: string; bytes: n
 export interface CleanedSummary { bytes: number; processes: number; worktrees: number; errors: string[]; quarantined: number; held: number; sources?: number; tokens?: number }
 export interface SourceRef { install: string; id: string; tokens: number }
 export interface GraveyardEntry { id: string; kind: string; original: string; label: string; bytes: number; at: string; expires: string; source?: SourceRef | null }
-export interface Report { installs: InstallReport[]; garbage: GarbageItem[]; cleaned_today: CleanedSummary; auto_clean_confirmed: boolean; auto_switch_off_confirmed?: boolean; clean_errors: string[]; restorable: GraveyardEntry[] }
+export interface RepoBudgetLine { repo: string; install: string; line: string }
+export interface Report { installs: InstallReport[]; garbage: GarbageItem[]; cleaned_today: CleanedSummary; auto_clean_confirmed: boolean; auto_switch_off_confirmed?: boolean; clean_errors: string[]; restorable: GraveyardEntry[]; repo_budgets?: RepoBudgetLine[] }
 export interface JournalEntry { at: string; action: string; target: string; bytes: number }
 
 export const api = {

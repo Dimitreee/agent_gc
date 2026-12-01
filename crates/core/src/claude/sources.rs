@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::measure::{self, HookOutput};
-use crate::mcp_probe::{probe_config, Probe};
+use crate::mcp_probe::{Probe, Probing};
 use crate::model::{Flag, Installation, Source, SourceKind};
 use crate::store::Store;
 
@@ -40,7 +40,26 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
 /// The sources, and whether every transcript could be read: when not, a
 /// source's `last_used` may be missing usage that happened.
 pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool) {
+    sources_with(inst, store, Depth::Full)
+}
+
+/// How much [`sources_with`] may do to size the sources.
+#[derive(Clone, Copy, Debug)]
+pub enum Depth<'a> {
+    /// Everything: MCP servers not probed yet are started, every transcript
+    /// is read for last use, and the estimates are calibrated against the
+    /// installation's measured start cost (adding "system & other").
+    Full,
+    /// For the session-start hook: cached MCP probe results only (an unknown
+    /// server counts 0), hook output from `recent` only, no last use (no
+    /// `Unused` flags, `complete` is false) and no calibration.
+    Cheap { recent: &'a [PathBuf] },
+}
+
+/// The sources, sized as `depth` allows; see [`sources_checked`].
+pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<Source>, bool) {
     let cfg = &inst.config_dir;
+    let full = matches!(depth, Depth::Full);
     let settings = read_json(&cfg.join("settings.json"));
     let enabled_map = settings["enabledPlugins"]
         .as_object()
@@ -51,11 +70,22 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
         .cloned()
         .unwrap_or_default();
     let plugins = installed_plugins(cfg, &enabled_map);
-    let recent = recent_sessions(cfg);
-    let Usage {
-        used,
-        complete: usage_complete,
-    } = last_used(cfg, store);
+    let (
+        recent,
+        Usage {
+            used,
+            complete: usage_complete,
+        },
+    ) = match depth {
+        Depth::Full => (recent_sessions(cfg), last_used(cfg, store)),
+        Depth::Cheap { recent } => (
+            newest_sessions(recent.to_vec()),
+            Usage {
+                used: HashMap::new(),
+                complete: false,
+            },
+        ),
+    };
     let n_sessions = recent.len().max(1) as u32;
     let all_runs: HashSet<String> = recent
         .iter()
@@ -122,7 +152,12 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
             .into_iter()
             .flat_map(|(_, servers)| servers.into_iter().map(|(_, c)| c)),
     );
-    crate::mcp_probe::probe_many(&all_mcp, store);
+    let probing = if full {
+        Probing::Start(store)
+    } else {
+        Probing::cached(store)
+    };
+    probing.prepare(&all_mcp);
 
     let mut list = Vec::new();
     for p in &plugins {
@@ -141,7 +176,7 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
             estimate_tokens_n(plugin_chars.get(&p.key).copied().unwrap_or(0)) / n_sessions;
         if p.enabled {
             for server in &p.mcp {
-                if let Probe::Tools { schema_chars, .. } = probe_config(server, store) {
+                if let Some(Probe::Tools { schema_chars, .. }) = probing.get(server) {
                     tokens += estimate_tokens_n(schema_chars);
                 }
             }
@@ -180,7 +215,14 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
                         .flatten()
                         .copied(),
                 );
-                list.push(skill_source(format!("skill:{key}"), key, s.chars, on, at));
+                list.push(skill_source(
+                    format!("skill:{key}"),
+                    key,
+                    s.chars,
+                    on,
+                    at,
+                    full,
+                ));
             }
         }
     }
@@ -193,27 +235,29 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
             s.chars,
             on,
             at,
+            full,
         ));
     }
 
     for (scope, servers) in mcp_scopes(&user_json) {
         for (name, config) in servers {
             let mut flags = Vec::new();
-            let tokens = match probe_config(&config, store) {
-                Probe::Tools { schema_chars, .. } => estimate_tokens_n(schema_chars),
-                Probe::Failed(_) => {
+            let tokens = match probing.get(&config) {
+                Some(Probe::Tools { schema_chars, .. }) => estimate_tokens_n(schema_chars),
+                Some(Probe::Failed(_)) => {
                     flags.push(Flag::NotConnecting);
                     0
                 }
-                Probe::Remote => {
+                Some(Probe::Remote) => {
                     flags.push(Flag::Remote);
                     0
                 }
+                None => 0,
             };
             let at = used
                 .get(&format!("mcp__{}", tool_name_part(&name)))
                 .copied();
-            if at.is_none() {
+            if full && at.is_none() {
                 flags.push(Flag::Unused { days: UNUSED_DAYS });
             }
             let mut server = source(
@@ -299,7 +343,9 @@ pub fn sources_checked(inst: &Installation, store: &Store) -> (Vec<Source>, bool
     let mut seen = HashSet::new();
     list.retain(|s| seen.insert(s.id.clone()));
 
-    calibrate(&mut list, headline_for(inst));
+    if full {
+        calibrate(&mut list, headline_for(inst));
+    }
     list.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
     (list, usage_complete)
 }
@@ -395,6 +441,7 @@ pub(crate) fn source(
         toggleable,
         flags,
         last_used: None,
+        scope: crate::model::Scope::Machine,
     }
 }
 
@@ -408,8 +455,9 @@ fn skill_source(
     chars: usize,
     on: bool,
     last_used: Option<SystemTime>,
+    usage_known: bool,
 ) -> Source {
-    let flags = if last_used.is_none() {
+    let flags = if usage_known && last_used.is_none() {
         vec![Flag::Unused { days: UNUSED_DAYS }]
     } else {
         vec![]
@@ -513,7 +561,7 @@ fn user_skills(cfg: &Path) -> Vec<SkillInfo> {
 }
 
 /// Skills (`<name>/SKILL.md`) under `dir`, searching `depth` levels down.
-fn skills_in(dir: &Path, depth: usize) -> Vec<SkillInfo> {
+pub(crate) fn skills_in(dir: &Path, depth: usize) -> Vec<SkillInfo> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return out;
@@ -633,7 +681,7 @@ pub(crate) fn mcp_scopes(user_json: &Value) -> Vec<(String, Vec<(String, Value)>
     out
 }
 
-fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>) -> usize {
+pub(crate) fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>) -> usize {
     if depth > 5 || !seen.insert(path.to_path_buf()) {
         return 0;
     }
@@ -666,7 +714,12 @@ struct RecentSession {
 }
 
 fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
-    let mut files: Vec<(SystemTime, PathBuf)> = measure::transcripts(cfg)
+    newest_sessions(measure::transcripts(cfg))
+}
+
+/// The newest RECENT_SESSIONS of these transcripts, read.
+fn newest_sessions(paths: Vec<PathBuf>) -> Vec<RecentSession> {
+    let mut files: Vec<(SystemTime, PathBuf)> = paths
         .into_iter()
         .filter_map(|p| Some((fs::metadata(&p).ok()?.modified().ok()?, p)))
         .collect();
@@ -829,6 +882,31 @@ pub(crate) mod fixture {
             ),
         )
         .unwrap();
+    }
+
+    /// An executable stdio MCP server at `dir/srv.sh` that reports `tools`
+    /// (a JSON array) and, when started, touches `marker`.
+    pub fn write_server(dir: &Path, tools: &str, marker: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("srv.sh");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+touch '{marker}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"srv","version":"1"}}}}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":%s}}}}\n' "$id" '{tools}' ;;
+  esac
+done
+"#,
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     pub fn fixture_path(name: &str) -> String {
