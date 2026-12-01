@@ -956,7 +956,7 @@ mod tests {
     }
 
     fn write_limits(data: &Path, inst_id: &str, used: f64, at: DateTime<Utc>, resets_at: i64) {
-        use super::super::limits::{write_snapshot, Window};
+        use super::super::limits::Window;
         let s = Snapshot {
             at,
             five_hour: Some(Window {
@@ -965,7 +965,10 @@ mod tests {
             }),
             seven_day: None,
         };
-        write_snapshot(&snapshot_path(data, inst_id), &s, at).unwrap();
+        // Raw: tests need old `at` and already-reset windows on disk.
+        let p = snapshot_path(data, inst_id);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, serde_json::to_vec(&s).unwrap()).unwrap();
     }
 
     fn pinfo(pid: u32) -> ProcInfo {

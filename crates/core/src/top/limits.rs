@@ -337,10 +337,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = snapshot_path(d.path(), "claude:~/.claude");
         let t0 = at("2026-12-01T10:00:00Z");
+        const R: i64 = 4_000_000_000;
         let s = Snapshot {
             at: t0,
-            five_hour: Some(win(10.0, 100)),
-            seven_day: Some(win(5.0, 200)),
+            five_hour: Some(win(10.0, R)),
+            seven_day: Some(win(5.0, R + 100)),
         };
         assert!(write_snapshot(&p, &s, t0).unwrap());
         assert_eq!(read_snapshot(&p), Some(s.clone()));
@@ -354,7 +355,7 @@ mod tests {
         assert_eq!(fs::read(&p).unwrap(), before);
         let s3 = Snapshot {
             at: t1,
-            five_hour: Some(win(11.0, 100)),
+            five_hour: Some(win(11.0, R)),
             seven_day: s.seven_day.clone(),
         };
         assert!(write_snapshot(&p, &s3, t1).unwrap());
