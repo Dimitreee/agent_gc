@@ -202,6 +202,16 @@ impl Engine {
                     .filter(|s| s.scope == Scope::Machine && s.enabled && s.id != "other")
                     .collect();
                 machine.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
+                let heaviest_machine = machine
+                    .into_iter()
+                    .take(3)
+                    .map(|s| {
+                        (
+                            budget::machine_source_label(&s.name, &inst.config_dir, &self.home),
+                            s.tokens,
+                        )
+                    })
+                    .collect();
                 RepoInstallBudget {
                     install_id: inst.id,
                     label: inst.label,
@@ -209,11 +219,7 @@ impl Engine {
                     measured,
                     repo_part,
                     machine_part: measured.map(|m| m.saturating_sub(repo_part)),
-                    heaviest_machine: machine
-                        .into_iter()
-                        .take(3)
-                        .map(|s| (s.name, s.tokens))
-                        .collect(),
+                    heaviest_machine,
                     over: matches!((measured, limit), (Some(m), Some(l)) if m > l),
                 }
             })
@@ -702,7 +708,11 @@ mod tests {
             .heaviest_machine
             .iter()
             .all(|(n, _)| n != "system & other"));
-        assert!(b.heaviest_machine.iter().any(|(n, _)| n == "CLAUDE.md"));
+        assert!(b
+            .heaviest_machine
+            .iter()
+            .any(|(n, _)| n == "~/.claude-b/CLAUDE.md"));
+        assert!(b.heaviest_machine.iter().all(|(n, _)| n != "CLAUDE.md"));
     }
 
     #[test]

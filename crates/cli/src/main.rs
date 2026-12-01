@@ -467,23 +467,6 @@ fn repo_source_label(s: &agent_gc_core::Source) -> String {
     }
 }
 
-/// A machine source named so it cannot be mistaken for a repository one: the
-/// installation's own `CLAUDE.md` carries its config directory.
-fn machine_source_label(name: &str, config_dir: &std::path::Path, home: Option<&str>) -> String {
-    if name != "CLAUDE.md" {
-        return name.to_string();
-    }
-    let dir = config_dir.display().to_string();
-    let dir = match home {
-        Some(h) if !h.is_empty() => match dir.strip_prefix(h) {
-            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-            _ => dir,
-        },
-        _ => dir,
-    };
-    format!("{dir}/CLAUDE.md")
-}
-
 /// `agent-gc budget repo [path]`: the full breakdown, with or without a file.
 fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
     use agent_gc_core::budget::{budget_line, BudgetFile};
@@ -491,7 +474,6 @@ fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
         println!("not inside a git repository");
         return;
     };
-    let home = std::env::var("HOME").ok();
     println!("{}", rb.repo.display());
     let limit = match &rb.budget {
         BudgetFile::Budget(n) => {
@@ -526,11 +508,7 @@ fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
                     println!("  your setup: {}", fmt_tokens(y));
                 }
                 for (name, t) in &i.heaviest_machine {
-                    println!(
-                        "    {}  {}",
-                        fmt_tokens(*t),
-                        machine_source_label(name, &i.config_dir, home.as_deref())
-                    );
+                    println!("    {}  {name}", fmt_tokens(*t));
                 }
             }
         }
@@ -708,15 +686,5 @@ mod breakdown_tests {
         assert_eq!(fmt_tokens(52_300), "52k tokens");
         assert_eq!(thousands(40_000), "40,000");
         assert_eq!(thousands(500), "500");
-    }
-
-    #[test]
-    fn machine_claude_md_is_named_by_its_config_dir() {
-        let d = std::path::Path::new("/home/u/.claude-work");
-        assert_eq!(
-            machine_source_label("CLAUDE.md", d, Some("/home/u")),
-            "~/.claude-work/CLAUDE.md"
-        );
-        assert_eq!(machine_source_label("meshy", d, Some("/home/u")), "meshy");
     }
 }

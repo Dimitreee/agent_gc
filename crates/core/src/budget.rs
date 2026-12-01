@@ -73,6 +73,18 @@ pub fn read_budget(repo: &Path) -> BudgetFile {
     }
 }
 
+/// A machine source named so it cannot be mistaken for a repository one: the
+/// installation's own `CLAUDE.md` carries its config directory (`~` for home).
+pub fn machine_source_label(name: &str, config_dir: &Path, home: &Path) -> String {
+    if name != "CLAUDE.md" {
+        return name.to_string();
+    }
+    match config_dir.strip_prefix(home) {
+        Ok(rest) => format!("~/{}/CLAUDE.md", rest.display()),
+        Err(_) => format!("{}/CLAUDE.md", config_dir.display()),
+    }
+}
+
 fn k(tokens: u32) -> u32 {
     ((tokens as u64 + 500) / 1000) as u32
 }
@@ -156,6 +168,21 @@ mod tests {
             heaviest_machine: heavy,
             over: true,
         }
+    }
+
+    #[test]
+    fn machine_labels_name_the_installations_claude_md() {
+        let home = Path::new("/home/u");
+        let dir = Path::new("/home/u/.claude-work");
+        assert_eq!(
+            machine_source_label("CLAUDE.md", dir, home),
+            "~/.claude-work/CLAUDE.md"
+        );
+        assert_eq!(machine_source_label("meshy", dir, home), "meshy");
+        assert_eq!(
+            machine_source_label("CLAUDE.md", Path::new("/x/cfg"), home),
+            "/x/cfg/CLAUDE.md"
+        );
     }
 
     #[test]
