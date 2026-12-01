@@ -1,1 +1,202 @@
-pub struct Store;
+//! Agent GC's own data: settings, stashed (disabled) config entries, the
+//! action journal, the process registry and a small TTL cache.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::Result;
+use chrono::{DateTime, Utc};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config_edit::write_atomic;
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Settings {
+    #[serde(default)]
+    pub auto_clean_confirmed: bool,
+    #[serde(default)]
+    pub language: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct JournalEntry {
+    pub at: DateTime<Utc>,
+    pub action: String,
+    pub target: String,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct ProcessRegistry {
+    pub children: HashMap<u32, ProcessRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ProcessRecord {
+    pub cmdline: String,
+    pub start_time: u64,
+    pub parent_agent_pid: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CacheEntry {
+    expires: DateTime<Utc>,
+    value: Value,
+}
+
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Store> {
+        fs::create_dir_all(&root)?;
+        let store = Store { root };
+        // Move aside a corrupt stash so its entries can be recovered by hand.
+        let stash = store.root.join("stash.json");
+        if let Ok(bytes) = fs::read(&stash) {
+            if serde_json::from_slice::<BTreeMap<String, Value>>(&bytes).is_err() {
+                fs::rename(&stash, store.root.join("stash.json.corrupt"))?;
+            }
+        }
+        Ok(store)
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+    fn read<T: DeserializeOwned + Default>(&self, name: &str) -> T {
+        fs::read(self.root.join(name))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+        write_atomic(&self.root.join(name), &serde_json::to_vec_pretty(value)?)
+    }
+    pub fn settings(&self) -> Settings {
+        self.read("settings.json")
+    }
+    pub fn save_settings(&self, s: &Settings) -> Result<()> {
+        self.write("settings.json", s)
+    }
+    fn stash(&self) -> BTreeMap<String, Value> {
+        self.read("stash.json")
+    }
+    pub fn stash_put(&self, key: &str, value: Value) -> Result<()> {
+        let mut all = self.stash();
+        all.insert(key.to_string(), value);
+        self.write("stash.json", &all)
+    }
+    pub fn stash_take(&self, key: &str) -> Result<Option<Value>> {
+        let mut all = self.stash();
+        let taken = all.remove(key);
+        if taken.is_some() {
+            self.write("stash.json", &all)?;
+        }
+        Ok(taken)
+    }
+    pub fn stash_keys(&self, prefix: &str) -> Vec<String> {
+        self.stash().into_keys().filter(|k| k.starts_with(prefix)).collect()
+    }
+    pub fn journal(&self, e: &JournalEntry) -> Result<()> {
+        let mut f = fs::OpenOptions::new().create(true).append(true).open(self.root.join("journal.jsonl"))?;
+        writeln!(f, "{}", serde_json::to_string(e)?)?;
+        Ok(())
+    }
+    pub fn journal_since(&self, t: DateTime<Utc>) -> Vec<JournalEntry> {
+        let Ok(f) = fs::File::open(self.root.join("journal.jsonl")) else { return vec![] };
+        BufReader::new(f)
+            .lines()
+            .map_while(|l| l.ok())
+            .filter_map(|l| serde_json::from_str::<JournalEntry>(&l).ok())
+            .filter(|e| e.at >= t)
+            .collect()
+    }
+    pub fn registry(&self) -> ProcessRegistry {
+        self.read("registry.json")
+    }
+    pub fn save_registry(&self, r: &ProcessRegistry) -> Result<()> {
+        self.write("registry.json", r)
+    }
+    pub fn cache_get(&self, key: &str) -> Option<Value> {
+        let all: BTreeMap<String, CacheEntry> = self.read("cache.json");
+        all.get(key).filter(|e| e.expires > Utc::now()).map(|e| e.value.clone())
+    }
+    pub fn cache_put(&self, key: &str, value: Value, ttl: Duration) -> Result<()> {
+        let mut all: BTreeMap<String, CacheEntry> = self.read("cache.json");
+        let now = Utc::now();
+        all.retain(|_, e| e.expires > now);
+        let expires = now + chrono::Duration::from_std(ttl)?;
+        all.insert(key.to_string(), CacheEntry { expires, value });
+        self.write("cache.json", &all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(d.path().join("agent-gc")).unwrap();
+        (d, s)
+    }
+
+    #[test]
+    fn stash_round_trip() {
+        let (_d, s) = store();
+        s.stash_put("claude:~/.claude|mcp|global|meshy", json!({"command": "npx", "args": ["meshy"]})).unwrap();
+        assert_eq!(s.stash_keys("claude:~/.claude|mcp"), ["claude:~/.claude|mcp|global|meshy"]);
+        assert_eq!(
+            s.stash_take("claude:~/.claude|mcp|global|meshy").unwrap(),
+            Some(json!({"command": "npx", "args": ["meshy"]}))
+        );
+        assert_eq!(s.stash_take("claude:~/.claude|mcp|global|meshy").unwrap(), None);
+    }
+
+    #[test]
+    fn journal_since_filters_by_time() {
+        let (_d, s) = store();
+        let old = JournalEntry { at: Utc::now() - chrono::Duration::days(2), action: "trash".into(), target: "a".into(), bytes: 1 };
+        let new = JournalEntry { at: Utc::now(), action: "trash".into(), target: "b".into(), bytes: 2 };
+        s.journal(&old).unwrap();
+        s.journal(&new).unwrap();
+        assert_eq!(s.journal_since(Utc::now() - chrono::Duration::days(1)), vec![new]);
+    }
+
+    #[test]
+    fn settings_default_auto_clean_is_false() {
+        let (_d, s) = store();
+        assert!(!s.settings().auto_clean_confirmed);
+        s.save_settings(&Settings { auto_clean_confirmed: true, language: None }).unwrap();
+        assert!(s.settings().auto_clean_confirmed);
+    }
+
+    #[test]
+    fn survives_corrupt_stash_file() {
+        let (_d, s) = store();
+        fs::write(s.root().join("stash.json"), "{oops").unwrap();
+        let s = Store::open(s.root().to_path_buf()).unwrap();
+        assert!(s.stash_keys("").is_empty());
+        assert!(s.root().join("stash.json.corrupt").exists());
+        s.stash_put("k", json!(1)).unwrap();
+        assert_eq!(s.stash_take("k").unwrap(), Some(json!(1)));
+    }
+
+    #[test]
+    fn cache_expires() {
+        let (_d, s) = store();
+        s.cache_put("a", json!(1), Duration::from_secs(60)).unwrap();
+        s.cache_put("b", json!(2), Duration::from_secs(0)).unwrap();
+        assert_eq!(s.cache_get("a"), Some(json!(1)));
+        assert_eq!(s.cache_get("b"), None);
+    }
+}
