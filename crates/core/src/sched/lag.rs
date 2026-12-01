@@ -100,8 +100,10 @@ fn same_command(journal: &[Record], next: &Call, s: &SchedSettings) -> Option<(S
 
 fn ping_pong(journal: &[Record], next: &Call, s: &SchedSettings) -> Option<(Status, String)> {
     let start = journal.len().saturating_sub(PING_PONG_WINDOW);
+    // A failed edit changed nothing, so it can neither undo nor be undone.
     let edits: Vec<&EditRec> = journal[start..]
         .iter()
+        .filter(|r| !r.err)
         .filter_map(|r| r.edit.as_ref())
         .collect();
     let reverts = |i: usize, e: &EditRec| {
@@ -329,6 +331,23 @@ mod tests {
         let mut j4 = j.clone();
         j4.push(edit("/a/f.rs", "block3", ""));
         assert_eq!(detect(&j4, &edit_call("/a/f.rs", "block4", ""), &s), None);
+    }
+
+    #[test]
+    fn failed_edits_are_not_reverts() {
+        let s = SchedSettings::default();
+        let failed = |file: &str, old: &str, new: &str| Record {
+            err: true,
+            err_fp: Some(3),
+            ..edit(file, old, new)
+        };
+        // Edit fails, the agent retries the inverse/same edits: no revert.
+        let j = vec![
+            failed("/a/f.rs", "x", "y"),
+            edit("/a/f.rs", "y", "x"),
+            failed("/a/f.rs", "x", "y"),
+        ];
+        assert_eq!(detect(&j, &edit_call("/a/f.rs", "y", "x"), &s), None);
     }
 
     #[test]

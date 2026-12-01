@@ -82,6 +82,7 @@
 Добавляем:
 - `hooks.PreToolUse` → `<exe> sched --hook pre` (matcher `*`);
 - `hooks.PostToolUse` → `<exe> sched --hook post` (matcher `*`);
+- `hooks.PostToolUseFailure` → `<exe> sched --hook post` (matcher `*`): неудачные вызовы, в том числе Bash с ненулевым кодом выхода, приходят только сюда (см. «Проверено»);
 - `statusLine` → `{"type":"command","command":"<exe> sched --statusline"}`. Прежнее значение `statusLine` (целиком, как было, или его отсутствие) сохраняется в store agent-gc по установке; `off` возвращает его байт в байт. Если пользователь поменял `statusLine` после `on`, `off` его не трогает.
 
 Общий код правки хуков выносим из `notice.rs` в одно место (`crates/core/src/claude/hooks_install.rs` или рядом с `config_edit.rs`) — им пользуются `notify`, `sched` и будущий `budget hook`. Решение по месту — за исполнителем.
@@ -103,7 +104,7 @@
 - `ts`, `tool_name`;
 - `cmd_fp` — отпечаток вызова: хэш нормализованного `tool_input` (для Bash — команда без хвостовых пробелов; для остальных — канонический JSON);
 - `res_fp` — хэш нормализованного `tool_response` (для правила same command);
-- `err` — признак ошибки и `err_fp` — хэш нормализованного текста ошибки (цифры, пути к временным файлам и шестнадцатеричные id заменены заглушками) из `tool_response`;
+- `err` — признак ошибки и `err_fp` — хэш нормализованного текста ошибки (цифры, пути к временным файлам и шестнадцатеричные id заменены заглушками). Для `PostToolUseFailure` `err` всегда истинно, а `err_fp` и `res_fp` — хэш нормализованного поля `error`; вызов, прерванный пользователем (`is_interrupt: true`), в журнал не пишется. Для `PostToolUse` признак ошибки берётся из `tool_response` (`is_error`, `interrupted`), терпимо к форме;
 - для правок (`Edit`, `MultiEdit`, `Write`): `file`, `old_fp`, `new_fp` — хэши заменяемого и нового фрагмента.
 
 Журнал обрезается до последних 50 записей на агента. Папки сессий, чей процесс завершился больше суток назад, удаляет обычная уборка agent-gc.
@@ -213,6 +214,7 @@ SESSION              CTX    STATUS
 - **`permission_mode` присутствует** во входе `PreToolUse`, `PostToolUse` и `UserPromptSubmit`. Точные строки: `default`, `acceptEdits`, `bypassPermissions`, `auto`.
 - Общие поля: `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`, `effort{level}`, `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id`; у `PostToolUse` ещё `tool_response`, `duration_ms`.
 - Для субагентов дополнительно `agent_id`, `agent_type`.
+- **Неудачный вызов приходит отдельным событием `PostToolUseFailure`, а не `PostToolUse`** (зонд: хук на `PostToolUseFailure`, неудачный вызов инструмента в `claude -p --model haiku` из пустой папки). Поля входа: `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`, `effort`, `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id`, `error` (строка), `is_interrupt` (bool), `duration_ms`; `tool_response` нет. В документации схемы также `error_type`, `is_timeout` и `agent_id` (в субагенте) — в зонде их не было (вызов `Read`, не таймаут). Bash-вариант зонда (`ls` несуществующей папки) в `-p` упёрся в запрос разрешения и не выполнился, поэтому поля сняты на неудачном `Read`; ненулевой код Bash по документации Claude Code — то же событие.
 
 Пороги и скорость (Task 10; `cargo run --release --example sched_calibrate`, 14 дней, две установки Claude, 56 проектов, только числа):
 

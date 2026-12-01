@@ -82,23 +82,37 @@ pub(crate) fn edit_rec(tool: &str, input: &Value) -> Option<EditRec> {
     })
 }
 
-/// The journal line for a PostToolUse hook input; `None` without `tool_name`.
+/// The journal line for a `PostToolUse` or `PostToolUseFailure` hook input;
+/// `None` without `tool_name` or when the user interrupted the call.
+///
+/// Claude Code (verified on 2.1.326) delivers a failed call, including a
+/// non-zero Bash exit, as `PostToolUseFailure` with an `error` string and no
+/// `tool_response`.
 pub fn record_from_post(input: &Value, now: DateTime<Utc>) -> Option<Record> {
     let tool = input.get("tool_name")?.as_str()?;
     let tool_input = input.get("tool_input").unwrap_or(&Value::Null);
-    let resp = input.get("tool_response").unwrap_or(&Value::Null);
-    let err = is_failure(resp);
-    let res_text = stringify(resp);
-    let err_fp = err.then(|| {
-        let stderr = str_field(resp, "stderr");
-        let text = if stderr.is_empty() { &res_text } else { stderr };
-        fp(&norm_text(text))
-    });
+    let (err, res_fp, err_fp) = if str_field(input, "hook_event_name") == "PostToolUseFailure" {
+        if input.get("is_interrupt").and_then(Value::as_bool) == Some(true) {
+            return None; // the user's interrupt, not the agent's error
+        }
+        let e = fp(&norm_text(str_field(input, "error")));
+        (true, e, Some(e))
+    } else {
+        let resp = input.get("tool_response").unwrap_or(&Value::Null);
+        let err = is_failure(resp);
+        let res_text = stringify(resp);
+        let err_fp = err.then(|| {
+            let stderr = str_field(resp, "stderr");
+            let text = if stderr.is_empty() { &res_text } else { stderr };
+            fp(&norm_text(text))
+        });
+        (err, fp(&norm_text(&res_text)), err_fp)
+    };
     Some(Record {
         ts: now,
         tool: tool.to_string(),
         cmd_fp: fp(&norm_cmd(tool, tool_input)),
-        res_fp: fp(&norm_text(&res_text)),
+        res_fp,
         err,
         err_fp,
         edit: edit_rec(tool, tool_input),
@@ -195,21 +209,42 @@ mod tests {
         }
     }
 
+    /// A failed call as Claude Code 2.1.326 delivers it: its own event, an
+    /// `error` string, no `tool_response`.
+    fn failure(cmd: &str, error: &str, interrupt: bool) -> Value {
+        json!({"session_id":"s","transcript_path":"/t","cwd":"/","permission_mode":"default",
+            "hook_event_name":"PostToolUseFailure","tool_name":"Bash",
+            "tool_input":{"command":cmd},"tool_use_id":"toolu_1",
+            "error":error,"is_interrupt":interrupt})
+    }
+
     #[test]
-    fn bash_nonzero_exit_is_error() {
-        let input = json!({"tool_name":"Bash","tool_input":{"command":"false"},
-            "tool_response":{"stdout":"","stderr":"boom 42","exit_code":1}});
-        let r = record_from_post(&input, Utc::now()).unwrap();
+    fn post_tool_use_failure_is_error() {
+        let r =
+            record_from_post(&failure("false", "Exit code 1\nboom 42", false), Utc::now()).unwrap();
         assert!(r.err);
-        assert_eq!(r.err_fp, Some(fp(&norm_text("boom 42"))));
+        let e = fp(&norm_text("Exit code 1\nboom 42"));
+        assert_eq!((r.err_fp, r.res_fp), (Some(e), e));
         assert_eq!(r.cmd_fp, fp(&norm_cmd("Bash", &json!({"command":"false"}))));
-        let ok = json!({"tool_name":"Bash","tool_input":{"command":"true"},
-            "tool_response":{"stdout":"hi","stderr":"","interrupted":false}});
+        // Same error text, different command: same error fingerprint.
+        let r2 =
+            record_from_post(&failure("other", "Exit code 1\nboom 42", false), Utc::now()).unwrap();
+        assert_eq!(r2.err_fp, r.err_fp);
+        // The user interrupted: not the agent's error, not journalled.
+        assert!(record_from_post(&failure("sleep 9", "Interrupted", true), Utc::now()).is_none());
+    }
+
+    #[test]
+    fn post_tool_use_success_shapes() {
+        let ok = json!({"hook_event_name":"PostToolUse","tool_name":"Bash",
+            "tool_input":{"command":"true"},
+            "tool_response":{"stdout":"hi","stderr":"","interrupted":false,"isImage":false}});
         let r = record_from_post(&ok, Utc::now()).unwrap();
         assert!(!r.err && r.err_fp.is_none());
-        let intr = json!({"tool_name":"Bash","tool_input":{"command":"sleep 9"},
-            "tool_response":{"stdout":"","stderr":"","interrupted":true}});
-        assert!(record_from_post(&intr, Utc::now()).unwrap().err);
+        // Tolerant: an explicit is_error still counts.
+        let bad = json!({"hook_event_name":"PostToolUse","tool_name":"X",
+            "tool_input":{},"tool_response":{"is_error":true}});
+        assert!(record_from_post(&bad, Utc::now()).unwrap().err);
         assert!(record_from_post(&json!({}), Utc::now()).is_none());
         let unk =
             json!({"tool_name":"Read","tool_input":{"file_path":"/a"},"tool_response":"text"});

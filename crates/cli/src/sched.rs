@@ -243,9 +243,11 @@ use anyhow::Context as _;
 use serde_json::json;
 
 /// (event, matcher, hook args)
-const HOOKS: [(&str, Option<&str>, &str); 3] = [
+const HOOKS: [(&str, Option<&str>, &str); 4] = [
     ("PreToolUse", Some("*"), "sched --hook pre"),
     ("PostToolUse", Some("*"), "sched --hook post"),
+    // Failed calls (a non-zero Bash exit too) arrive only here.
+    ("PostToolUseFailure", Some("*"), "sched --hook post"),
     ("UserPromptSubmit", None, "sched --hook prompt"),
 ];
 
@@ -306,7 +308,7 @@ fn confirm(dirs: &[PathBuf], yes: bool) -> anyhow::Result<()> {
     }
     for d in dirs {
         println!(
-            "adds PreToolUse, PostToolUse, UserPromptSubmit hooks and wraps statusLine in {}",
+            "adds PreToolUse, PostToolUse, PostToolUseFailure, UserPromptSubmit hooks and wraps statusLine in {}",
             d.join("settings.json").display()
         );
     }

@@ -281,12 +281,23 @@ fn hook_input(transcript: &std::path::Path, event: &str, extra: serde_json::Valu
     v.to_string()
 }
 
+/// The `PostToolUseFailure` input for a failed Bash call (Claude Code
+/// 2.1.326 shape: `error`, no `tool_response`).
+fn failure_post(transcript: &std::path::Path, command: &str, error: &str) -> String {
+    hook_input(
+        transcript,
+        "PostToolUseFailure",
+        serde_json::json!({"tool_name":"Bash","tool_input":{"command":command},
+            "tool_use_id":"toolu_1","error":error,"is_interrupt":false}),
+    )
+}
+
+const BUILD_ERR: &str = "Exit code 101\nerror[E0425]: cannot find value `x`";
+
 /// Five identical failing `cargo build` calls, each as pre + post; the
 /// stdout of every pre, in order.
 fn failing_cycles(data: &std::path::Path, transcript: &std::path::Path) -> Vec<String> {
     let call = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"cargo build"}});
-    let mut post = call.clone();
-    post["tool_response"] = serde_json::json!({"stdout":"","stderr":"error[E0425]: cannot find value `x`","exit_code":101});
     let mut outs = Vec::new();
     for _ in 0..5 {
         let pre = hook(
@@ -299,12 +310,36 @@ fn failing_cycles(data: &std::path::Path, transcript: &std::path::Path) -> Vec<S
         let p = hook(
             data,
             "post",
-            &hook_input(transcript, "PostToolUse", post.clone()),
+            &failure_post(transcript, "cargo build", BUILD_ERR),
         );
         assert!(p.status.success());
         assert!(p.stdout.is_empty());
     }
     outs
+}
+
+#[test]
+fn four_failures_with_same_error_stop_the_next_call() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    for i in 0..4 {
+        let p = hook(
+            d.path(),
+            "post",
+            &failure_post(&t, &format!("make step{i}"), "Exit code 2\nno rule"),
+        );
+        assert!(p.status.success() && p.stdout.is_empty());
+    }
+    let next = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"make other"}});
+    let out = hook(d.path(), "pre", &hook_input(&t, "PreToolUse", next));
+    let s = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(s.trim()).expect(&s);
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("same error 4 times in a row"));
 }
 
 #[test]
@@ -439,7 +474,12 @@ fn sched_on_off_restores_settings_byte_for_byte() {
     assert!(String::from_utf8_lossy(&out.stdout).contains("restart"));
     let on: serde_json::Value =
         serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
-    for ev in ["PreToolUse", "PostToolUse", "UserPromptSubmit"] {
+    for ev in [
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "UserPromptSubmit",
+    ] {
         assert!(on["hooks"][ev].to_string().contains("sched --hook"), "{ev}");
     }
     assert!(on["statusLine"]["command"]
