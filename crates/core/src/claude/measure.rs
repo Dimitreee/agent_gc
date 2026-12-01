@@ -48,6 +48,23 @@ pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
     None
 }
 
+/// The part of a successful hook's output that reaches the model. JSON output
+/// is read by Claude Code itself (decisions, rewritten tool input); only its
+/// `additionalContext` is added to the conversation. Plain stdout is added only
+/// for SessionStart and UserPromptSubmit; for other events it is shown to the
+/// user at most.
+fn model_visible(event: &str, out: &str) -> Option<String> {
+    let trimmed = out.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            return v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .map(String::from);
+        }
+    }
+    matches!(event, "SessionStart" | "UserPromptSubmit").then(|| out.to_string())
+}
+
 /// Hook output recorded in a transcript (SessionStart context, prompt hooks, ...).
 pub fn hook_outputs(lines: impl BufRead) -> Vec<HookOutput> {
     lines
@@ -62,18 +79,24 @@ pub fn hook_outputs(lines: impl BufRead) -> Vec<HookOutput> {
             if kind != "hook_additional_context" && kind != "hook_success" {
                 return None;
             }
-            let text = a["content"]
+            let event = a["hookEvent"].as_str().unwrap_or_default();
+            let raw = a["content"]
                 .as_str()
                 .filter(|t| !t.is_empty())
                 .or_else(|| a["stdout"].as_str())?;
+            let text = if kind == "hook_additional_context" {
+                raw.to_string()
+            } else {
+                model_visible(event, raw)?
+            };
             if text.is_empty() {
                 return None;
             }
             Some(HookOutput {
-                event: a["hookEvent"].as_str().unwrap_or_default().to_string(),
+                event: event.to_string(),
                 name: a["hookName"].as_str().unwrap_or_default().to_string(),
                 command: a["command"].as_str().map(String::from),
-                text: text.to_string(),
+                text,
             })
         })
         .collect()
@@ -247,5 +270,47 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].event, "SessionStart");
         assert_eq!(out[0].text.chars().count(), 12684);
+    }
+
+    fn success(event: &str, stdout: &str) -> String {
+        serde_json::json!({
+            "type": "attachment",
+            "attachment": {
+                "type": "hook_success", "hookEvent": event, "hookName": event,
+                "command": "some hook", "content": "", "stdout": stdout,
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn pre_tool_use_decision_json_is_not_context() {
+        // rtk's command rewrite: Claude Code consumes it, the model never sees it.
+        let rtk = r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecisionReason":"RTK auto-rewrite","updatedInput":{"command":"rtk ls -la"}}}"#;
+        let out = hook_outputs(Cursor::new(success("PreToolUse", rtk)));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn plain_stdout_counts_only_for_events_that_add_it_to_context() {
+        let lines = [
+            success("PreToolUse", "checked"),
+            success("PostToolUse", "formatted"),
+            success("Stop", "bye"),
+            success("UserPromptSubmit", "today is Monday"),
+            success("SessionStart", "branch: main"),
+        ]
+        .join("\n");
+        let out = hook_outputs(Cursor::new(lines));
+        let texts: Vec<&str> = out.iter().map(|o| o.text.as_str()).collect();
+        assert_eq!(texts, ["today is Monday", "branch: main"]);
+    }
+
+    #[test]
+    fn json_output_counts_only_additional_context() {
+        let json = r#"{"decision":"approve","hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"lint: 2 warnings"}}"#;
+        let out = hook_outputs(Cursor::new(success("PostToolUse", json)));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].text, "lint: 2 warnings");
     }
 }
