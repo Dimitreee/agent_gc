@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use agent_gc_core::chrono::{DateTime, Utc};
+#[cfg(test)]
 use agent_gc_core::config_edit::edit_json;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::model::AgentKind;
@@ -11,116 +12,9 @@ use agent_gc_core::top::limits::{read_snapshot, snapshot_path};
 use anyhow::Context as _;
 use serde_json::{json, Value};
 
-/// POSIX single-quote escaping; plain strings stay readable.
-fn shell_quote(s: &str) -> String {
-    let plain = !s.is_empty()
-        && s.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '~' | '+' | '-')
-        });
-    if plain {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-}
-
-/// Split a command line the way a POSIX shell would (quotes and backslashes
-/// only; no expansion). None when a quote is left open.
-fn tokenize(cmd: &str) -> Option<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut started = false;
-    let mut chars = cmd.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            c if c.is_whitespace() => {
-                if started {
-                    out.push(std::mem::take(&mut cur));
-                    started = false;
-                }
-            }
-            '\'' => {
-                started = true;
-                loop {
-                    match chars.next()? {
-                        '\'' => break,
-                        c => cur.push(c),
-                    }
-                }
-            }
-            '"' => {
-                started = true;
-                loop {
-                    match chars.next()? {
-                        '"' => break,
-                        '\\' => match chars.next()? {
-                            c @ ('"' | '\\' | '$' | '`') => cur.push(c),
-                            c => {
-                                cur.push('\\');
-                                cur.push(c);
-                            }
-                        },
-                        c => cur.push(c),
-                    }
-                }
-            }
-            '\\' => {
-                started = true;
-                cur.push(chars.next()?);
-            }
-            c => {
-                started = true;
-                cur.push(c);
-            }
-        }
-    }
-    if started {
-        out.push(cur);
-    }
-    Some(out)
-}
-
-/// Is this status line command an agent-gc status line, for any install
-/// (whatever path the binary had)? Those are never wrapped. Only a command
-/// exactly as `limits on` writes it counts: anything appended to it (`; x`)
-/// makes it the user's.
-fn is_ours(command: &str) -> bool {
-    let Some(t) = tokenize(command) else {
-        return false;
-    };
-    let data_dir = match t.len() {
-        4 => None,
-        6 if t[4] == "--data-dir" => Some(Path::new(&t[5])),
-        _ => return false,
-    };
-    Path::new(&t[0])
-        .file_name()
-        .is_some_and(|n| n == "agent-gc")
-        && t[1] == "statusline"
-        && t[2] == "--install"
-        && command == command_for(Path::new(&t[0]), &t[3], data_dir)
-}
-
-/// `--data-dir` is added only when agent-gc runs with `AGENT_GC_DATA_DIR`,
-/// so the status line writes where this agent-gc reads.
-fn command_for(exe: &Path, install_id: &str, data_dir: Option<&Path>) -> String {
-    let mut c = format!(
-        "{} statusline --install {}",
-        shell_quote(&exe.display().to_string()),
-        shell_quote(install_id)
-    );
-    if let Some(d) = data_dir {
-        c.push_str(" --data-dir ");
-        c.push_str(&shell_quote(&d.display().to_string()));
-    }
-    c
-}
-
-fn value_is_ours(v: &Value) -> bool {
-    v.get("command")
-        .and_then(Value::as_str)
-        .is_some_and(is_ours)
-}
+use crate::status_line_owner::{self as owner, value_is_ours};
+#[cfg(test)]
+use crate::status_line_owner::{command_for, is_ours, tokenize, EditFn};
 
 fn status_line_is_ours(v: &Value) -> bool {
     v.get("statusLine").is_some_and(value_is_ours)
@@ -135,11 +29,10 @@ fn read_settings(path: &Path) -> anyhow::Result<Value> {
     }
 }
 
-type EditFn<'a> =
-    dyn Fn(&Path, &Path, &dyn Fn(&mut Value) -> anyhow::Result<()>) -> anyhow::Result<()> + 'a;
-
-/// Install (or remove) our status line in every Claude installation.
-/// Returns how many installations were changed.
+/// Install (`on`) or release our status line for `limits` in every Claude
+/// installation (see `status_line_owner`). Returns how many installations
+/// were changed.
+#[cfg(test)]
 pub fn set_limits(
     engine: &Engine,
     exe: &Path,
@@ -149,18 +42,7 @@ pub fn set_limits(
     set_limits_with(engine, exe, on, data_dir, &|p, b, f| edit_json(p, b, f))
 }
 
-/// Ordering, per install. Whether the current line is ours is decided from
-/// the value `edit_json` hands the closure (what is on disk at write time).
-///
-/// - `on`: the user's line is saved to agent-gc's settings inside the
-///   closure, before settings.json is written (and again on a retry, from
-///   that retry's value). A crash after the save leaves the user's line in
-///   both places, never in neither.
-/// - `off`: settings.json gets the user's line back first; the saved entry
-///   is dropped only after that write. A crash in between leaves a stale
-///   entry, which the next `on` overwrites from settings.json.
-/// - If writing settings.json fails, the saved entry is put back as it was;
-///   if that also fails, both errors are reported.
+#[cfg(test)]
 fn set_limits_with(
     engine: &Engine,
     exe: &Path,
@@ -168,83 +50,7 @@ fn set_limits_with(
     data_dir: Option<&Path>,
     edit: &EditFn,
 ) -> anyhow::Result<usize> {
-    use std::cell::RefCell;
-    let mut changed = 0;
-    for (_, inst) in engine.installs() {
-        if inst.agent != AgentKind::Claude {
-            continue;
-        }
-        let path = inst.config_dir.join("settings.json");
-        if !on && !path.exists() {
-            continue;
-        }
-        let command = command_for(exe, &inst.id, data_dir);
-        let base = engine.store.settings_strict()?;
-        let saved = base.wrapped_status_line.get(&inst.id).cloned();
-        let before = std::fs::read(&path).ok();
-        let save_entry = |entry: &Option<Value>| -> anyhow::Result<()> {
-            let mut s = engine.store.settings_strict()?;
-            match entry {
-                Some(w) => s.wrapped_status_line.insert(inst.id.clone(), w.clone()),
-                None => s.wrapped_status_line.remove(&inst.id),
-            };
-            engine.store.save_settings(&s)
-        };
-
-        // The saved entry as it is on disk now.
-        let on_disk: RefCell<Option<Value>> = RefCell::new(saved.clone());
-        let result = edit(&path, &engine.store.backups_dir(), &|v| {
-            let root = v
-                .as_object_mut()
-                .context("settings.json is not an object")?;
-            let cur = root.get("statusLine").cloned();
-            let ours = cur.as_ref().is_some_and(value_is_ours);
-            if on {
-                // The user's line (or none) when it is not ours; ours keeps
-                // the line saved earlier.
-                let wanted = if ours { saved.clone() } else { cur.clone() };
-                if *on_disk.borrow() != wanted {
-                    save_entry(&wanted)?;
-                    *on_disk.borrow_mut() = wanted.clone();
-                }
-                let mut line =
-                    json!({"type": "command", "command": command, "refreshInterval": 30});
-                if let Some(p) = wanted.as_ref().and_then(|w| w.get("padding")) {
-                    line["padding"] = p.clone();
-                }
-                if cur.as_ref() != Some(&line) {
-                    root.insert("statusLine".into(), line);
-                }
-            } else {
-                if ours {
-                    match &saved {
-                        Some(prev) => root.insert("statusLine".into(), prev.clone()),
-                        None => root.remove("statusLine"),
-                    };
-                }
-            }
-            Ok(())
-        });
-        if let Err(e) = result {
-            if *on_disk.borrow() != saved {
-                if let Err(e2) = save_entry(&saved) {
-                    return Err(e.context(format!(
-                        "and the saved status line of {} could not be put back: {e2:#}",
-                        inst.label
-                    )));
-                }
-            }
-            return Err(e);
-        }
-        // Off: restored, or replaced/removed by the user: nothing to keep.
-        if !on && on_disk.borrow().is_some() {
-            save_entry(&None)?;
-        }
-        if std::fs::read(&path).ok() != before {
-            changed += 1;
-        }
-    }
-    Ok(changed)
+    owner::set_with(engine, exe, owner::LIMITS, on, data_dir, edit)
 }
 
 fn age(secs: i64) -> String {
@@ -257,7 +63,9 @@ fn age(secs: i64) -> String {
 
 /// One line per Claude installation.
 pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
-    let wrapped = engine.store.settings().wrapped_status_line;
+    let settings = engine.store.settings();
+    let users = owner::users(&settings);
+    let wrapped = settings.wrapped_status_line;
     let mut out = Vec::new();
     for (_, inst) in engine.installs() {
         if inst.agent != AgentKind::Claude {
@@ -271,6 +79,9 @@ pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
             continue;
         }
         let mut line = format!("{}: on", inst.label);
+        if !users.is_empty() {
+            line.push_str(&format!(" ({})", users.join(", ")));
+        }
         if wrapped.contains_key(&inst.id) {
             line.push_str(", wraps your status line");
         }
@@ -314,28 +125,21 @@ fn on_message(engine: &Engine, n: usize) -> String {
 /// `agent-gc limits on|off|status`.
 pub fn limits(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
     match cmd {
-        Some("on") | Some("off") => {
-            let on = cmd == Some("on");
+        Some("on") => {
+            let n = owner::acquire(engine, &owner::installable_exe()?, owner::LIMITS)?;
+            println!("{}", on_message(engine, n));
+        }
+        Some("off") => {
             let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
-            if on && exe.components().any(|c| c.as_os_str() == "_npx") {
-                anyhow::bail!(
-                    "agent-gc is running through npx, which would leave the status line pointing at a temporary copy; install it first (for example with cargo install or a release binary) and run `agent-gc limits on` from there"
-                );
-            }
-            // A data folder chosen by environment is passed on explicitly:
-            // Claude Code does not run the status line with this environment.
-            let data_dir = match engine.env.get("AGENT_GC_DATA_DIR") {
-                Some(d) if !d.is_empty() => Some(
-                    std::path::absolute(engine.store.root())
-                        .context("cannot resolve AGENT_GC_DATA_DIR")?,
-                ),
-                _ => None,
-            };
-            let n = set_limits(engine, &exe, on, data_dir.as_deref())?;
-            if on {
-                println!("{}", on_message(engine, n));
-            } else {
+            let n = owner::release(engine, &exe, owner::LIMITS)?;
+            let others = owner::users(&engine.store.settings());
+            if others.is_empty() {
                 println!("limits status line is off ({n} installation(s) changed)");
+            } else {
+                println!(
+                    "limits is off; the status line stays for {}",
+                    others.join(", ")
+                );
             }
         }
         Some("status") => {
@@ -540,7 +344,7 @@ mod tests {
         set_limits(&e, Path::new(EXE), true, None).unwrap();
         assert_eq!(
             status(&e, now),
-            vec!["~/.claude: on, wraps your status line, no snapshot yet"]
+            vec!["~/.claude: on (limits), wraps your status line, no snapshot yet"]
         );
         let snap = Snapshot {
             at: now - Duration::minutes(2),
@@ -553,7 +357,7 @@ mod tests {
         std::fs::write(&sp, serde_json::to_vec(&snap).unwrap()).unwrap();
         assert_eq!(
             status(&e, now),
-            vec!["~/.claude: on, wraps your status line, snapshot 2m old"]
+            vec!["~/.claude: on (limits), wraps your status line, snapshot 2m old"]
         );
     }
 
@@ -568,13 +372,13 @@ mod tests {
         crate::statusline::line_for(input, ID, Some(data), now - Duration::minutes(3), &t);
         assert_eq!(
             status(&e, now),
-            vec!["~/.claude: on, wraps your status line, your status line timed out 3m ago, no snapshot yet"]
+            vec!["~/.claude: on (limits), wraps your status line, your status line timed out 3m ago, no snapshot yet"]
         );
         let ok = |_: &str, _: &[u8]| crate::statusline::Wrapped::Line("x".into());
         crate::statusline::line_for(input, ID, Some(data), now, &ok);
         assert_eq!(
             status(&e, now),
-            vec!["~/.claude: on, wraps your status line, no snapshot yet"]
+            vec!["~/.claude: on (limits), wraps your status line, no snapshot yet"]
         );
     }
 
@@ -584,7 +388,23 @@ mod tests {
         set_limits(&e, Path::new(EXE), true, None).unwrap();
         assert_eq!(
             status(&e, Utc::now()),
-            vec!["~/.claude: on, no snapshot yet"]
+            vec!["~/.claude: on (limits), no snapshot yet"]
+        );
+    }
+
+    #[test]
+    fn status_names_every_user_of_the_line() {
+        let (_d, e, _path) = setup(Some("{}"));
+        set_limits(&e, Path::new(EXE), true, None).unwrap();
+        crate::status_line_owner::acquire(&e, Path::new(EXE), "sched").unwrap();
+        assert_eq!(
+            status(&e, Utc::now()),
+            vec!["~/.claude: on (limits, sched), no snapshot yet"]
+        );
+        set_limits(&e, Path::new(EXE), false, None).unwrap();
+        assert_eq!(
+            status(&e, Utc::now()),
+            vec!["~/.claude: on (sched), no snapshot yet"]
         );
     }
 

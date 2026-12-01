@@ -187,20 +187,25 @@ pub fn render(
 }
 
 /// The wrapped command for `install_id`, read-only and tolerant: anything
-/// unreadable is "none".
-fn wrapped_command(data_dir: &Path, install_id: &str) -> Option<String> {
+/// unreadable is "none". `legacy_dir`: the config dir of a line installed by
+/// an older `sched on`, whose saved line may still be in
+/// `sched.prev_status_line` (not yet migrated).
+fn wrapped_command(data_dir: &Path, install_id: &str, legacy_dir: Option<&str>) -> Option<String> {
     let bytes = std::fs::read(data_dir.join("settings.json")).ok()?;
     let settings: Settings = serde_json::from_slice(&bytes).ok()?;
-    settings
-        .wrapped_status_line
-        .get(install_id)?
-        .get("command")?
-        .as_str()
-        .map(str::to_string)
+    let line = match settings.wrapped_status_line.get(install_id) {
+        Some(v) => v,
+        None => settings.sched.prev_status_line.get(legacy_dir?)?,
+    };
+    if line.get("type").is_some_and(|t| t != "command") {
+        return None;
+    }
+    line.get("command")?.as_str().map(str::to_string)
 }
 
 /// The line for `input`, with the data folder already resolved (`None`: no
 /// data folder, so no wrapped command and no writes).
+#[cfg(test)]
 pub fn line_for(
     input: &[u8],
     install_id: &str,
@@ -208,7 +213,18 @@ pub fn line_for(
     now: DateTime<Utc>,
     run: &dyn Fn(&str, &[u8]) -> Wrapped,
 ) -> String {
-    let wrapped = data_dir.and_then(|d| wrapped_command(d, install_id));
+    line_with(input, install_id, None, data_dir, now, run)
+}
+
+fn line_with(
+    input: &[u8],
+    install_id: &str,
+    legacy_dir: Option<&str>,
+    data_dir: Option<&Path>,
+    now: DateTime<Utc>,
+    run: &dyn Fn(&str, &[u8]) -> Wrapped,
+) -> String {
+    let wrapped = data_dir.and_then(|d| wrapped_command(d, install_id, legacy_dir));
     render(input, wrapped.as_deref(), data_dir, install_id, now, run)
 }
 
@@ -225,6 +241,11 @@ pub fn resolve_data_dir(
 }
 
 pub fn main(install_id: &str, data_dir_arg: Option<&str>) {
+    main_with(install_id, data_dir_arg, None)
+}
+
+/// [`main`]; `legacy_dir` as in [`wrapped_command`].
+pub fn main_with(install_id: &str, data_dir_arg: Option<&str>, legacy_dir: Option<&str>) {
     use std::io::Write as _;
     let line = if install_id.is_empty() {
         String::new()
@@ -237,9 +258,10 @@ pub fn main(install_id: &str, data_dir_arg: Option<&str>) {
         let env: std::collections::HashMap<String, String> = std::env::vars().collect();
         // Not Engine/Store::open: that creates and renames files on every refresh.
         let data_dir = resolve_data_dir(data_dir_arg, &env);
-        line_for(
+        line_with(
             &input,
             install_id,
+            legacy_dir,
             data_dir.as_deref(),
             Utc::now(),
             &|c, i| run_wrapped(c, i, WRAPPED_LIMIT),
@@ -341,7 +363,7 @@ mod tests {
             "main ok \u{b7} 5h 42% \u{b7} 7d 18%"
         );
         assert_eq!(r(b"nope", None, &bad, &none), "");
-        assert_eq!(wrapped_command(&bad, "inst"), None);
+        assert_eq!(wrapped_command(&bad, "inst", None), None);
     }
 
     #[test]
@@ -388,10 +410,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            wrapped_command(d.path(), "inst").as_deref(),
+            wrapped_command(d.path(), "inst", None).as_deref(),
             Some("echo hi")
         );
-        assert_eq!(wrapped_command(d.path(), "other"), None);
+        assert_eq!(wrapped_command(d.path(), "other", None), None);
     }
 
     #[test]

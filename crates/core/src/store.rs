@@ -1,7 +1,7 @@
 //! Agent GC's own data: settings, stashed (disabled) config entries, the
 //! action journal, the process registry and a small TTL cache.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -45,6 +45,10 @@ pub struct Settings {
     /// Agent GC wrapped it (`{"command": "..."}`).
     #[serde(default)]
     pub wrapped_status_line: BTreeMap<String, serde_json::Value>,
+    /// Features that use Agent GC's status line (`limits`, `sched`). The
+    /// wrapped line is put back only when the last one lets go.
+    #[serde(default)]
+    pub status_line_users: BTreeSet<String>,
     /// When the user was last told about automatic switch-offs (the
     /// session-start notice).
     #[serde(default)]

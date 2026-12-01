@@ -78,6 +78,22 @@ fn config_dirs_in(text: &str) -> impl Iterator<Item = String> + '_ {
         })
 }
 
+/// The id `discover` gives the installation at `dir`.
+pub fn install_id_for(dir: &Path, home: &Path) -> String {
+    format!("claude:{}", tilde(dir, home))
+}
+
+/// The installation a Claude Code process with this environment uses:
+/// `CLAUDE_CONFIG_DIR`, else `~/.claude`. None without `HOME`.
+pub fn install_id_from_env(env: &HashMap<String, String>) -> Option<String> {
+    let home = PathBuf::from(env.get("HOME").filter(|h| !h.is_empty())?);
+    let dir = match env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(d) => expand(d, &home),
+        None => home.join(".claude"),
+    };
+    Some(install_id_for(&dir, &home))
+}
+
 fn expand(value: &str, home: &Path) -> PathBuf {
     let h = home.display().to_string();
     let v = value.replace("${HOME}", &h).replace("$HOME", &h);

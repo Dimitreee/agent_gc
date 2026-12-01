@@ -452,10 +452,13 @@ fn statusline_without_install_prints_empty_line_and_writes_nothing() {
     assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
 }
 
+/// sched's former status line command, still installed in older settings:
+/// an alias of `statusline --install claude:/cfg`.
 fn statusline(data: &std::path::Path, stdin: &str) -> std::process::Output {
     Command::cargo_bin("agent-gc")
         .unwrap()
         .env("AGENT_GC_DATA_DIR", data)
+        .env("HOME", data)
         .args(["sched", "--statusline", "--install", "/cfg"])
         .write_stdin(stdin.to_string())
         .output()
@@ -463,22 +466,35 @@ fn statusline(data: &std::path::Path, stdin: &str) -> std::process::Output {
 }
 
 #[test]
-fn statusline_passes_stdin_to_previous_command() {
+fn legacy_sched_statusline_prints_wrapped_line_and_records_snapshot() {
     let d = tempfile::tempdir().unwrap();
+    // Not migrated yet: the user's line is still where sched kept it.
     fs::write(
         d.path().join("settings.json"),
-        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"cat"}}}}"#,
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"head -c 4"}}}}"#,
     )
     .unwrap();
     let input =
         r#"{"x":1,"rate_limits":{"five_hour":{"used_percentage":64,"resets_at":4102444800}}}"#;
     let out = statusline(d.path(), input);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout), input);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{\"x\" \u{b7} 5h 64%\n"
+    );
     let saved: serde_json::Value =
-        serde_json::from_slice(&fs::read(d.path().join("sched/rate_limits.json")).unwrap())
+        serde_json::from_slice(&fs::read(d.path().join("limits/claude__cfg.json")).unwrap())
             .unwrap();
-    assert_eq!(saved["five_hour_pct"], 64.0);
+    assert_eq!(saved["five_hour"]["used_percentage"], 64.0);
+    assert!(!d.path().join("sched/rate_limits.json").exists());
+    // Migrated: the unified saved line is used.
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"wrapped_status_line":{"claude:/cfg":{"type":"command","command":"echo mine"}}}"#,
+    )
+    .unwrap();
+    let out = statusline(d.path(), "{}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "mine\n");
 }
 
 #[test]
@@ -521,6 +537,65 @@ fn statusline_does_not_hang_on_background_stdout_holder() {
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(s == "hi\n" || s == "\n", "{s:?}");
     assert!(t.elapsed().as_secs() < 7);
+}
+
+/// A fresh limits snapshot for `install_id` (what the status line records).
+fn write_limits_snapshot(data: &std::path::Path, install_id: &str, five_pct: f64) {
+    let p = agent_gc_core::top::limits::snapshot_path(data, install_id);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(
+        p,
+        serde_json::json!({"at": chrono_now(), "five_hour":
+            {"used_percentage": five_pct, "resets_at": 4102444800i64}, "seven_day": null})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+fn chrono_now() -> String {
+    agent_gc_core::chrono::Utc::now().to_rfc3339()
+}
+
+fn pre_hook_with_config_dir(
+    data: &std::path::Path,
+    config_dir: Option<&str>,
+    stdin: &str,
+) -> String {
+    let mut c = Command::cargo_bin("agent-gc").unwrap();
+    c.env("AGENT_GC_DATA_DIR", data).env("HOME", data);
+    match config_dir {
+        Some(d) => c.env("CLAUDE_CONFIG_DIR", d),
+        None => c.env_remove("CLAUDE_CONFIG_DIR"),
+    };
+    let out = c
+        .args(["sched", "--hook", "pre"])
+        .write_stdin(stdin.to_string())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+#[test]
+fn hook_reads_window_from_the_install_limits_snapshot() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    let call = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"ls"}});
+    let input = hook_input(&t, "PreToolUse", call);
+    write_limits_snapshot(d.path(), "claude:~/.claude", 85.0);
+    write_limits_snapshot(d.path(), "claude:~/.claude-work", 91.0);
+    let out = pre_hook_with_config_dir(d.path(), None, &input);
+    assert!(
+        out.contains("85% of the 5-hour subscription window used"),
+        "{out}"
+    );
+    let work = d.path().join(".claude-work").display().to_string();
+    let out = pre_hook_with_config_dir(d.path(), Some(&work), &input);
+    assert!(
+        out.contains("91% of the 5-hour subscription window used"),
+        "{out}"
+    );
 }
 
 fn hook(data: &std::path::Path, kind: &str, stdin: &str) -> std::process::Output {
@@ -767,7 +842,7 @@ fn sched_on_off_restores_settings_byte_for_byte() {
     assert!(on["statusLine"]["command"]
         .as_str()
         .unwrap()
-        .contains("sched --statusline --install"));
+        .contains(" statusline --install claude:~/.claude"));
     let out = agc(home.path()).args(["sched", "off"]).output().unwrap();
     assert!(
         out.status.success(),
@@ -824,7 +899,7 @@ fn sched_on_keeps_other_statusline_fields() {
     assert!(on["statusLine"]["command"]
         .as_str()
         .unwrap()
-        .contains("sched --statusline --install"));
+        .contains(" statusline --install claude:~/.claude"));
     // on again keeps it wrapped without losing the field
     assert!(agc(home.path())
         .args(["sched", "on", "--yes"])
@@ -1033,7 +1108,7 @@ fn sched_on_failing_midway_keeps_previous_statusline_recoverable() {
     assert!(!out.status.success());
     let mid = fs::read_to_string(cfg.join("settings.json")).unwrap();
     assert!(
-        mid.contains("sched --statusline"),
+        mid.contains(" statusline --install claude:~/.claude"),
         "first install was wrapped: {mid}"
     );
     // a second attempt must not overwrite the saved previous value either

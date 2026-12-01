@@ -5,6 +5,7 @@ mod limits;
 mod notice;
 mod sched;
 mod service;
+mod status_line_owner;
 mod statusline;
 mod top;
 mod tui;
