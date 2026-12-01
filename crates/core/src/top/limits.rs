@@ -86,6 +86,66 @@ pub fn is_fresh(s: &Snapshot, now: DateTime<Utc>) -> bool {
     now - s.at <= Duration::minutes(15) && now.timestamp() < w.resets_at
 }
 
+/// A session's (or the closed sessions') part of the five-hour window, in
+/// percent points.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub enum Share {
+    /// Estimated share of the plan's five-hour window.
+    Estimated(f64),
+    /// Fresh numbers are missing: share of the locally recorded usage.
+    Relative(f64),
+}
+
+/// Limits of one account (all installs that share it).
+#[derive(Serialize, Clone, Debug)]
+pub struct AccountLimits {
+    pub installs: Vec<String>,
+    pub five_hour: Option<Window>,
+    pub seven_day: Option<Window>,
+    pub fresh: bool,
+    /// Closed sessions (no live row) summed.
+    pub other: Option<Share>,
+}
+
+/// Splits the five-hour window over sessions by weight. `used_pct` is the
+/// plan's used percentage when a fresh snapshot exists (shares are then
+/// `Estimated`), `None` for the relative fallback. No weight at all: no shares.
+pub fn split(
+    used_pct: Option<f64>,
+    weights: &[(String, f64)],
+    other_weight: f64,
+) -> (Vec<(String, Share)>, Option<Share>) {
+    let total: f64 = weights.iter().map(|(_, w)| w).sum::<f64>() + other_weight;
+    if total <= 0.0 {
+        return (Vec::new(), None);
+    }
+    let share = |w: f64| match used_pct {
+        Some(used) => Share::Estimated(used * w / total),
+        None => Share::Relative(100.0 * w / total),
+    };
+    let rows = weights
+        .iter()
+        .map(|(k, w)| (k.clone(), share(*w)))
+        .collect();
+    let other = (other_weight > 0.0).then(|| share(other_weight));
+    (rows, other)
+}
+
+/// Start of the weighting window: the plan block start when fresh, else the
+/// last five hours.
+pub fn window_start(snap: Option<&Snapshot>, now: DateTime<Utc>) -> DateTime<Utc> {
+    let block = snap
+        .filter(|s| is_fresh(s, now))
+        .and_then(|s| s.five_hour.as_ref())
+        .and_then(|w| DateTime::from_timestamp(w.resets_at, 0));
+    block.map_or(now - Duration::hours(5), |r| r - Duration::hours(5))
+}
+
+/// The snapshot of an account: the newest fresh one, else the newest at all.
+pub fn best_snapshot(snaps: Vec<Snapshot>, now: DateTime<Utc>) -> Option<Snapshot> {
+    snaps.into_iter().max_by_key(|s| (is_fresh(s, now), s.at))
+}
+
 #[derive(Deserialize)]
 struct GlobalConfig {
     #[serde(rename = "oauthAccount")]
@@ -145,6 +205,34 @@ mod tests {
 
     fn at(s: &str) -> DateTime<Utc> {
         s.parse().unwrap()
+    }
+
+    fn pair(k: &str, w: f64) -> (String, f64) {
+        (k.to_string(), w)
+    }
+
+    #[test]
+    fn split_estimated_proportional() {
+        let (rows, other) = split(Some(40.0), &[pair("a", 300.0), pair("b", 100.0)], 0.0);
+        assert_eq!(rows[0], ("a".into(), Share::Estimated(30.0)));
+        assert_eq!(rows[1], ("b".into(), Share::Estimated(10.0)));
+        assert_eq!(other, None);
+    }
+
+    #[test]
+    fn split_with_other() {
+        let (rows, other) = split(Some(40.0), &[pair("a", 300.0), pair("b", 100.0)], 100.0);
+        assert_eq!(rows[0].1, Share::Estimated(24.0));
+        assert_eq!(rows[1].1, Share::Estimated(8.0));
+        assert_eq!(other, Some(Share::Estimated(8.0)));
+    }
+
+    #[test]
+    fn split_relative_and_empty() {
+        let (rows, _) = split(None, &[pair("a", 300.0), pair("b", 100.0)], 0.0);
+        assert_eq!(rows[0].1, Share::Relative(75.0));
+        let (rows, other) = split(Some(40.0), &[pair("a", 0.0)], 0.0);
+        assert!(rows.is_empty() && other.is_none());
     }
 
     #[test]

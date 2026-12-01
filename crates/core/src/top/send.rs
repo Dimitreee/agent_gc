@@ -329,6 +329,8 @@ mod tests {
             load: Load::Normal,
             growth_10m: None,
             agents: vec![],
+            share_5h: None,
+            transcript: None,
         }
     }
 

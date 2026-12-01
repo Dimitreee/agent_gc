@@ -3,16 +3,20 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration as StdDuration, Instant};
+use std::time::{Duration as StdDuration, Instant, SystemTime};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
+use super::limits::{
+    best_snapshot, group_by_account, is_fresh, read_snapshot, snapshot_path, split, window_start,
+    AccountLimits, Share, Snapshot,
+};
 use super::sessions::{read_sessions, LiveSession};
 use super::subagents::{parent_of, read_subagents};
 use super::transcript::{count_compactions_until, TranscriptReader, TranscriptStats};
 use crate::model::{AgentKind, Installation};
-use crate::procs::{is_agent, Proc};
+use crate::procs::{is_agent, Proc, ProcInfo};
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Load {
@@ -67,6 +71,11 @@ pub struct SessionRow {
     pub load: Load,
     pub growth_10m: Option<i64>,
     pub agents: Vec<AgentRow>,
+    /// Estimated share of the account's five-hour window; null when unknown.
+    pub share_5h: Option<Share>,
+    /// Path of the session's transcript, when found.
+    #[serde(skip)]
+    pub transcript: Option<PathBuf>,
 }
 
 pub fn load_of(ctx: Option<u32>, compactions: Option<u32>, th: Thresholds) -> Load {
@@ -138,12 +147,28 @@ const COUNT_DEADLINE: StdDuration = StdDuration::from_secs(5);
 
 type CountKey = (PathBuf, u64);
 
+/// Everything `snapshot_with_limits` reads.
+pub struct TopInputs<'a> {
+    pub installs: &'a [Installation],
+    pub procs: &'a [ProcInfo],
+    pub ttys: &'a HashMap<u32, String>,
+    pub th: Thresholds,
+    pub data_dir: &'a Path,
+    pub home: &'a Path,
+    /// Stall threshold (used by the stall diagnosis).
+    pub stall_after: StdDuration,
+    pub hook_cmds: &'a [String],
+    pub mcp_cmds: &'a [String],
+}
+
 pub struct Top {
     readers: HashMap<PathBuf, TranscriptReader>,
     /// Counts in flight, by (path, reader generation).
     counting: HashSet<CountKey>,
     tx: Sender<(CountKey, u32)>,
     rx: Receiver<(CountKey, u32)>,
+    /// Readers of closed transcripts, by path and the mtime they were read at.
+    closed: HashMap<PathBuf, (SystemTime, TranscriptReader)>,
 }
 
 impl Top {
@@ -154,6 +179,7 @@ impl Top {
             counting: HashSet::new(),
             tx,
             rx,
+            closed: HashMap::new(),
         }
     }
 
@@ -253,6 +279,7 @@ impl Top {
         row.install_id = install_id.to_string();
         if let Some(path) = transcript {
             row.transcript_known = true;
+            row.transcript = Some(path.to_path_buf());
             let stats = self.stats(path);
             row.stats = TranscriptStatsView::of(&stats);
             row.load = load_of(stats.ctx_tokens, stats.compactions, th);
@@ -260,6 +287,119 @@ impl Top {
             row.agents = self.agent_rows(path, &stats.spawned, th);
         }
         row
+    }
+
+    /// `snapshot` plus each row's share of its account's five-hour window and
+    /// one `AccountLimits` per account.
+    pub fn snapshot_with_limits(
+        &mut self,
+        i: &TopInputs,
+        now: DateTime<Utc>,
+    ) -> (Vec<SessionRow>, Vec<AccountLimits>) {
+        let procs: Vec<Proc> = i.procs.iter().map(|p| p.proc.clone()).collect();
+        let mut rows = self.snapshot(i.installs, &procs, i.ttys, i.th, now);
+        let claude: Vec<Installation> = i
+            .installs
+            .iter()
+            .filter(|x| x.agent == AgentKind::Claude)
+            .cloned()
+            .collect();
+        let mut live: HashSet<PathBuf> = HashSet::new();
+        for r in &rows {
+            live.extend(r.transcript.clone());
+            live.extend(r.agents.iter().flat_map(agent_paths));
+        }
+        let mut seen_closed: HashSet<PathBuf> = HashSet::new();
+        let mut accounts = Vec::new();
+        for group in group_by_account(&claude, i.home) {
+            let snaps: Vec<Snapshot> = group
+                .iter()
+                .filter_map(|id| read_snapshot(&snapshot_path(i.data_dir, id)))
+                .collect();
+            let snap = best_snapshot(snaps, now);
+            let fresh = snap.as_ref().is_some_and(|s| is_fresh(s, now));
+            let start = window_start(snap.as_ref(), now);
+            let used = snap
+                .as_ref()
+                .filter(|_| fresh)
+                .and_then(|s| s.five_hour.as_ref())
+                .map(|w| w.used_percentage);
+            let idx: Vec<usize> = (0..rows.len())
+                .filter(|&n| group.contains(&rows[n].install_id))
+                .collect();
+            let weights: Vec<(String, f64)> = idx
+                .iter()
+                .map(|&n| (n.to_string(), self.row_weight(&rows[n], start)))
+                .collect();
+            let mut other = 0.0;
+            for inst in claude.iter().filter(|x| group.contains(&x.id)) {
+                other += self.closed_weight(&inst.config_dir, start, &live, &mut seen_closed);
+            }
+            let (shares, other_share) = split(used, &weights, other);
+            for (key, share) in shares {
+                if let Ok(n) = key.parse::<usize>() {
+                    rows[n].share_5h = Some(share);
+                }
+            }
+            accounts.push(AccountLimits {
+                installs: group,
+                five_hour: snap.as_ref().and_then(|s| s.five_hour.clone()),
+                seven_day: snap.as_ref().and_then(|s| s.seven_day.clone()),
+                fresh,
+                other: other_share,
+            });
+        }
+        self.closed.retain(|p, _| seen_closed.contains(p));
+        (rows, accounts)
+    }
+
+    fn path_weight(&self, path: &Path, start: DateTime<Utc>) -> f64 {
+        self.readers
+            .get(path)
+            .map_or(0.0, |r| r.weight_since(start))
+    }
+
+    /// Weight of a session's transcript plus all its subagents.
+    fn row_weight(&self, row: &SessionRow, start: DateTime<Utc>) -> f64 {
+        let own = row
+            .transcript
+            .as_ref()
+            .map_or(0.0, |p| self.path_weight(p, start));
+        own + row
+            .agents
+            .iter()
+            .flat_map(agent_paths)
+            .map(|p| self.path_weight(&p, start))
+            .sum::<f64>()
+    }
+
+    /// Weight since `start` of transcripts under `config_dir/projects` that
+    /// belong to no live row and were modified in the window. Readers are
+    /// cached by path and mtime.
+    fn closed_weight(
+        &mut self,
+        config_dir: &Path,
+        start: DateTime<Utc>,
+        live: &HashSet<PathBuf>,
+        seen: &mut HashSet<PathBuf>,
+    ) -> f64 {
+        let since = SystemTime::from(start);
+        let mut total = 0.0;
+        for (path, mtime) in recent_transcripts(config_dir, since) {
+            if live.contains(&path) {
+                continue;
+            }
+            let fresh_entry = self.closed.get(&path).is_none_or(|(m, _)| *m != mtime);
+            if fresh_entry {
+                let reader = TranscriptReader::open(path.clone());
+                self.closed.insert(path.clone(), (mtime, reader));
+            }
+            if let Some((_, r)) = self.closed.get(&path) {
+                total += r.weight_since(start);
+            }
+            seen.insert(path);
+        }
+        total
     }
 
     pub fn snapshot(
@@ -286,6 +426,8 @@ impl Top {
             load: Load::Normal,
             growth_10m: None,
             agents: Vec::new(),
+            share_5h: None,
+            transcript: None,
         };
         let claude: Vec<&Installation> = installs
             .iter()
@@ -348,6 +490,38 @@ impl Top {
         self.readers.retain(|p, _| keep.contains(p));
         rows
     }
+}
+
+/// Session and subagent transcripts under `<config_dir>/projects` modified at
+/// or after `since`; older files are never opened.
+fn recent_transcripts(config_dir: &Path, since: SystemTime) -> Vec<(PathBuf, SystemTime)> {
+    let recent = |p: PathBuf| -> Option<(PathBuf, SystemTime)> {
+        let m = std::fs::metadata(&p).ok()?.modified().ok()?;
+        (m >= since).then_some((p, m))
+    };
+    let is_jsonl = |p: &Path| p.extension().is_some_and(|x| x == "jsonl");
+    let mut out = Vec::new();
+    let Ok(projects) = std::fs::read_dir(config_dir.join("projects")) else {
+        return out;
+    };
+    for proj in projects.flatten().map(|e| e.path()) {
+        let Ok(entries) = std::fs::read_dir(&proj) else {
+            continue;
+        };
+        for p in entries.flatten().map(|e| e.path()) {
+            if p.is_dir() {
+                let subs = std::fs::read_dir(p.join("subagents"));
+                for s in subs.into_iter().flatten().flatten().map(|e| e.path()) {
+                    if is_jsonl(&s) {
+                        out.extend(recent(s));
+                    }
+                }
+            } else if is_jsonl(&p) {
+                out.extend(recent(p));
+            }
+        }
+    }
+    out
 }
 
 fn agent_paths(a: &AgentRow) -> Vec<PathBuf> {
@@ -629,5 +803,215 @@ mod tests {
         assert_eq!(parent.children.len(), 1);
         assert_eq!(parent.children[0].id, "c");
         assert_eq!(parent.children[0].stats.ctx_tokens, Some(7));
+    }
+
+    // ---- share of the five-hour window ----
+
+    fn use_msg(ts: DateTime<Utc>, id: &str, input: u32) -> String {
+        format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"{id}","model":"m","content":[],"usage":{{"input_tokens":{input},"output_tokens":0}}}}}}"#,
+            ts.to_rfc3339()
+        )
+    }
+
+    fn resets() -> DateTime<Utc> {
+        now() + Duration::hours(2)
+    }
+
+    fn write_limits(data: &Path, inst_id: &str, used: f64, at: DateTime<Utc>, resets_at: i64) {
+        use super::super::limits::{write_snapshot, Window};
+        let s = Snapshot {
+            at,
+            five_hour: Some(Window {
+                used_percentage: used,
+                resets_at,
+            }),
+            seven_day: None,
+        };
+        write_snapshot(&snapshot_path(data, inst_id), &s, at).unwrap();
+    }
+
+    fn pinfo(pid: u32) -> ProcInfo {
+        ProcInfo {
+            proc: proc(pid, None),
+            cpu: None,
+        }
+    }
+
+    fn with_limits(
+        installs: &[Installation],
+        procs: &[ProcInfo],
+        data: &Path,
+        home: &Path,
+    ) -> (Vec<SessionRow>, Vec<AccountLimits>) {
+        let mut top = Top::new();
+        let tt = HashMap::new();
+        let (hooks, mcps): (Vec<String>, Vec<String>) = (vec![], vec![]);
+        let inputs = TopInputs {
+            installs,
+            procs,
+            ttys: &tt,
+            th: TH,
+            data_dir: data,
+            home,
+            stall_after: StdDuration::from_secs(120),
+            hook_cmds: &hooks,
+            mcp_cmds: &mcps,
+        };
+        top.snapshot_with_limits(&inputs, now())
+    }
+
+    fn share_of(rows: &[SessionRow], sid: &str) -> Option<Share> {
+        rows.iter()
+            .find(|r| r.session_id.as_deref() == Some(sid))
+            .and_then(|r| r.share_5h.clone())
+    }
+
+    #[test]
+    fn window_starts_at_block_start() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        write_session(d.path(), 1, "a", "a");
+        write_session(d.path(), 2, "b", "b");
+        let t = resets() - Duration::hours(6);
+        write_transcript(
+            d.path(),
+            "a",
+            &[
+                use_msg(t, "old", 1000),
+                use_msg(now() - Duration::hours(2), "new", 100),
+            ],
+        );
+        write_transcript(
+            d.path(),
+            "b",
+            &[use_msg(now() - Duration::hours(1), "b1", 100)],
+        );
+        let inst = install(d.path());
+        write_limits(
+            data.path(),
+            &inst.id,
+            20.0,
+            now() - Duration::minutes(1),
+            resets().timestamp(),
+        );
+        let (rows, acc) = with_limits(&[inst], &[pinfo(1), pinfo(2)], data.path(), d.path());
+        assert_eq!(share_of(&rows, "a"), Some(Share::Estimated(10.0)));
+        assert_eq!(share_of(&rows, "b"), Some(Share::Estimated(10.0)));
+        assert!(acc[0].fresh);
+        assert_eq!(acc[0].other, None);
+    }
+
+    #[test]
+    fn stale_snapshot_falls_back_to_relative() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        write_session(d.path(), 1, "a", "a");
+        write_session(d.path(), 2, "b", "b");
+        let t = now() - Duration::hours(1);
+        write_transcript(d.path(), "a", &[use_msg(t, "a1", 300)]);
+        write_transcript(d.path(), "b", &[use_msg(t, "b1", 100)]);
+        let inst = install(d.path());
+        // block already reset
+        write_limits(
+            data.path(),
+            &inst.id,
+            50.0,
+            now() - Duration::minutes(1),
+            (now() - Duration::minutes(5)).timestamp(),
+        );
+        let (rows, acc) = with_limits(&[inst], &[pinfo(1), pinfo(2)], data.path(), d.path());
+        assert_eq!(share_of(&rows, "a"), Some(Share::Relative(75.0)));
+        assert_eq!(share_of(&rows, "b"), Some(Share::Relative(25.0)));
+        assert!(!acc[0].fresh);
+    }
+
+    #[test]
+    fn missing_snapshot_is_relative_and_no_weight_is_none() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        write_session(d.path(), 1, "a", "a");
+        write_transcript(
+            d.path(),
+            "a",
+            &[use_msg(now() - Duration::hours(9), "x", 5)],
+        );
+        let (rows, acc) = with_limits(&[install(d.path())], &[pinfo(1)], data.path(), d.path());
+        assert_eq!(rows[0].share_5h, None);
+        assert_eq!(acc.len(), 1);
+        assert!(!acc[0].fresh && acc[0].five_hour.is_none());
+    }
+
+    #[test]
+    fn subagent_weight_added_to_parent() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        write_session(d.path(), 1, "a", "a");
+        write_session(d.path(), 2, "b", "b");
+        let t = now() - Duration::hours(1);
+        let p = write_transcript(d.path(), "a", &[use_msg(t, "a1", 100)]);
+        write_transcript(d.path(), "b", &[use_msg(t, "b1", 200)]);
+        let sub = p.with_extension("").join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("agent-x.jsonl"), use_msg(t, "x1", 100) + "\n").unwrap();
+        let inst = install(d.path());
+        write_limits(data.path(), &inst.id, 40.0, now(), resets().timestamp());
+        let (rows, acc) = with_limits(&[inst], &[pinfo(1), pinfo(2)], data.path(), d.path());
+        assert_eq!(share_of(&rows, "a"), Some(Share::Estimated(20.0)));
+        assert_eq!(share_of(&rows, "b"), Some(Share::Estimated(20.0)));
+        // the subagent is not counted again as a closed session
+        assert_eq!(acc[0].other, None);
+    }
+
+    #[test]
+    fn closed_sessions_sum_into_other_and_old_files_are_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        write_session(d.path(), 1, "a", "a");
+        let t = now() - Duration::hours(1);
+        write_transcript(d.path(), "a", &[use_msg(t, "a1", 100)]);
+        write_transcript(d.path(), "closed", &[use_msg(t, "c1", 100)]);
+        let old = write_transcript(d.path(), "ancient", &[use_msg(t, "o1", 900)]);
+        let long_ago = SystemTime::now() - StdDuration::from_secs(40 * 3600);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        let inst = install(d.path());
+        write_limits(data.path(), &inst.id, 40.0, now(), resets().timestamp());
+        let (rows, acc) = with_limits(&[inst], &[pinfo(1)], data.path(), d.path());
+        assert_eq!(share_of(&rows, "a"), Some(Share::Estimated(20.0)));
+        assert_eq!(acc[0].other, Some(Share::Estimated(20.0)));
+    }
+
+    #[test]
+    fn accounts_split_separately() {
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (data, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mk = |d: &tempfile::TempDir, id: &str, uuid: &str| {
+            fs::write(
+                d.path().join(".claude.json"),
+                format!(r#"{{"oauthAccount":{{"accountUuid":"{uuid}"}}}}"#),
+            )
+            .unwrap();
+            Installation {
+                id: id.into(),
+                ..install(d.path())
+            }
+        };
+        let (i1, i2) = (mk(&d1, "claude:one", "u1"), mk(&d2, "claude:two", "u2"));
+        write_session(d1.path(), 1, "a", "a");
+        write_session(d2.path(), 2, "b", "b");
+        let t = now() - Duration::hours(1);
+        write_transcript(d1.path(), "a", &[use_msg(t, "a1", 10)]);
+        write_transcript(d2.path(), "b", &[use_msg(t, "b1", 1000)]);
+        write_limits(data.path(), "claude:one", 40.0, now(), resets().timestamp());
+        write_limits(data.path(), "claude:two", 10.0, now(), resets().timestamp());
+        let (rows, acc) = with_limits(&[i1, i2], &[pinfo(1), pinfo(2)], data.path(), home.path());
+        assert_eq!(acc.len(), 2);
+        assert_eq!(share_of(&rows, "a"), Some(Share::Estimated(40.0)));
+        assert_eq!(share_of(&rows, "b"), Some(Share::Estimated(10.0)));
     }
 }

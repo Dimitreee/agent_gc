@@ -414,6 +414,8 @@ pub(crate) mod fixtures {
             load: Load::Alert,
             growth_10m: Some(40_000),
             agents,
+            share_5h: None,
+            transcript: None,
         }
     }
 
