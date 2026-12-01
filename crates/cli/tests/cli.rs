@@ -222,8 +222,15 @@ fn budget_repo_prints_breakdown_and_exits_zero_when_over() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(text.contains(&repo.display().to_string()), "{text}");
-    assert!(text.contains("5k"), "budget shown: {text}");
-    assert!(text.contains("9k"), "measured shown: {text}");
+    assert!(text.contains("budget: 5,000 tokens"), "{text}");
+    assert!(
+        text.contains("measured at session start: 9.0k tokens"),
+        "{text}"
+    );
+    assert!(
+        text.contains("~/.claude/CLAUDE.md") || text.contains("/.claude/CLAUDE.md"),
+        "{text}"
+    );
     assert!(text.contains("repo budget: 9k of 5k"), "{text}");
     assert!(text.contains("CLAUDE.md"), "repo sources listed: {text}");
 }
@@ -235,7 +242,7 @@ fn budget_repo_without_a_file_still_shows_the_breakdown() {
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{text}");
     assert!(text.contains("no budget file"), "{text}");
-    assert!(text.contains("9k"), "{text}");
+    assert!(text.contains("9.0k tokens"), "{text}");
     assert!(!text.contains("repo budget:"), "{text}");
 }
 
@@ -265,4 +272,33 @@ fn scan_shows_repo_budget_line_only_with_budget_file() {
     let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
     let out = run_in(home.path(), &repo, &["scan", "--json"]);
     serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+}
+
+#[test]
+fn budget_repo_unmeasured_install_and_sources_heaviest_first() {
+    let (home, repo) = repo_fixture(None);
+    // drop the session so the installation has nothing measured
+    let proj = fs::read_dir(home.path().canonicalize().unwrap().join(".claude/projects"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(proj.join("s1.jsonl")).unwrap();
+    fs::create_dir_all(repo.join(".claude/skills/big")).unwrap();
+    fs::write(
+        repo.join(".claude/skills/big/SKILL.md"),
+        format!("---\nname: big\ndescription: d\n---\n{}", "w".repeat(100)),
+    )
+    .unwrap();
+    let out = run_in(home.path(), &repo, &["budget", "repo"]);
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("no sessions in this repository in the last 7 days"),
+        "{text}"
+    );
+    let claude = text.find("  CLAUDE.md").expect(&text);
+    let skill = text.find(".claude/skills/big").expect(&text);
+    assert!(claude < skill, "CLAUDE.md (4000 chars) is heavier: {text}");
 }

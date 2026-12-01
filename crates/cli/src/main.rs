@@ -431,6 +431,59 @@ fn print_repo_budget_lines(engine: &Engine) {
     }
 }
 
+/// Token counts in the `budget repo` breakdown: `850 tokens`, `3.2k tokens`,
+/// `12k tokens`.
+fn fmt_tokens(n: u32) -> String {
+    if n < 1000 {
+        format!("{n} tokens")
+    } else if n < 9950 {
+        format!("{:.1}k tokens", f64::from(n) / 1000.0)
+    } else {
+        format!("{}k tokens", (u64::from(n) + 500) / 1000)
+    }
+}
+
+/// `40000` -> `40,000`.
+fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A repository source named relative to the repository.
+fn repo_source_label(s: &agent_gc_core::Source) -> String {
+    use agent_gc_core::SourceKind;
+    match s.kind {
+        SourceKind::Skill => format!(".claude/skills/{}", s.name),
+        SourceKind::McpServer => format!(".mcp.json: {}", s.name),
+        SourceKind::Hook => format!(".claude/settings.json: {}", s.name),
+        _ => s.name.clone(),
+    }
+}
+
+/// A machine source named so it cannot be mistaken for a repository one: the
+/// installation's own `CLAUDE.md` carries its config directory.
+fn machine_source_label(name: &str, config_dir: &std::path::Path, home: Option<&str>) -> String {
+    if name != "CLAUDE.md" {
+        return name.to_string();
+    }
+    let dir = config_dir.display().to_string();
+    let dir = match home {
+        Some(h) if !h.is_empty() => match dir.strip_prefix(h) {
+            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+            _ => dir,
+        },
+        _ => dir,
+    };
+    format!("{dir}/CLAUDE.md")
+}
+
 /// `agent-gc budget repo [path]`: the full breakdown, with or without a file.
 fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
     use agent_gc_core::budget::{budget_line, BudgetFile};
@@ -438,10 +491,11 @@ fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
         println!("not inside a git repository");
         return;
     };
+    let home = std::env::var("HOME").ok();
     println!("{}", rb.repo.display());
     let limit = match &rb.budget {
         BudgetFile::Budget(n) => {
-            println!("budget: {} tokens", tokens(*n));
+            println!("budget: {} tokens", thousands(*n));
             Some(*n)
         }
         BudgetFile::Missing => {
@@ -453,6 +507,7 @@ fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
             None
         }
     };
+    println!("(all figures are estimates)");
     for i in &rb.installs {
         println!();
         match i.measured {
@@ -461,27 +516,36 @@ fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
                 i.label
             ),
             Some(m) => {
-                println!("{} — {} tokens at session start", i.label, tokens(m));
+                println!("{}", i.label);
+                println!("  measured at session start: {}", fmt_tokens(m));
                 if let Some(line) = limit.and_then(|l| budget_line(i, l)) {
                     println!("  {line}");
                 }
-                println!("  repo part:    {}", tokens(i.repo_part));
+                println!("  repo part:  {}", fmt_tokens(i.repo_part));
                 if let Some(y) = i.machine_part {
-                    println!("  machine part: {}", tokens(y));
+                    println!("  your setup: {}", fmt_tokens(y));
                 }
                 for (name, t) in &i.heaviest_machine {
-                    println!("    {:>6}  {name}", tokens(*t));
+                    println!(
+                        "    {}  {}",
+                        fmt_tokens(*t),
+                        machine_source_label(name, &i.config_dir, home.as_deref())
+                    );
                 }
             }
         }
     }
     println!();
     println!("repo sources, heaviest first:");
-    let mut sources: Vec<_> = rb.repo_sources.iter().collect();
-    sources.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
-    for s in sources {
-        println!("  ≈{:>6}  {}", tokens(s.tokens), s.name);
+    for s in sorted_repo_sources(&rb.repo_sources) {
+        println!("  {}  {}", fmt_tokens(s.tokens), repo_source_label(s));
     }
+}
+
+fn sorted_repo_sources(list: &[agent_gc_core::Source]) -> Vec<&agent_gc_core::Source> {
+    let mut v: Vec<_> = list.iter().collect();
+    v.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
+    v
 }
 
 fn tokens(t: u32) -> String {
@@ -626,5 +690,33 @@ mod tests {
         std::fs::write(&log, "short").unwrap();
         trim_log(&log);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "short");
+    }
+}
+
+#[cfg(test)]
+mod breakdown_tests {
+    use super::*;
+
+    #[test]
+    fn token_formatter_ranges() {
+        assert_eq!(fmt_tokens(0), "0 tokens");
+        assert_eq!(fmt_tokens(999), "999 tokens");
+        assert_eq!(fmt_tokens(1000), "1.0k tokens");
+        assert_eq!(fmt_tokens(3240), "3.2k tokens");
+        assert_eq!(fmt_tokens(9999), "10k tokens");
+        assert_eq!(fmt_tokens(10_000), "10k tokens");
+        assert_eq!(fmt_tokens(52_300), "52k tokens");
+        assert_eq!(thousands(40_000), "40,000");
+        assert_eq!(thousands(500), "500");
+    }
+
+    #[test]
+    fn machine_claude_md_is_named_by_its_config_dir() {
+        let d = std::path::Path::new("/home/u/.claude-work");
+        assert_eq!(
+            machine_source_label("CLAUDE.md", d, Some("/home/u")),
+            "~/.claude-work/CLAUDE.md"
+        );
+        assert_eq!(machine_source_label("meshy", d, Some("/home/u")), "meshy");
     }
 }
