@@ -38,6 +38,10 @@ pub struct Settings {
     /// switched off, heaviest first, only until the start cost fits.
     #[serde(default)]
     pub max_start_tokens: BTreeMap<String, u32>,
+    /// The status line command that was in place per installation id before
+    /// Agent GC wrapped it (`{"command": "..."}`).
+    #[serde(default)]
+    pub wrapped_status_line: BTreeMap<String, serde_json::Value>,
     /// When the user was last told about automatic switch-offs (the
     /// session-start notice).
     #[serde(default)]

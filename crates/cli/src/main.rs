@@ -3,6 +3,7 @@
 
 mod notice;
 mod service;
+mod statusline;
 mod top;
 mod tui;
 
@@ -43,6 +44,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     if args.first().map(String::as_str) == Some("notice") && has("--hook") {
         notice::run_hook();
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("statusline") {
+        let id = args
+            .iter()
+            .position(|a| a == "--install")
+            .and_then(|i| args.get(i + 1))
+            .map_or("", String::as_str);
+        statusline::main(id);
         return Ok(());
     }
     let engine = Engine::system()?;

@@ -161,13 +161,34 @@ pub fn classify_osascript_error(stderr: &str) -> TermError {
 
 /// Runs `cmd` (stdin closed, output captured), killing it once `limit` has
 /// passed: then `TermError::Other("timed out")`.
-pub fn output_within(mut cmd: Command, limit: Duration) -> Result<Output, TermError> {
+pub fn output_within(cmd: Command, limit: Duration) -> Result<Output, TermError> {
+    output_within_stdin(cmd, limit, None)
+}
+
+/// Like [`output_within`], but feeds `stdin` to the child (written on its own
+/// thread, so a child that never reads cannot block the limit).
+pub fn output_within_stdin(
+    mut cmd: Command,
+    limit: Duration,
+    stdin: Option<&[u8]>,
+) -> Result<Output, TermError> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| TermError::Other(e.to_string()))?;
+    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = pipe.write_all(&bytes);
+        });
+    }
     // Drain the pipes on their own threads so a chatty child cannot block.
     let drain = |p: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
