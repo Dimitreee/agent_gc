@@ -78,8 +78,22 @@ pub struct SessionRow {
     /// Path of the session's transcript, when found.
     #[serde(skip)]
     pub transcript: Option<PathBuf>,
-    /// What a stalled session is waiting on; null when not stalled.
+    /// What a stalled session is waiting on; null when not stalled. In JSON
+    /// the tagged diagnosis plus `"text"`, the line `top` shows.
+    #[serde(serialize_with = "stall_with_text")]
     pub stall: Option<Stall>,
+}
+
+fn stall_with_text<S: serde::Serializer>(stall: &Option<Stall>, s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::Error as _;
+    let Some(st) = stall else {
+        return s.serialize_none();
+    };
+    let mut v = serde_json::to_value(st).map_err(S::Error::custom)?;
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("text".into(), serde_json::Value::String(st.to_string()));
+    }
+    serde::Serialize::serialize(&v, s)
 }
 
 pub fn load_of(ctx: Option<u32>, compactions: Option<u32>, th: Thresholds) -> Load {
@@ -1210,5 +1224,11 @@ mod tests {
         let (rows, _) = with_limits(&[install(d.path())], &procs, data.path(), d.path());
         let text = rows[0].stall.as_ref().unwrap().to_string();
         assert_eq!(text, "Bash: cargo test (8m) \u{b7} child cargo <1% CPU");
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(json["stall"]["text"], text);
+        assert_eq!(json["stall"]["Tool"]["name"], "Bash");
+        let mut idle = rows[0].clone();
+        idle.stall = None;
+        assert!(serde_json::to_value(&idle).unwrap()["stall"].is_null());
     }
 }

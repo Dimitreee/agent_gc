@@ -110,7 +110,7 @@ Typing into a session:
 - A line must start with a letter or digit (any alphabet) or one of `" ' ( [ { < «`: `/` opens slash commands (`c` is the one exception, for `/compact`), and characters like `!`, `#` or `?` switch Claude Code's input mode or open a menu. A line whose last word starts with `@` is refused too, since Enter would pick a file from the completion list instead of sending.
 - tmux and iTerm2 only. The first time, macOS asks whether your terminal may control iTerm2 (Automation); if you said no, turn it on in System Settings → Privacy & Security → Automation. For sessions in other terminals `top` shows the tty and the folder. The tmux path is implemented and unit-tested but has not been tried against a live tmux yet (iTerm2 has).
 
-`agent-gc top --json` prints one snapshot as `{ "limits": [...], "sessions": [...] }`: one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall`. It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
+`agent-gc top --json` prints one snapshot as `{ "limits": [...], "sessions": [...] }`: one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall` (the diagnosis by kind, plus `"text"`: the line shown in WAITING ON). It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
 
 ### Limits
 
