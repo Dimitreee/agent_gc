@@ -198,3 +198,18 @@ SESSION              CTX    STATUS
 - Формат файлов состояния (кроме того, что он терпим к неизвестным полям).
 - Блокировки при одновременной записи (параллельные вызовы инструментов одного агента): допустима потеря одной записи журнала, недопустим битый файл.
 - Куда именно вынести общий код установки хуков.
+
+## Проверено (2.1.326)
+
+Зонд: хук-скрипт, пишущий stdin в файл, подключён через `claude -p --settings <tmp>` из пустой папки (модель haiku, 6 запусков). Настройки пользователя не менялись.
+
+1. **Подхват хуков живой сессией — не проверено.** Без tmux и без управления интерактивной iTerm2 надёжного неинтерактивного способа нет. Принимаем «не подхватывает»: применяется запасной вариант п. 1 (`sched on` печатает «applies to new sessions / restart sessions», `top` помечает сессии без защиты). Побочный факт: в режиме `-p` `statusLine` не вызывается вовсе (файлов зонда нет), так что `rate_limits` из `statusLine` проверяется только в интерактивной сессии.
+2. **`agent_id` == `<id>` в имени файла транскрипта — подтверждено.** Вход хука субагента содержит `agent_id=a251cdadcd0ba1cc4` и `agent_type=Explore`; файл `<project>/<sessionId>/subagents/agent-a251cdadcd0ba1cc4.jsonl` (рядом `.meta.json`). У вызовов главного агента `agent_id` и `agent_type` отсутствуют. Транскрипт субагента: `dirname(transcript_path)/<session_id>/subagents/agent-<agent_id>.jsonl` (`transcript_path` в хуке — файл главной сессии `<project>/<session_id>.jsonl`). Запасной вариант не нужен. Доп.: `.meta.json` содержит `toolUseId` (id вызова `Agent` в родителе), `agentType`, `finished`. `PostToolUse` для самого `Agent` приходит сразу с `tool_response.status=async_launched` и `agentId`.
+3. **`deny` из `PreToolUse` действует во всех режимах — подтверждено.** Хук вернул `permissionDecision:"deny"`; во всех четырёх запусках `--permission-mode default|acceptEdits|bypassPermissions|auto` команда не выполнилась (маркер-файл не создан) и модель сообщила об отказе. CLI принимает `--permission-mode auto`. Запасной вариант не нужен: **`DENY_INEFFECTIVE_MODES: &[&str] = &[]`** (пустой).
+4. **`additionalContext` из `PreToolUse` доходит до модели — подтверждено.** В транскрипте появилось вложение с `rendered: "<system-reminder>PreToolUse:Bash hook additional context: …</system-reminder>"`, модель процитировала текст. Заметки идут через **`pre`**, запасной вариант (через `post`) не нужен.
+5. **p95 времени хука на транскрипте 900k — здесь не измерялось** (относится к реализации; измеряется в задаче с бенчмарком).
+
+Прочее по входу хука:
+- **`permission_mode` присутствует** во входе `PreToolUse`, `PostToolUse` и `UserPromptSubmit`. Точные строки: `default`, `acceptEdits`, `bypassPermissions`, `auto`.
+- Общие поля: `session_id`, `transcript_path`, `cwd`, `prompt_id`, `permission_mode`, `effort{level}`, `hook_event_name`, `tool_name`, `tool_input`, `tool_use_id`; у `PostToolUse` ещё `tool_response`, `duration_ms`.
+- Для субагентов дополнительно `agent_id`, `agent_type`.
