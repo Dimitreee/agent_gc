@@ -29,12 +29,10 @@ pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if v["type"] != "assistant" || v["isSidechain"] == true {
+        if !is_main_assistant(&v) {
             continue;
         }
-        // Headless SDK runs (other tools driving Claude) are not session starts
-        // a person pays for; only interactive CLI sessions count.
-        if v["entrypoint"].as_str().is_some_and(|e| e != "cli") {
+        if headless(&v) {
             return None;
         }
         let usage = &v["message"]["usage"];
@@ -47,6 +45,20 @@ pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
         return Some((session, at, tokens.min(u32::MAX as u64) as u32));
     }
     None
+}
+
+/// An assistant line of the main conversation (not a subagent's).
+fn is_main_assistant(v: &Value) -> bool {
+    v["type"] == "assistant" && v["isSidechain"] != true
+}
+
+/// Headless SDK runs (other tools driving Claude) are not session starts a
+/// person pays for; only interactive CLI sessions count. Decided by the
+/// first main assistant line; a missing entrypoint counts as interactive.
+fn headless(first_assistant: &Value) -> bool {
+    first_assistant["entrypoint"]
+        .as_str()
+        .is_some_and(|e| e != "cli")
 }
 
 /// What Claude Code actually put in context at session start, by source,
@@ -62,6 +74,11 @@ pub struct ContextSeen {
     pub agents: HashMap<String, usize>,
     /// a `skill_listing` attachment was present.
     pub listing_seen: bool,
+    /// When the newest `skill_listing` was written, if its line records it.
+    pub listing_at: Option<DateTime<Utc>>,
+    /// Some `mcp__` tool was deferred (listed by name or surfaced). Without
+    /// one, MCP tools were loaded in full and `mcp` holds instructions only.
+    pub deferred_seen: bool,
 }
 
 /// Server part of an `mcp__<server>__<tool>` tool name.
@@ -80,23 +97,37 @@ fn strings(v: &Value) -> Vec<&str> {
 /// name wins. Deferred tool lines and surfaced definitions are deduplicated by
 /// tool name and summed per server. Lines that do not parse are skipped.
 pub fn context_seen(lines: impl BufRead) -> ContextSeen {
-    let mut seen = ContextSeen::default();
-    let mut instructions: HashMap<String, usize> = HashMap::new();
-    let mut tool_lines: HashMap<String, (String, usize)> = HashMap::new();
-    let mut definitions: HashMap<String, (String, usize)> = HashMap::new();
+    let mut seen = SeenBuilder::default();
     for line in lines.lines().map_while(|l| l.ok()) {
         if !line.contains("\"attachment\"") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            seen.add(&v);
+        }
+    }
+    seen.finish()
+}
+
+/// [`ContextSeen`] built one transcript line at a time.
+#[derive(Default)]
+struct SeenBuilder {
+    seen: ContextSeen,
+    instructions: HashMap<String, usize>,
+    tool_lines: HashMap<String, (String, usize)>,
+    definitions: HashMap<String, (String, usize)>,
+}
+
+impl SeenBuilder {
+    fn add(&mut self, v: &Value) {
+        let seen = &mut self.seen;
         let a = &v["attachment"];
         match a["type"].as_str() {
             Some("mcp_instructions_delta") => {
                 let blocks = strings(&a["addedBlocks"]);
                 for (name, block) in strings(&a["addedNames"]).into_iter().zip(blocks) {
-                    instructions.insert(tool_name_part(name), block.chars().count());
+                    self.instructions
+                        .insert(tool_name_part(name), block.chars().count());
                 }
             }
             Some("deferred_tools_delta") => {
@@ -104,8 +135,10 @@ pub fn context_seen(lines: impl BufRead) -> ContextSeen {
                 for (i, text) in strings(&a["addedLines"]).into_iter().enumerate() {
                     let tool = names.get(i).copied().unwrap_or(text);
                     if let Some(server) = mcp_server_of(tool) {
+                        seen.deferred_seen = true;
                         let chars = text.chars().count() + 1;
-                        tool_lines.insert(tool.to_string(), (server.to_string(), chars));
+                        self.tool_lines
+                            .insert(tool.to_string(), (server.to_string(), chars));
                     }
                 }
                 for d in a["surfacedDefinitions"].as_array().into_iter().flatten() {
@@ -115,22 +148,32 @@ pub fn context_seen(lines: impl BufRead) -> ContextSeen {
                     if let (Some(server), Ok(json)) =
                         (mcp_server_of(tool), serde_json::to_string(&d["definition"]))
                     {
-                        definitions
+                        seen.deferred_seen = true;
+                        self.definitions
                             .insert(tool.to_string(), (server.to_string(), json.chars().count()));
                     }
                 }
             }
             Some("skill_listing") => {
                 seen.listing_seen = true;
+                if let Some(at) = v["timestamp"]
+                    .as_str()
+                    .and_then(|t| t.parse::<DateTime<Utc>>().ok())
+                {
+                    seen.listing_at = seen.listing_at.max(Some(at));
+                }
                 let content = a["content"].as_str().unwrap_or("");
                 // An entry runs from its `- <name>` line to the next entry's;
-                // descriptions can span several lines.
+                // descriptions can span several lines. A name is followed by
+                // `: ` or the line's end, so `foo` does not take `- foo:bar: …`.
                 let names = strings(&a["names"]);
                 let entry_of = |l: &str| {
                     names.iter().copied().find(|n| {
                         l.strip_prefix("- ")
                             .and_then(|r| r.strip_prefix(n))
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+                            .is_some_and(|rest| {
+                                rest.is_empty() || rest == ":" || rest.starts_with(": ")
+                            })
                     })
                 };
                 let mut current: Option<&str> = None;
@@ -153,11 +196,69 @@ pub fn context_seen(lines: impl BufRead) -> ContextSeen {
             _ => {}
         }
     }
-    seen.mcp = instructions;
-    for (server, chars) in tool_lines.values().chain(definitions.values()) {
-        *seen.mcp.entry(server.clone()).or_insert(0) += chars;
+
+    fn finish(self) -> ContextSeen {
+        let mut seen = self.seen;
+        seen.mcp = self.instructions;
+        for (server, chars) in self.tool_lines.values().chain(self.definitions.values()) {
+            *seen.mcp.entry(server.clone()).or_insert(0) += chars;
+        }
+        seen
     }
-    seen
+}
+
+/// Everything sizing needs from one session transcript, read in one pass.
+#[derive(Debug, Default)]
+pub struct SessionRead {
+    pub outputs: Vec<HookOutput>,
+    pub commands: HashSet<String>,
+    pub seen: ContextSeen,
+    /// A headless SDK session (see [`start_cost`]); reading stopped there,
+    /// so the other fields are empty.
+    pub headless: bool,
+}
+
+/// [`hook_outputs`], [`hook_commands`] and [`context_seen`] of a transcript
+/// in one pass, plus whether it is a headless session.
+pub fn read_session(lines: impl BufRead) -> SessionRead {
+    let mut out = SessionRead::default();
+    let mut seen = SeenBuilder::default();
+    let mut answered = false;
+    for line in lines.lines().map_while(|l| l.ok()) {
+        let attachment = line.contains("\"attachment\"");
+        let hook = line.contains("\"hook_");
+        let assistant = !answered && line.contains("\"assistant\"");
+        if !(attachment || hook || assistant) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if assistant && is_main_assistant(&v) {
+            answered = true;
+            if headless(&v) {
+                return SessionRead {
+                    headless: true,
+                    ..Default::default()
+                };
+            }
+        }
+        if hook {
+            if line.contains("\"command\"") {
+                if let Some(c) = hook_command_of(&v) {
+                    out.commands.insert(c);
+                }
+            }
+            if let Some(o) = hook_output_of(&v) {
+                out.outputs.push(o);
+            }
+        }
+        if attachment {
+            seen.add(&v);
+        }
+    }
+    out.seen = seen.finish();
+    out
 }
 
 /// The part of a successful hook's output that reaches the model. JSON output
@@ -184,34 +285,39 @@ pub fn hook_outputs(lines: impl BufRead) -> Vec<HookOutput> {
         .map_while(|l| l.ok())
         .filter(|l| l.contains("\"hook_"))
         .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
-        .filter(|v| v["type"] == "attachment")
-        .filter_map(|v| {
-            let a = &v["attachment"];
-            let kind = a["type"].as_str()?;
-            if kind != "hook_additional_context" && kind != "hook_success" {
-                return None;
-            }
-            let event = a["hookEvent"].as_str().unwrap_or_default();
-            let raw = a["content"]
-                .as_str()
-                .filter(|t| !t.is_empty())
-                .or_else(|| a["stdout"].as_str())?;
-            let text = if kind == "hook_additional_context" {
-                raw.to_string()
-            } else {
-                model_visible(event, raw)?
-            };
-            if text.is_empty() {
-                return None;
-            }
-            Some(HookOutput {
-                event: event.to_string(),
-                name: a["hookName"].as_str().unwrap_or_default().to_string(),
-                command: a["command"].as_str().map(String::from),
-                text,
-            })
-        })
+        .filter_map(|v| hook_output_of(&v))
         .collect()
+}
+
+/// The model-visible hook output of one transcript line, if it has any.
+fn hook_output_of(v: &Value) -> Option<HookOutput> {
+    if v["type"] != "attachment" {
+        return None;
+    }
+    let a = &v["attachment"];
+    let kind = a["type"].as_str()?;
+    if kind != "hook_additional_context" && kind != "hook_success" {
+        return None;
+    }
+    let event = a["hookEvent"].as_str().unwrap_or_default();
+    let raw = a["content"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .or_else(|| a["stdout"].as_str())?;
+    let text = if kind == "hook_additional_context" {
+        raw.to_string()
+    } else {
+        model_visible(event, raw)?
+    };
+    if text.is_empty() {
+        return None;
+    }
+    Some(HookOutput {
+        event: event.to_string(),
+        name: a["hookName"].as_str().unwrap_or_default().to_string(),
+        command: a["command"].as_str().map(String::from),
+        text,
+    })
 }
 
 /// Commands of every hook that ran, whether or not it printed anything.
@@ -221,8 +327,12 @@ pub fn hook_commands(lines: impl BufRead) -> HashSet<String> {
         .map_while(|l| l.ok())
         .filter(|l| l.contains("\"hook_") && l.contains("\"command\""))
         .filter_map(|l| serde_json::from_str::<Value>(&l).ok())
-        .filter_map(|v| v["attachment"]["command"].as_str().map(String::from))
+        .filter_map(|v| hook_command_of(&v))
         .collect()
+}
+
+fn hook_command_of(v: &Value) -> Option<String> {
+    v["attachment"]["command"].as_str().map(String::from)
 }
 
 /// Median start cost over the 7 days before `now`.
@@ -622,6 +732,78 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn context_seen_skill_name_is_not_a_prefix_of_another() {
+        let l = attach(
+            r#"{"type":"skill_listing","content":"- foo: a\n- foo:bar: b","names":["foo","foo:bar"]}"#,
+        );
+        let seen = seen_of(&[l]);
+        assert_eq!(seen.skills["foo"], "- foo: a".len() + 1);
+        assert_eq!(seen.skills["foo:bar"], "- foo:bar: b".len() + 1);
+    }
+
+    #[test]
+    fn context_seen_records_listing_time() {
+        let l = r#"{"type":"attachment","timestamp":"2026-12-01T21:41:22.744Z","attachment":{"type":"skill_listing","content":"- a: x","names":["a"]}}"#;
+        let seen = seen_of(&[l.to_string()]);
+        assert_eq!(
+            seen.listing_at.unwrap().to_rfc3339(),
+            "2026-12-01T21:41:22.744+00:00"
+        );
+        let untimed = attach(r#"{"type":"skill_listing","content":"- a: x","names":["a"]}"#);
+        assert_eq!(seen_of(&[untimed]).listing_at, None);
+    }
+
+    #[test]
+    fn context_seen_notes_whether_mcp_tools_were_deferred() {
+        let instr = attach(
+            r#"{"type":"mcp_instructions_delta","addedNames":["srv"],"addedBlocks":["abc"]}"#,
+        );
+        let builtin = attach(r#"{"type":"deferred_tools_delta","addedLines":["CronCreate"]}"#);
+        assert!(!seen_of(&[instr.clone(), builtin.clone()]).deferred_seen);
+        let mcp = attach(r#"{"type":"deferred_tools_delta","addedLines":["mcp__srv__a"]}"#);
+        assert!(seen_of(&[instr, builtin, mcp]).deferred_seen);
+    }
+
+    #[test]
+    fn read_session_reads_everything_in_one_pass() {
+        let ctx = r#"{"type":"attachment","attachment":{"type":"hook_additional_context","hookEvent":"SessionStart","hookName":"SessionStart","command":"start-hook","content":"hello"}}"#;
+        let ran = r#"{"type":"attachment","attachment":{"type":"hook_success","hookEvent":"PreToolUse","hookName":"PreToolUse","command":"quiet","content":"","stdout":""}}"#;
+        let instr = attach(
+            r#"{"type":"mcp_instructions_delta","addedNames":["srv"],"addedBlocks":["abc"]}"#,
+        );
+        let text = [
+            ctx.to_string(),
+            ran.to_string(),
+            instr,
+            ASSISTANT.to_string(),
+        ]
+        .join("\n");
+        let r = read_session(Cursor::new(text.clone()));
+        assert!(!r.headless);
+        assert_eq!(r.outputs, hook_outputs(Cursor::new(text.clone())));
+        assert_eq!(r.commands, hook_commands(Cursor::new(text.clone())));
+        assert_eq!(r.seen, context_seen(Cursor::new(text)));
+        assert_eq!(r.outputs.len(), 1);
+        assert_eq!(r.commands.len(), 2);
+        assert_eq!(r.seen.mcp["srv"], 3);
+    }
+
+    #[test]
+    fn read_session_flags_headless_sessions() {
+        let with = |entry: &str| {
+            ASSISTANT.replace(
+                r#""isSidechain":false"#,
+                &format!(r#""isSidechain":false,"entrypoint":"{entry}""#),
+            )
+        };
+        assert!(read_session(Cursor::new(with("sdk-cli"))).headless);
+        assert!(!read_session(Cursor::new(with("cli"))).headless);
+        assert!(!read_session(Cursor::new(ASSISTANT)).headless);
+        // A session not answered yet (no assistant line) is not headless.
+        assert!(!read_session(Cursor::new(r#"{"type":"user"}"#)).headless);
+    }
+
+    #[test]
     fn context_seen_agent_lines_align_by_index() {
         let l = attach(
             r#"{"type":"agent_listing_delta","addedTypes":["x","y"],"addedLines":["- x: one","- y: two2"]}"#,
@@ -659,6 +841,12 @@ pub(crate) mod tests {
         assert!((3120..=4680).contains(&unused), "unused {unused}");
         let heavy = measured_tokens(baseline.mcp["heavy"]);
         assert!((2000..=3000).contains(&heavy), "heavy {heavy}");
+        // The only skills-only data point: switching off 81 unused skills
+        // saved about 0.8k. Noisier than the MCP points, hence ±30%.
+        let skills = |s: &ContextSeen| s.skills.values().sum::<usize>();
+        let off = load("all_unused_off");
+        let skills_only = measured_tokens(skills(&baseline) - skills(&off));
+        assert!((560..=1040).contains(&skills_only), "skills {skills_only}");
     }
 
     #[test]
