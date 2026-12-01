@@ -448,7 +448,7 @@ mod tests {
         );
         let ok = FakeTerm(
             Where::Tmux {
-                pane: "main:1.0".into(),
+                pane: "%1".into(),
             },
             None,
         );

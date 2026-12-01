@@ -37,9 +37,11 @@ pub trait TerminalBackend {
 /// Real implementation shelling out to `tmux` and `osascript`.
 pub struct SystemTerminals;
 
-const TMUX_LIST_FORMAT: &str = "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}";
+/// `#{pane_id}` (`%N`) is stable for the pane's lifetime, unlike
+/// `session:window.pane`, which shifts when windows are renumbered or moved.
+const TMUX_LIST_FORMAT: &str = "#{pane_tty} #{pane_id}";
 
-/// Finds the pane id (`session:window.pane`) whose `pane_tty` is `/dev/<tty>`.
+/// Finds the pane id (`%N`) whose `pane_tty` is `/dev/<tty>`.
 pub fn tmux_pane_for(list_panes_out: &str, tty: &str) -> Option<String> {
     let want = format!("/dev/{tty}");
     list_panes_out.lines().find_map(|line| {
@@ -248,15 +250,22 @@ mod tests {
 
     #[test]
     fn tmux_pane_found_by_tty() {
-        let out = "/dev/ttys001 main:0.0\n/dev/ttys011 work:2.1\n";
-        assert_eq!(tmux_pane_for(out, "ttys011"), Some("work:2.1".to_string()));
+        let out = "/dev/ttys001 %0\n/dev/ttys011 %17\n";
+        assert_eq!(tmux_pane_for(out, "ttys011"), Some("%17".to_string()));
+    }
+
+    #[test]
+    fn tmux_list_format_uses_stable_pane_id() {
+        assert_eq!(TMUX_LIST_FORMAT, "#{pane_tty} #{pane_id}");
+        let a = tmux_send_args("%17", &Key::Enter);
+        assert_eq!(a, ["send-keys", "-t", "%17", "Enter"]);
     }
 
     #[test]
     fn tmux_pane_missing_is_none() {
-        let out = "/dev/ttys001 main:0.0\n";
+        let out = "/dev/ttys001 %0\n";
         assert_eq!(tmux_pane_for(out, "ttys011"), None);
-        assert_eq!(tmux_pane_for("/dev/ttys0011 a:0.0\n", "ttys001"), None);
+        assert_eq!(tmux_pane_for("/dev/ttys0011 %3\n", "ttys001"), None);
         assert_eq!(tmux_pane_for("", "ttys011"), None);
     }
 
@@ -296,7 +305,7 @@ mod tests {
 
     #[test]
     fn tmux_text_starting_with_dash_is_literal() {
-        let a = tmux_send_args("m:0.0", &Key::Text("- fix the bullet".into()));
+        let a = tmux_send_args("%0", &Key::Text("- fix the bullet".into()));
         let n = a.len();
         assert_eq!(a[n - 2], "--");
         assert_eq!(a[n - 1], "- fix the bullet");
