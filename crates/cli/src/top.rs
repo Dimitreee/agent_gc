@@ -14,7 +14,7 @@ use agent_gc_core::top::cc_settings::{stash_key, vim_mode};
 use agent_gc_core::top::send::{send, SendError, SendOutcome, Waits};
 use agent_gc_core::top::sessions::read_sessions;
 use agent_gc_core::top::snapshot::{AgentRow, Load, SessionRow, Thresholds, Top};
-use agent_gc_core::top::terminal::{SystemTerminals, TermError, TerminalBackend, Where};
+use agent_gc_core::top::terminal::{Key, SystemTerminals, TermError, TerminalBackend, Where};
 use agent_gc_core::top::transcript::TAIL_BYTES;
 use agent_gc_core::{AgentKind, Installation};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -156,6 +156,10 @@ pub struct TopScreen {
     pub input: Option<Input>,
     /// Name of the session a send is running for.
     pub sending: Option<String>,
+    /// The running send has typed and submitted its message.
+    pub submitted: bool,
+    /// A jump to a session's terminal is running.
+    pub focusing: bool,
     /// (title, lines) of an open transcript tail.
     pub tail: Option<(String, Vec<String>)>,
     pub show_service: bool,
@@ -174,6 +178,8 @@ impl TopScreen {
             status: String::new(),
             input: None,
             sending: None,
+            submitted: false,
+            focusing: false,
             tail: None,
             show_service: false,
             folded: HashSet::new(),
@@ -214,8 +220,28 @@ impl TopScreen {
             .collect();
     }
 
+    pub fn send_submitted(&mut self) {
+        self.submitted = self.sending.is_some();
+    }
+
+    pub fn focus_done(&mut self, msg: String) {
+        self.focusing = false;
+        self.status = msg;
+    }
+
+    /// Bracketed paste: goes into the input line only, control characters
+    /// (newlines included) as spaces, so a paste never submits or acts as keys.
+    pub fn on_paste(&mut self, text: &str) {
+        if let Some(input) = self.input.as_mut() {
+            input
+                .buf
+                .extend(text.chars().map(|c| if c.is_control() { ' ' } else { c }));
+        }
+    }
+
     pub fn send_done(&mut self, msg: String) {
         self.sending = None;
+        self.submitted = false;
         self.status = msg;
     }
 
@@ -265,15 +291,18 @@ impl TopScreen {
 
     pub fn on_key(&mut self, key: KeyEvent) -> TopAction {
         // Raw mode delivers ctrl+c as a key: it quits (or cancels input); other
-        // ctrl combinations must never reach s / c.
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code != KeyCode::Char('c') {
+        // ctrl and alt (Option as Meta) combinations must never reach s / c.
+        let armed = std::mem::take(&mut self.quit_armed);
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            let ctrl_c =
+                key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c');
+            if !ctrl_c || self.input.take().is_some() || self.tail.take().is_some() {
                 return TopAction::None;
             }
-            if self.input.take().is_some() || self.tail.take().is_some() {
-                return TopAction::None;
-            }
-            return TopAction::Quit;
+            return self.quit(armed);
         }
         if self.tail.is_some() {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
@@ -284,7 +313,6 @@ impl TopScreen {
         if self.input.is_some() {
             return self.on_input_key(key);
         }
-        let armed = std::mem::take(&mut self.quit_armed);
         let rows = self.rows();
         let cur = self.cursor(&rows);
         let sels: Vec<Sel> = rows.iter().map(|r| r.sel.clone()).collect();
@@ -303,16 +331,7 @@ impl TopScreen {
             return TopAction::None;
         }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => match &self.sending {
-                Some(name) if !armed => {
-                    self.quit_armed = true;
-                    self.status = format!(
-                        "a send to {name} is in progress; q again to quit (its draft may keep a \".\")"
-                    );
-                    TopAction::None
-                }
-                _ => TopAction::Quit,
-            },
+            KeyCode::Char('q') | KeyCode::Esc => self.quit(armed),
             KeyCode::Char('h') => {
                 self.show_service = !self.show_service;
                 TopAction::ToggleService
@@ -321,6 +340,25 @@ impl TopScreen {
                 Some((si, sel)) => self.on_row_key(key, si, sel),
                 None => TopAction::None,
             },
+        }
+    }
+
+    /// Quit, unless a send is running: refused while it types, then asks once.
+    fn quit(&mut self, armed: bool) -> TopAction {
+        match &self.sending {
+            None => TopAction::Quit,
+            Some(name) if !self.submitted => {
+                self.status = format!("wait: the message is being typed into {name}");
+                TopAction::None
+            }
+            Some(_) if armed => TopAction::Quit,
+            Some(name) => {
+                self.quit_armed = true;
+                self.status = format!(
+                    "a send to {name} is in progress; press q again to quit (its draft may keep a \".\")"
+                );
+                TopAction::None
+            }
         }
     }
 
@@ -355,14 +393,19 @@ impl TopScreen {
                 self.status = ENDED.into();
                 TopAction::None
             }
-            (KeyCode::Enter, Sel::Session(_)) => TopAction::Focus(si),
+            (KeyCode::Enter, Sel::Session(_)) if self.focusing => TopAction::None,
+            (KeyCode::Enter, Sel::Session(_)) => {
+                self.focusing = true;
+                self.status = "switching…".into();
+                TopAction::Focus(si)
+            }
             (KeyCode::Char('s'), _) if self.sending.is_some() => {
                 self.status = IN_PROGRESS.into();
                 TopAction::None
             }
             (KeyCode::Char('s'), _) => {
                 let buf = match &sel {
-                    Sel::Agent(_, id) => format!("агент {id}: "),
+                    Sel::Agent(_, id) => format!("agent {id}: "),
                     _ => String::new(),
                 };
                 self.input = Some(Input { buf, key: k });
@@ -384,6 +427,7 @@ impl TopScreen {
         let name = self.sessions[si].row.name.clone();
         self.status = format!("sending to {name}…");
         self.sending = Some(name);
+        self.submitted = false;
     }
 
     fn on_input_key(&mut self, key: KeyEvent) -> TopAction {
@@ -866,7 +910,37 @@ const PROCS_EVERY: StdDuration = StdDuration::from_secs(5);
 
 /// Runs one send on its own thread (it can wait up to 10 minutes for the
 /// session to go idle again) and reports the status line text on `tx`.
-fn spawn_send(tx: Sender<String>, row: SessionRow, dir: PathBuf, home: PathBuf, text: String) {
+/// What a send thread reports to the screen.
+enum SendEvent {
+    /// The message is typed and submitted (the first `term.send` returned).
+    Submitted,
+    Done(String),
+}
+
+/// Real terminals; reports `Submitted` once the first `send` (stash, text,
+/// Enter) has returned without error.
+struct Reporting {
+    tx: Sender<SendEvent>,
+    told: std::cell::Cell<bool>,
+}
+
+impl TerminalBackend for Reporting {
+    fn locate(&self, tty: &str) -> Where {
+        SystemTerminals.locate(tty)
+    }
+    fn focus(&self, w: &Where) -> Result<(), TermError> {
+        SystemTerminals.focus(w)
+    }
+    fn send(&self, w: &Where, keys: &[Key]) -> Result<(), TermError> {
+        let r = SystemTerminals.send(w, keys);
+        if r.is_ok() && !self.told.replace(true) {
+            let _ = self.tx.send(SendEvent::Submitted);
+        }
+        r
+    }
+}
+
+fn spawn_send(tx: Sender<SendEvent>, row: SessionRow, dir: PathBuf, home: PathBuf, text: String) {
     std::thread::spawn(move || {
         let vim = vim_mode(&dir, &home);
         let stash = stash_key(&dir);
@@ -882,8 +956,12 @@ fn spawn_send(tx: Sender<String>, row: SessionRow, dir: PathBuf, home: PathBuf, 
                 .find(|s| Some(s.pid) == row.pid)
                 .map(|s| s.status)
         };
+        let term = Reporting {
+            tx: tx.clone(),
+            told: std::cell::Cell::new(false),
+        };
         let r = send(
-            &SystemTerminals,
+            &term,
             &row,
             &mut recheck,
             &text,
@@ -892,7 +970,7 @@ fn spawn_send(tx: Sender<String>, row: SessionRow, dir: PathBuf, home: PathBuf, 
             &Waits::default(),
             &mut std::thread::sleep,
         );
-        let _ = tx.send(outcome_message(&row.name, &r));
+        let _ = tx.send(SendEvent::Done(outcome_message(&row.name, &r)));
     });
 }
 
@@ -900,7 +978,10 @@ fn spawn_send(tx: Sender<String>, row: SessionRow, dir: PathBuf, home: PathBuf, 
 /// at least every 2 s, until `q`.
 pub fn run(engine: &Engine) -> anyhow::Result<()> {
     use agent_gc_core::live::watch::FsWatcher;
-    use ratatui::crossterm::event::{self, Event, KeyEventKind};
+    use ratatui::crossterm::event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    };
+    use ratatui::crossterm::execute;
     anyhow::ensure!(
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
         "agent-gc top needs a terminal; use agent-gc top --json"
@@ -919,25 +1000,36 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     let mut screen = TopScreen::new(snapshot(&mut top, &installs, th), Utc::now());
     screen.home = engine.home.clone();
     let (tx, rx) = channel();
+    let (focus_tx, focus_rx) = channel::<String>();
     let mut terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        hook(info);
+    }));
     let result = (|| -> anyhow::Result<()> {
         let mut last = Instant::now();
         let mut changed = false;
         loop {
             terminal.draw(|f| draw(f, &screen))?;
             if event::poll(StdDuration::from_millis(250))? {
-                if let Event::Key(key) = event::read()? {
+                let ev = event::read()?;
+                if let Event::Paste(text) = &ev {
+                    screen.on_paste(text);
+                }
+                if let Event::Key(key) = ev {
                     if key.kind == KeyEventKind::Press {
                         match screen.on_key(key) {
                             TopAction::Quit => return Ok(()),
                             TopAction::Focus(i) => {
-                                screen.status = "switching…".into();
-                                terminal.draw(|f| draw(f, &screen))?;
-                                screen.status = focus_message(
-                                    &SystemTerminals,
-                                    &screen.sessions[i].row,
-                                    &engine.home,
-                                );
+                                // osascript may sit behind the macOS Automation prompt.
+                                let (row, home) =
+                                    (screen.sessions[i].row.clone(), engine.home.clone());
+                                let tx = focus_tx.clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(focus_message(&SystemTerminals, &row, &home));
+                                });
                             }
                             TopAction::Send { row, text } => {
                                 start(&screen, &installs, row, text, &tx, &engine.home)
@@ -965,8 +1057,14 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                     }
                 }
             }
-            if let Ok(msg) = rx.try_recv() {
-                screen.send_done(msg);
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    SendEvent::Submitted => screen.send_submitted(),
+                    SendEvent::Done(msg) => screen.send_done(msg),
+                }
+            }
+            if let Ok(msg) = focus_rx.try_recv() {
+                screen.focus_done(msg);
             }
             changed |= watcher.as_ref().is_some_and(FsWatcher::changed);
             let age = last.elapsed();
@@ -978,7 +1076,13 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
             }
         }
     })();
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
+    if let Some(name) = &screen.sending {
+        eprintln!(
+            "agent-gc: left while sending to {name} — its draft may end with \".\" or still be in Claude Code's stash (ctrl+s on an empty prompt restores it)"
+        );
+    }
     result
 }
 
@@ -987,7 +1091,7 @@ fn start(
     installs: &[Installation],
     row: usize,
     text: String,
-    tx: &Sender<String>,
+    tx: &Sender<SendEvent>,
     home: &Path,
 ) {
     let row = screen.sessions[row].row.clone();
@@ -1152,6 +1256,7 @@ mod tests {
     fn enter_on_session_focuses_on_agent_shows_tail() {
         let mut s = TopScreen::new(two(), t0());
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(0));
+        s.focus_done(String::new());
         s.on_key(key(KeyCode::Down));
         assert_eq!(
             s.on_key(key(KeyCode::Enter)),
@@ -1159,6 +1264,7 @@ mod tests {
         );
         s.on_key(key(KeyCode::Char('j')));
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(1));
+        s.focus_done(String::new());
         s.on_key(key(KeyCode::Char('k')));
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(0));
@@ -1180,14 +1286,14 @@ mod tests {
         s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::StartInput(0));
         let input = s.input.as_ref().unwrap();
-        assert!(input.buf.starts_with("агент ac9ed17e: "), "{}", input.buf);
+        assert!(input.buf.starts_with("agent ac9ed17e: "), "{}", input.buf);
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
         s.on_key(key(KeyCode::Backspace));
         for c in "hi".chars() {
             s.on_key(key(KeyCode::Char(c)));
         }
         assert!(
-            text(&s).contains("to emcd-18: агент ac9ed17e: hi"),
+            text(&s).contains("to emcd-18: agent ac9ed17e: hi"),
             "{}",
             text(&s)
         );
@@ -1195,7 +1301,7 @@ mod tests {
             s.on_key(key(KeyCode::Enter)),
             TopAction::Send {
                 row: 0,
-                text: "агент ac9ed17e: hi".into()
+                text: "agent ac9ed17e: hi".into()
             }
         );
         assert!(s.input.is_none());
@@ -1245,6 +1351,7 @@ mod tests {
     fn q_while_sending_asks_twice() {
         let mut s = TopScreen::new(two(), t0());
         s.on_key(key(KeyCode::Char('c')));
+        s.send_submitted();
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
         assert!(s.status.contains("q again"), "{}", s.status);
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
@@ -1263,6 +1370,94 @@ mod tests {
         s.on_key(key(KeyCode::Char('s')));
         assert_eq!(s.on_key(ctrl('c')), TopAction::None);
         assert!(s.input.is_none(), "ctrl+c cancels the input");
+    }
+
+    #[test]
+    fn ctrl_c_during_send_needs_confirmation() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
+        s.send_submitted();
+        assert_eq!(s.on_key(ctrl_c), TopAction::None);
+        assert!(s.status.contains("again"), "{}", s.status);
+        assert_eq!(s.on_key(ctrl_c), TopAction::Quit);
+    }
+
+    #[test]
+    fn quit_refused_before_submitted() {
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('c')));
+        let wait = "wait: the message is being typed into emcd-18";
+        for k in [
+            key(KeyCode::Char('q')),
+            key(KeyCode::Char('q')),
+            ctrl_c,
+            ctrl_c,
+        ] {
+            assert_eq!(s.on_key(k), TopAction::None);
+            assert_eq!(s.status, wait);
+        }
+        s.send_submitted();
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('c')));
+        s.send_done("session is busy".into());
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
+    }
+
+    #[test]
+    fn second_enter_while_focusing_is_ignored() {
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(0));
+        assert_eq!(s.status, "switching…");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::None);
+        s.on_key(key(KeyCode::Down));
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::None);
+        s.focus_done("session is in ttys011, folder ~/EMCD".into());
+        assert_eq!(s.status, "session is in ttys011, folder ~/EMCD");
+        assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(1));
+    }
+
+    #[test]
+    fn paste_appends_to_input_without_sending() {
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('s')));
+        s.on_key(key(KeyCode::Char('>')));
+        s.on_paste("line one\nline two\r\n\tc");
+        assert_eq!(s.input.as_ref().unwrap().buf, ">line one line two   c");
+        assert!(s.sending.is_none());
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            TopAction::Send {
+                row: 0,
+                text: ">line one line two   c".into()
+            }
+        );
+    }
+
+    #[test]
+    fn paste_outside_input_is_ignored() {
+        let mut s = TopScreen::new(two(), t0());
+        s.on_paste("c\nq\n");
+        assert!(s.input.is_none());
+        assert!(s.sending.is_none());
+        assert_eq!(s.status, "");
+    }
+
+    #[test]
+    fn alt_c_does_not_compact() {
+        let alt = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(alt('c')), TopAction::None);
+        assert_eq!(s.on_key(alt('s')), TopAction::None);
+        assert_eq!(s.on_key(alt('q')), TopAction::None);
+        assert!(s.sending.is_none() && s.input.is_none());
+        s.on_key(key(KeyCode::Char('s')));
+        s.on_key(alt('x'));
+        assert_eq!(s.input.as_ref().unwrap().buf, "");
     }
 
     #[test]
