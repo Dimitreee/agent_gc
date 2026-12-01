@@ -304,10 +304,7 @@ pub fn draw(f: &mut Frame, s: &Screen) {
                 .any(|f| !matches!(f, Flag::Unused { .. } | Flag::Remote));
             ListItem::new(Line::from(vec![
                 Span::styled(format!("{mark} {name:<32.32} "), style),
-                Span::styled(
-                    format!("{:>6}  ", format!("≈{}", crate::tokens(src.tokens))),
-                    dim,
-                ),
+                Span::styled(format!("{:>6}  ", token_cell(src)), dim),
                 Span::styled(
                     notes,
                     if warn {
@@ -621,6 +618,15 @@ pub fn flag_text(f: &Flag) -> String {
     }
 }
 
+/// Token cost of a row; `≈` only when it is an estimate.
+fn token_cell(src: &Source) -> String {
+    if src.approx {
+        format!("≈{}", crate::tokens(src.tokens))
+    } else {
+        crate::tokens(src.tokens)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,6 +642,15 @@ mod tests {
             "loaded while disabled, duplicate"
         );
         assert_eq!(flags_text(&[Flag::Unused { days: 30 }]), "unused 30 days");
+    }
+
+    #[test]
+    fn tui_row_marks_only_estimates() {
+        let mut s = src("meshy", 19_000, true, true);
+        s.approx = false;
+        assert!(!token_cell(&s).contains('≈'));
+        s.approx = true;
+        assert!(token_cell(&s).starts_with('≈'));
     }
 
     fn src(id: &str, tokens: u32, enabled: bool, toggleable: bool) -> Source {

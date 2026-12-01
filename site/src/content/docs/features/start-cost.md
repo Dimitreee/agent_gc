@@ -3,7 +3,7 @@ title: "Start cost & context sources"
 description: "Measure what a session start really costs, see where it goes, and switch sources off and back on."
 ---
 
-Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP tool schemas, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.
+Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP servers, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.
 
 ## Measure
 
@@ -11,15 +11,16 @@ Agent GC measures what a session start really costs, from your agent's own trans
 
 ```
 ~/.claude — 68k tokens at session start
-  [on ] ≈   19k  meshy  unused 30 days
-  [on ] ≈   18k  system & other
-  [on ] ≈    5k  serena  unused 30 days
-  [on ] ≈    4k  superpowers-ccg@superpowers-ccg-marketplace  duplicate
+  [on ] ≈   39k  system & other
+  [on ]      9k  superpowers-ccg@superpowers-ccg-marketplace  duplicate
+  [on ]      3k  claude-mem@thedotmack
+  [on ]      2k  meshy  unused 30 days
+  [on ]      2k  serena  unused 30 days
 ```
 
 ## See where it goes
 
-Every plugin, skill, MCP server and hook is listed, heaviest first, with notes:
+Every plugin, skill, MCP server and hook is listed, heaviest first. Its share is read from what your agent put in context in recent sessions: MCP instructions and deferred tool names (most tool schemas are deferred and load only when used), skill listing lines, agent lines. A source not seen recently is estimated and marked `≈`, and so is "system & other", the part no source explains. The notes:
 
 | Note | Meaning |
 |---|---|
@@ -27,7 +28,7 @@ Every plugin, skill, MCP server and hook is listed, heaviest first, with notes:
 | not connecting | an MCP server that fails to start, but is still configured |
 | unused 30 days | not used in any session for 30 days |
 | loaded while disabled | switched off in settings, but its context is still loaded |
-| remote | a remote MCP server — its tools are not counted, since Agent GC makes no network calls |
+| remote | a remote MCP server — Agent GC makes no network calls, so it counts only once a recent session has shown what it loads |
 
 ## Switch off and back on
 

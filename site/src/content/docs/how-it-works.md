@@ -31,7 +31,7 @@ When an agent exits, its stdio MCP servers are re-parented to `launchd`/`init` a
 - Worktrees that agents create for parallel work outlive their branches.
 
 **Context.**
-- Every enabled plugin, skill description, MCP tool schema, hook output and `CLAUDE.md` import is paid for at the start of every session. Users rarely see the total, and even more rarely see what it is made of.
+- Every enabled plugin, skill description, MCP server, hook output and `CLAUDE.md` import is paid for at the start of every session. Users rarely see the total, and even more rarely see what it is made of.
 
 The two problems need different treatment:
 - **Leftovers** can be collected automatically, but only if the collector is provably conservative.
@@ -222,28 +222,31 @@ Agent GC does not estimate the start cost; it reads it. The first assistant mess
 - Headless sessions (`entrypoint` other than `cli`) are excluded, because they are started by tools with a different context.
 - The headline is the median of the last 7 days; the trend is weekly over 8 weeks.
 
-Each source of that context is listed with an estimate:
-- plugins;
-- skills;
-- MCP servers, measured by probing `initialize` and `tools/list` in parallel, cached for 24 h;
-- hooks, measured from their recorded output;
-- `CLAUDE.md` with its imports.
+Each source of that context is listed with its share, read from the same transcripts. Claude Code records what it put in context as attachments, and the 5 newest interactive sessions show, per source:
+- MCP servers: their instructions and deferred tool names (tool schemas are mostly deferred and load only when a tool is used);
+- skills: their lines in the skill listing;
+- plugins: their MCP servers and agent lines.
 
-The estimates are scaled down to the measured total when they would exceed it. Sources are flagged as *duplicate*, *not connecting*, *unused for N days*, *loaded while disabled* or *remote*.
+Characters become tokens at 2.05 per token, calibrated against an A/B run (the same session start with a source on and off). Everything else is an estimate and is marked `≈`:
+- a source not seen in those sessions: an MCP server from its tool names, found by probing `initialize` and `tools/list` in parallel (cached for 24 h); a skill from its `SKILL.md`;
+- a server whose tools were loaded in full (no deferred tools in that session): its instructions plus its probed schema;
+- hook output (a settings hook's or a plugin's), from its recorded text, and `CLAUDE.md` with its imports.
+
+A switched-off source counts 0. The sources are scaled down to the measured total when they would exceed it, and a scaled row is marked `≈` too. Sources are flagged as *duplicate*, *not connecting*, *unused for N days*, *loaded while disabled* or *remote*.
 
 Turning a source off is reversible:
 - plugins and skills use the agent's own settings;
 - MCP servers and hooks are moved to a stash, and the config is edited atomically with a backup, retried if the agent wrote the file in between, with symlinks and key order preserved.
 
 Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Switching off sources needs its own confirmation (`auto_switch_off_confirmed`) for users who confirmed automatic mode before this version; without it the heap is not registered and takes nothing. This is the context-source heap of §4: it runs in the old generation, so a source is checked when its 30 days run out and in the daily old collection, never while an agent of the machine runs.
-- **Visible.** Each switch-off is a graveyard entry (installation, source, tokens). The app and the TUI list it with *Bring back*; `agent-gc scan` prints `switched off automatically: meshy (16k) · agent-gc restore <id>` per installation, and today's summary counts it (`switched off N · ≈Xk`).
+- **Visible.** Each switch-off is a graveyard entry (installation, source, tokens). The app and the TUI list it with *Bring back*; `agent-gc scan` prints `switched off automatically: meshy (2k) · agent-gc restore <id>` per installation, and today's summary counts it (`switched off N · ≈Xk`).
 - **Undoable in one step.** `agent-gc restore <id>` switches the source back on and marks it *spared*: it is never taken automatically again, though the user can still switch it off by hand. When the 30 days of the entry expire, the source stays off and can be switched on from the source list.
 - **Budget.** `agent-gc budget <install-id> <tokens>|off` sets an optional start-up budget: only the heaviest unused sources are switched off, until the start cost fits.
-- **Notice (opt-in).** `agent-gc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 16k tokens). `agent-gc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
+- **Notice (opt-in).** `agent-gc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 2k tokens). `agent-gc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
 
 ### 8.1 Repository budget
 
-A repository can set `max_start_tokens` in `.agent-gc.toml`. Sessions are attributed to a repository by the `cwd` recorded in the first line of a transcript (the project folder name is a lossy encoding of the path, so it only selects which folders to open and the `cwd` decides). The repository's start cost is the median of its sessions in the last 7 days, or of its last 10 when fewer than 3 are recent, per installation. Sources carry a scope: the repository's own files (`CLAUDE.md`, `.claude/CLAUDE.md`, `.claude/skills`, `.mcp.json`, project hooks) are the repo part; everything else belongs to the machine. A `.mcp.json` server counts only where Claude Code loads it: approved (`enableAllProjectMcpServers` or `enabledMcpjsonServers`) and not in `disabledMcpjsonServers`, per installation; it is sized by its tool schema like a machine server, started from the repository's root as Claude Code starts it (a relative command such as `./scripts/mcp.sh` resolves there, never in the folder Agent GC runs in) and cached per repository, and an unapproved server is never started. Among the heaviest machine sources, an MCP server configured for another project folder is left out, since it never loads in this repository. The machine part is the measured total minus the repo part, which makes it an estimate on top of a measured total.
+A repository can set `max_start_tokens` in `.agent-gc.toml`. Sessions are attributed to a repository by the `cwd` recorded in the first line of a transcript (the project folder name is a lossy encoding of the path, so it only selects which folders to open and the `cwd` decides). The repository's start cost is the median of its sessions in the last 7 days, or of its last 10 when fewer than 3 are recent, per installation. Sources carry a scope: the repository's own files (`CLAUDE.md`, `.claude/CLAUDE.md`, `.claude/skills`, `.mcp.json`, project hooks) are the repo part; everything else belongs to the machine. A `.mcp.json` server counts only where Claude Code loads it: approved (`enableAllProjectMcpServers` or `enabledMcpjsonServers`) and not in `disabledMcpjsonServers`, per installation; it is estimated from its full tool schema (probed, not read from sessions like a machine server), started from the repository's root as Claude Code starts it (a relative command such as `./scripts/mcp.sh` resolves there, never in the folder Agent GC runs in) and cached per repository, and an unapproved server is never started. Among the heaviest machine sources, an MCP server configured for another project folder is left out, since it never loads in this repository. The machine part is the measured total minus the repo part, which makes it an estimate on top of a measured total.
 
 The result is a warning, never a lever: it appears in `scan`, in the tray (repositories seen in transcripts of the last 30 days, the budget file read before any transcript is opened), in `agent-gc budget repo`, and at session start through the opt-in hook, which reads `cwd` and `transcript_path` from its stdin. The hook runs before every session, so it takes a cheap path: only its own installation, only the repository's own transcripts (other project folders only when an earlier full run learnt they hold its sessions), cached MCP probe results only (nothing is started; an unprobed server counts its config length or nothing), and no calibration against the whole installation. `scan` and `budget repo` do the full sizing, and `scan` sizes each installation once for all the repositories it reports. Nothing is blocked or switched off, because the sources it would remove are shared with every other repository.
 
