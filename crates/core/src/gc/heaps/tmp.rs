@@ -171,6 +171,20 @@ mod tests {
     }
 
     #[test]
+    fn next_due_is_when_the_youngest_tmp_dir_turns_three_days() {
+        let root = tempfile::tempdir().unwrap();
+        session(root.path(), "old", 10);
+        let young = session(root.path(), "young", 1);
+        let touched = crate::cleanup::newest_mtime(&young).unwrap();
+        let store = crate::store::Store::open(root.path().join("gc")).unwrap();
+        let c = crate::gc::Collector {
+            heaps: vec![Box::new(heap(root.path()))],
+            store: &store,
+        };
+        assert_eq!(c.next_due(&snap(vec![])), Some(touched + TMP_IDLE));
+    }
+
+    #[test]
     fn tmp_refresh_sees_new_git_work() {
         let root = tempfile::tempdir().unwrap();
         let dir = session(root.path(), "has-repo", 5);

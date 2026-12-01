@@ -13,6 +13,8 @@ use crate::model::{GarbageItem, GarbageKind};
 use crate::procs::ProcessTable;
 use crate::store::Store;
 
+type Marked = (usize, Object, Verdict, Option<SystemTime>);
+
 pub struct Collector<'a> {
     pub heaps: Vec<Box<dyn Heap + 'a>>,
     pub store: &'a Store,
@@ -29,7 +31,7 @@ impl<'a> Collector<'a> {
 
     /// Every object with its verdict. Keeps tenure bookkeeping current:
     /// an object that stops looking dead starts its wait again.
-    fn marked(&self, snap: &Snapshot, gen: Option<Generation>) -> Vec<(usize, Object, Verdict)> {
+    fn marked(&self, snap: &Snapshot, gen: Option<Generation>) -> Vec<Marked> {
         let mut out = Vec::new();
         let mut tenured: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
         for (i, heap) in self.selected(gen) {
@@ -45,7 +47,7 @@ impl<'a> Collector<'a> {
                     tenured.entry(policy.tenure_prefix).or_default();
                 }
                 let v = mark(&obj, &policy, snap, dead_since);
-                out.push((i, obj, v));
+                out.push((i, obj, v, dead_since));
             }
         }
         for (prefix, keys) in tenured {
@@ -58,9 +60,26 @@ impl<'a> Collector<'a> {
     pub fn garbage(&self, snap: &Snapshot) -> Vec<GarbageItem> {
         self.marked(snap, None)
             .into_iter()
-            .filter(|(_, _, v)| *v == Verdict::Dead)
-            .map(|(i, o, _)| o.item(self.heaps[i].policy().auto))
+            .filter(|(_, _, v, _)| *v == Verdict::Dead)
+            .map(|(i, o, _, _)| o.item(self.heaps[i].policy().auto))
             .collect()
+    }
+
+    /// The next moment an object of an automatic heap stops being kept
+    /// alive by time alone (`min_idle` or `tenure`).
+    pub fn next_due(&self, snap: &Snapshot) -> Option<SystemTime> {
+        self.marked(snap, None)
+            .into_iter()
+            .filter(|(i, _, _, _)| self.heaps[*i].policy().auto)
+            .filter_map(|(i, o, v, dead_since)| {
+                let p = self.heaps[i].policy();
+                match v {
+                    Verdict::Live("recently used") => o.last_touch.map(|t| t + p.min_idle),
+                    Verdict::Live("not dead long enough") => dead_since.map(|d| d + p.tenure),
+                    _ => None,
+                }
+            })
+            .min()
     }
 
     /// Act on dead objects that may go without the user. `gen: None` runs
@@ -79,16 +98,14 @@ impl<'a> Collector<'a> {
         let cands: Vec<(usize, Object)> = self
             .marked(&snap, gen)
             .into_iter()
-            .filter(|(i, _, v)| *v == Verdict::Dead && self.heaps[*i].policy().auto)
-            .map(|(i, o, _)| (i, o))
+            .filter(|(i, _, v, _)| *v == Verdict::Dead && self.heaps[*i].policy().auto)
+            .map(|(i, o, _, d)| {
+                if let Some(d) = d {
+                    dead_since.insert(o.id.clone(), d);
+                }
+                (i, o)
+            })
             .collect();
-        for (i, o) in &cands {
-            let p = self.heaps[*i].policy();
-            if !p.tenure.is_zero() {
-                let key = format!("{}{}", p.tenure_prefix, o.id);
-                dead_since.insert(o.id.clone(), SystemTime::from(self.store.first_seen(&key)));
-            }
-        }
         let started = Instant::now();
         let mut refreshed: Option<Instant> = None;
         for (i, obj) in plan(cands, MAX_OBJECTS_PER_TICK) {

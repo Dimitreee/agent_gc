@@ -218,6 +218,7 @@ impl Engine {
         if !self.store.settings().auto_clean_confirmed {
             return Ok(CleanedSummary::default());
         }
+        let _one_at_a_time = self.store.collect_lock()?;
         let graveyard = self.graveyard();
         let mut summary = self.collector().collect(
             Some(generation),
@@ -236,6 +237,26 @@ impl Engine {
         self.store.write(PACER, &pacer)?;
         let _ = self.store.set_last_clean_errors(&summary.errors);
         Ok(summary)
+    }
+
+    /// The next moment something may need collecting: an object outgrowing
+    /// its idle time or tenure, a graveyard entry expiring, the daily old
+    /// collection. Agent exits and disk pressure come as events instead.
+    pub fn next_due(&self) -> SystemTime {
+        let now = SystemTime::now();
+        let pacer: PacerState = self.store.read(PACER);
+        let old = pacer
+            .last_old
+            .map_or(now, |t| SystemTime::from(t) + pacer::OLD_EVERY);
+        [
+            Some(old),
+            self.collector().next_due(&self.snapshot()),
+            self.graveyard().next_expiry().map(SystemTime::from),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(now)
     }
 
     /// The generation that is due now; nothing before automatic cleaning
@@ -574,6 +595,47 @@ mod tests {
         let today = e.scan().cleaned_today;
         assert_eq!(today.bytes, 0);
         assert!(today.held >= 2000);
+    }
+
+    #[test]
+    fn next_due_includes_graveyard_and_daily_old() {
+        let f = build();
+        let e = engine(f._home.path());
+        e.confirm_auto_clean().unwrap();
+        let day = std::time::Duration::from_secs(86400);
+        let due = e.next_due();
+        assert!(due > SystemTime::now() + day - std::time::Duration::from_secs(60));
+        let file = f._home.path().join("x.txt");
+        fs::write(&file, "x").unwrap();
+        e.graveyard()
+            .put_path(
+                GarbageKind::Transcript,
+                &file,
+                "x",
+                std::time::Duration::from_secs(7200),
+                &[],
+            )
+            .unwrap();
+        let due = e.next_due();
+        let in2h = SystemTime::now() + std::time::Duration::from_secs(7200);
+        assert!(due <= in2h && due > in2h - std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn collect_waits_for_lock() {
+        let f = build();
+        let e = engine(f._home.path());
+        e.confirm_auto_clean().unwrap();
+        let other = Store::open(e.store.root().to_path_buf()).unwrap();
+        let held = other.collect_lock().unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        e.collect(Generation::Young).unwrap();
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+        t.join().unwrap();
     }
 
     #[test]

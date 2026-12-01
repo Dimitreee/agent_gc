@@ -283,6 +283,11 @@ impl Graveyard {
         self.all().into_iter().map(|e| e.original).collect()
     }
 
+    /// When the next entry is due.
+    pub fn next_expiry(&self) -> Option<DateTime<Utc>> {
+        self.list().iter().map(|e| e.expires).min()
+    }
+
     fn all(&self) -> Vec<Entry> {
         let mut out: Vec<Entry> = fs::read_dir(&self.root)
             .map(|it| {
