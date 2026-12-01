@@ -13,10 +13,11 @@ use super::limits::{
     AccountLimits, Share, Snapshot,
 };
 use super::sessions::{read_sessions, LiveSession};
+use super::stall::{diagnose_with, IdleTracker, Stall};
 use super::subagents::{parent_of, read_subagents};
-use super::transcript::{count_compactions_until, TranscriptReader, TranscriptStats};
+use super::transcript::{count_compactions_until, PendingTool, TranscriptReader, TranscriptStats};
 use crate::model::{AgentKind, Installation};
-use crate::procs::{is_agent, Proc, ProcInfo};
+use crate::procs::{descendants, is_agent, Proc, ProcInfo};
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Load {
@@ -38,6 +39,7 @@ pub struct TranscriptStatsView {
     pub last_activity: Option<DateTime<Utc>>,
     pub compactions: Option<u32>,
     pub dangling_tool_use: bool,
+    pub pending_tool: Option<PendingTool>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -76,6 +78,8 @@ pub struct SessionRow {
     /// Path of the session's transcript, when found.
     #[serde(skip)]
     pub transcript: Option<PathBuf>,
+    /// What a stalled session is waiting on; null when not stalled.
+    pub stall: Option<Stall>,
 }
 
 pub fn load_of(ctx: Option<u32>, compactions: Option<u32>, th: Thresholds) -> Load {
@@ -96,6 +100,7 @@ impl TranscriptStatsView {
             last_activity: s.last_activity,
             compactions: s.compactions,
             dangling_tool_use: s.dangling_tool_use,
+            pending_tool: s.pending_tool.clone(),
         }
     }
 }
@@ -171,6 +176,8 @@ pub struct Top {
     closed: HashMap<PathBuf, (SystemTime, TranscriptReader)>,
     /// Readers opened for closed transcripts (a changed file is refreshed, not reopened).
     closed_opens: usize,
+    /// Quiet-child timers for the stall diagnosis.
+    idle: IdleTracker,
 }
 
 impl Top {
@@ -183,6 +190,7 @@ impl Top {
             rx,
             closed: HashMap::new(),
             closed_opens: 0,
+            idle: IdleTracker::default(),
         }
     }
 
@@ -353,6 +361,30 @@ impl Top {
             });
         }
         self.closed.retain(|p, _| seen_closed.contains(p));
+        let kids: Vec<Vec<&ProcInfo>> = rows
+            .iter()
+            .map(|r| r.pid.map_or_else(Vec::new, |p| descendants(i.procs, p)))
+            .collect();
+        let all: Vec<&ProcInfo> = kids.iter().flatten().copied().collect();
+        self.idle.observe(&all, now);
+        let stalls: Vec<Option<Stall>> = rows
+            .iter()
+            .zip(&kids)
+            .map(|(r, k)| {
+                diagnose_with(
+                    r,
+                    k,
+                    i.hook_cmds,
+                    i.mcp_cmds,
+                    i.stall_after,
+                    now,
+                    &self.idle,
+                )
+            })
+            .collect();
+        for (r, s) in rows.iter_mut().zip(stalls) {
+            r.stall = s;
+        }
         (rows, accounts)
     }
 
@@ -439,6 +471,7 @@ impl Top {
             agents: Vec::new(),
             share_5h: None,
             transcript: None,
+            stall: None,
         };
         let claude: Vec<&Installation> = installs
             .iter()
@@ -1062,5 +1095,35 @@ mod tests {
         let (_, r) = &top.closed[&p];
         assert_eq!(r.weight_since(t), 400.0);
         assert_eq!(top.closed_opens, 1);
+    }
+
+    #[test]
+    fn snapshot_fills_stall_from_pending_tool_and_children() {
+        let d = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let sdir = d.path().join("sessions");
+        fs::create_dir_all(&sdir).unwrap();
+        fs::write(
+            sdir.join("10.json"),
+            serde_json::json!({"pid": 10, "sessionId": "sid-s", "cwd": "/work/proj",
+                "name": "stuck", "status": "busy"})
+            .to_string(),
+        )
+        .unwrap();
+        let at = now() - Duration::minutes(8);
+        let line = format!(
+            r#"{{"type":"assistant","timestamp":"{}","message":{{"id":"m1","model":"m","content":[{{"type":"tool_use","id":"tu1","name":"Bash","input":{{"command":"cargo test"}}}}],"usage":{{"input_tokens":1,"output_tokens":1}}}}}}"#,
+            at.to_rfc3339()
+        );
+        write_transcript(d.path(), "sid-s", &[line]);
+        let mut kid = pinfo(11);
+        kid.proc.ppid = 10;
+        kid.proc.name = "cargo".into();
+        kid.proc.start_time = at.timestamp() as u64 + 5;
+        kid.cpu = Some(0.0);
+        let procs = [pinfo(10), kid];
+        let (rows, _) = with_limits(&[install(d.path())], &procs, data.path(), d.path());
+        let text = rows[0].stall.as_ref().unwrap().to_string();
+        assert_eq!(text, "Bash: cargo test (8m) \u{b7} child cargo 0% CPU");
     }
 }

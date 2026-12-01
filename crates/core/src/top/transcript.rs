@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 use serde_json::Value;
 
 /// How much of the file's end the first frame reads.
@@ -32,7 +33,7 @@ pub fn weight(u: &Value) -> f64 {
 }
 
 /// A `tool_use` of the latest reply that has no result yet.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct PendingTool {
     pub name: String,
     pub summary: String,

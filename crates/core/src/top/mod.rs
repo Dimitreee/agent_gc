@@ -3,6 +3,7 @@ pub mod limits;
 pub mod send;
 pub mod sessions;
 pub mod snapshot;
+pub mod stall;
 pub mod subagents;
 pub mod terminal;
 pub mod transcript;

@@ -331,6 +331,7 @@ mod tests {
             agents: vec![],
             share_5h: None,
             transcript: None,
+            stall: None,
         }
     }
 

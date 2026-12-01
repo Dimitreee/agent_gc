@@ -375,6 +375,7 @@ pub(crate) mod fixtures {
             last_activity: Some(t0() - Duration::minutes(3)),
             compactions: Some(1),
             dangling_tool_use: false,
+            pending_tool: None,
         }
     }
 
@@ -416,6 +417,7 @@ pub(crate) mod fixtures {
             agents,
             share_5h: None,
             transcript: None,
+            stall: None,
         }
     }
 

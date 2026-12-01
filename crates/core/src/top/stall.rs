@@ -1,0 +1,557 @@
+//! Diagnosis of what a stalled (busy, silent) session is waiting on.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+use super::snapshot::{AgentRow, SessionRow};
+use crate::procs::{same_command, ProcInfo};
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub enum Stall {
+    Subagent {
+        id: String,
+        agent_type: String,
+        last_write_secs: u64,
+        stalled: bool,
+    },
+    HookOrMcp {
+        what: String,
+    },
+    Tool {
+        name: String,
+        summary: String,
+        secs: u64,
+        child: Option<ChildInfo>,
+    },
+    NoLocalActivity {
+        secs: u64,
+    },
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ChildInfo {
+    pub name: String,
+    pub cpu: Option<f32>,
+    pub idle_input_suspect: bool,
+}
+
+/// Remembers, per process (pid, start time), since when it has been below 1% CPU.
+#[derive(Default)]
+pub struct IdleTracker {
+    low_since: HashMap<(u32, u64), DateTime<Utc>>,
+}
+
+/// Quiet for this long (below 1% CPU) before a child is suspected of waiting for input.
+const IDLE_AFTER: Duration = Duration::from_secs(60);
+
+impl IdleTracker {
+    /// Records one sample of the descendants. A sample at 1% or more, or
+    /// without a CPU figure, resets the timer; vanished processes are forgotten.
+    pub fn observe(&mut self, all: &[&ProcInfo], now: DateTime<Utc>) {
+        let mut next = HashMap::new();
+        for p in all {
+            if p.cpu.is_some_and(|c| c < 1.0) {
+                let key = (p.proc.pid, p.proc.start_time);
+                next.insert(key, self.low_since.get(&key).copied().unwrap_or(now));
+            }
+        }
+        self.low_since = next;
+    }
+
+    pub fn is_suspect(&self, p: &ProcInfo, now: DateTime<Utc>) -> bool {
+        p.cpu.is_some_and(|c| c < 1.0)
+            && self
+                .low_since
+                .get(&(p.proc.pid, p.proc.start_time))
+                .is_some_and(|since| (now - *since).to_std().is_ok_and(|d| d >= IDLE_AFTER))
+    }
+}
+
+pub fn diagnose(
+    row: &SessionRow,
+    children: &[&ProcInfo],
+    hook_cmds: &[String],
+    mcp_cmds: &[String],
+    threshold: Duration,
+    now: DateTime<Utc>,
+) -> Option<Stall> {
+    diagnose_with(
+        row,
+        children,
+        hook_cmds,
+        mcp_cmds,
+        threshold,
+        now,
+        &IdleTracker::default(),
+    )
+}
+
+fn secs_between(later: DateTime<Utc>, earlier: DateTime<Utc>) -> u64 {
+    (later - earlier).num_seconds().max(0) as u64
+}
+
+fn flatten<'a>(rows: &'a [AgentRow], out: &mut Vec<&'a AgentRow>) {
+    for r in rows {
+        out.push(r);
+        flatten(&r.children, out);
+    }
+}
+
+pub fn diagnose_with(
+    row: &SessionRow,
+    children: &[&ProcInfo],
+    hook_cmds: &[String],
+    mcp_cmds: &[String],
+    threshold: Duration,
+    now: DateTime<Utc>,
+    idle: &IdleTracker,
+) -> Option<Stall> {
+    if row.status.as_deref() != Some("busy") {
+        return None;
+    }
+    let last = row.stats.last_activity?;
+    let silent = secs_between(now, last);
+    if silent < threshold.as_secs() {
+        return None;
+    }
+    let pending = row.stats.pending_tool.as_ref();
+
+    // Subagent: the most recently written unfinished one.
+    let mut all = Vec::new();
+    flatten(&row.agents, &mut all);
+    let running = all
+        .into_iter()
+        .filter(|a| !a.finished)
+        .max_by_key(|a| a.stats.last_activity);
+    if let Some(a) = running {
+        let write = a.stats.last_activity.map_or(0, |t| secs_between(now, t));
+        return Some(Stall::Subagent {
+            id: a.id.chars().take(8).collect(),
+            agent_type: a.agent_type.clone(),
+            last_write_secs: write,
+            stalled: write >= threshold.as_secs(),
+        });
+    }
+
+    // Hook or MCP server child that is using CPU.
+    let busy = |p: &&&ProcInfo| p.cpu.is_some_and(|c| c > 1.0);
+    for p in children.iter().filter(busy) {
+        if let Some(h) = hook_cmds.iter().find(|h| same_command(h, &p.proc.cmdline)) {
+            let cmd: String = h.trim().chars().take(40).collect();
+            return Some(Stall::HookOrMcp {
+                what: format!("hook running: {cmd}"),
+            });
+        }
+        if mcp_cmds.iter().any(|m| same_command(m, &p.proc.cmdline)) {
+            return Some(Stall::HookOrMcp {
+                what: format!("MCP {} busy", p.proc.name),
+            });
+        }
+    }
+
+    if let Some(t) = pending {
+        let started = t.at.timestamp().max(0) as u64;
+        let child = children
+            .iter()
+            .filter(|p| p.proc.start_time >= started)
+            .max_by(|a, b| {
+                let key = |p: &&&ProcInfo| p.cpu.unwrap_or(-1.0);
+                key(a)
+                    .total_cmp(&key(b))
+                    .then(a.proc.start_time.cmp(&b.proc.start_time))
+            })
+            .map(|p| ChildInfo {
+                name: p.proc.name.clone(),
+                cpu: p.cpu,
+                idle_input_suspect: idle.is_suspect(p, now),
+            });
+        return Some(Stall::Tool {
+            name: t.name.clone(),
+            summary: t.summary.clone(),
+            secs: secs_between(now, t.at),
+            child,
+        });
+    }
+    Some(Stall::NoLocalActivity { secs: silent })
+}
+
+/// Largest whole unit: `45s`, `8m`, `2h`.
+pub fn short_duration(secs: u64) -> String {
+    match secs {
+        0..=59 => format!("{secs}s"),
+        60..=3599 => format!("{}m", secs / 60),
+        _ => format!("{}h", secs / 3600),
+    }
+}
+
+impl fmt::Display for Stall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Stall::Subagent {
+                id,
+                agent_type,
+                last_write_secs,
+                stalled,
+            } => {
+                write!(
+                    f,
+                    "subagent {id} ({agent_type}): last write {} ago",
+                    short_duration(*last_write_secs)
+                )?;
+                if *stalled {
+                    write!(f, ", also stalled")?;
+                }
+                Ok(())
+            }
+            Stall::HookOrMcp { what } => write!(f, "{what}"),
+            Stall::Tool {
+                name,
+                summary,
+                secs,
+                child,
+            } => {
+                write!(f, "{name}")?;
+                if !summary.is_empty() {
+                    write!(f, ": {summary}")?;
+                }
+                write!(f, " ({})", short_duration(*secs))?;
+                if let Some(c) = child {
+                    match c.cpu {
+                        Some(cpu) => write!(f, " \u{b7} child {} {:.0}% CPU", c.name, cpu)?,
+                        None => write!(f, " \u{b7} child {} CPU ?", c.name)?,
+                    }
+                    if c.idle_input_suspect {
+                        write!(f, ", may be waiting for input")?;
+                    }
+                }
+                Ok(())
+            }
+            Stall::NoLocalActivity { secs } => write!(
+                f,
+                "waiting on model/API, no local activity ({})",
+                short_duration(*secs)
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procs::Proc;
+    use crate::top::snapshot::{Load, TranscriptStatsView};
+    use crate::top::transcript::PendingTool;
+    use chrono::{Duration as Dur, TimeZone};
+    use std::path::PathBuf;
+
+    const TH: Duration = Duration::from_secs(120);
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap()
+    }
+
+    fn row(status: &str, silent_secs: i64, pending: Option<PendingTool>) -> SessionRow {
+        SessionRow {
+            install_id: "i".into(),
+            pid: Some(100),
+            tty: None,
+            session_id: Some("s".into()),
+            name: "n".into(),
+            cwd: "/".into(),
+            status: Some(status.into()),
+            service: false,
+            approximate: false,
+            transcript_known: true,
+            stats: TranscriptStatsView {
+                last_activity: Some(now() - Dur::seconds(silent_secs)),
+                pending_tool: pending,
+                ..Default::default()
+            },
+            load: Load::Normal,
+            growth_10m: None,
+            agents: vec![],
+            share_5h: None,
+            transcript: None,
+            stall: None,
+        }
+    }
+
+    fn tool(name: &str, summary: &str, ago_secs: i64) -> PendingTool {
+        PendingTool {
+            name: name.into(),
+            summary: summary.into(),
+            at: now() - Dur::seconds(ago_secs),
+            id: "t1".into(),
+        }
+    }
+
+    fn agent(id: &str, finished: bool, write_ago: i64) -> AgentRow {
+        AgentRow {
+            id: id.into(),
+            agent_type: "general-purpose".into(),
+            description: String::new(),
+            background: false,
+            finished,
+            stats: TranscriptStatsView {
+                last_activity: Some(now() - Dur::seconds(write_ago)),
+                ..Default::default()
+            },
+            load: Load::Normal,
+            transcript: PathBuf::from("/x"),
+            children: vec![],
+        }
+    }
+
+    fn child(pid: u32, name: &str, cmd: &str, started_ago: i64, cpu: Option<f32>) -> ProcInfo {
+        ProcInfo {
+            proc: Proc {
+                pid,
+                ppid: 100,
+                name: name.into(),
+                cmdline: cmd.into(),
+                start_time: (now() - Dur::seconds(started_ago)).timestamp() as u64,
+                cwd: None,
+                rss: 0,
+                stopped: false,
+            },
+            cpu,
+        }
+    }
+
+    fn diag(r: &SessionRow, kids: &[ProcInfo]) -> Option<Stall> {
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        diagnose(r, &refs, &[], &[], TH, now())
+    }
+
+    #[test]
+    fn not_busy_no_stall() {
+        assert_eq!(diag(&row("idle", 600, None), &[]), None);
+    }
+
+    #[test]
+    fn recent_write_no_stall() {
+        assert_eq!(diag(&row("busy", 119, None), &[]), None);
+        assert!(diag(&row("busy", 120, None), &[]).is_some());
+    }
+
+    #[test]
+    fn agent_tool_reports_subagent() {
+        let mut r = row("busy", 300, Some(tool("Agent", "x", 290)));
+        r.agents = vec![agent("a95598f5aa", false, 10), agent("old", true, 5)];
+        assert_eq!(
+            diag(&r, &[]),
+            Some(Stall::Subagent {
+                id: "a95598f5".into(),
+                agent_type: "general-purpose".into(),
+                last_write_secs: 10,
+                stalled: false,
+            })
+        );
+        // an unfinished subagent counts without a pending Agent tool; most recent wins
+        let mut r = row("busy", 300, Some(tool("Bash", "ls", 290)));
+        r.agents = vec![agent("slow", false, 200), agent("fresh", false, 3)];
+        match diag(&r, &[]) {
+            Some(Stall::Subagent { id, stalled, .. }) => {
+                assert_eq!(id, "fresh");
+                assert!(!stalled);
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut r = row("busy", 300, None);
+        r.agents = vec![agent("slow", false, 200)];
+        assert!(matches!(
+            diag(&r, &[]),
+            Some(Stall::Subagent { stalled: true, .. })
+        ));
+    }
+
+    #[test]
+    fn hook_child_busy_reported() {
+        let r = row("busy", 300, Some(tool("Bash", "ls", 290)));
+        let kids = [
+            child(1, "sh", "sh /h/hook.sh --flag", 100, Some(40.0)),
+            child(2, "mcpx", "node /m/server.js", 1000, Some(0.0)),
+        ];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        let hooks = vec!["sh /h/hook.sh --flag".to_string()];
+        let got = diagnose(&r, &refs, &hooks, &[], TH, now());
+        assert_eq!(
+            got,
+            Some(Stall::HookOrMcp {
+                what: "hook running: sh /h/hook.sh --flag".into()
+            })
+        );
+        // MCP busy
+        let kids = [child(2, "node", "node /m/server.js", 1000, Some(30.0))];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        let mcps = vec!["node /m/server.js".to_string()];
+        assert_eq!(
+            diagnose(&r, &refs, &[], &mcps, TH, now()),
+            Some(Stall::HookOrMcp {
+                what: "MCP node busy".into()
+            })
+        );
+        // quiet hook child (cpu <= 1%) is not reported
+        let kids = [child(1, "sh", "sh /h/hook.sh --flag", 100, Some(0.5))];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        assert!(matches!(
+            diagnose(&r, &refs, &hooks, &[], TH, now()),
+            Some(Stall::Tool { .. })
+        ));
+    }
+
+    #[test]
+    fn tool_with_busy_child() {
+        let r = row("busy", 300, Some(tool("Bash", "cargo test", 290)));
+        let kids = [
+            child(1, "cargo", "cargo test", 280, Some(97.0)),
+            child(2, "rustc", "rustc", 270, Some(10.0)),
+        ];
+        match diag(&r, &kids) {
+            Some(Stall::Tool {
+                name, secs, child, ..
+            }) => {
+                assert_eq!(name, "Bash");
+                assert_eq!(secs, 290);
+                assert_eq!(
+                    child,
+                    Some(ChildInfo {
+                        name: "cargo".into(),
+                        cpu: Some(97.0),
+                        idle_input_suspect: false
+                    })
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn idle_child_suspected_after_a_minute() {
+        let r = row("busy", 600, Some(tool("Bash", "cargo test", 590)));
+        let kids = [child(1, "cargo", "cargo test", 580, Some(0.0))];
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        let mut idle = IdleTracker::default();
+        idle.observe(&refs, now() - Dur::seconds(61));
+        idle.observe(&refs, now() - Dur::seconds(30));
+        idle.observe(&refs, now());
+        let got = diagnose_with(&r, &refs, &[], &[], TH, now(), &idle);
+        let Some(Stall::Tool { child: Some(c), .. }) = got else {
+            panic!()
+        };
+        assert!(c.idle_input_suspect);
+        // only 30 s of quiet: not yet
+        let mut idle = IdleTracker::default();
+        idle.observe(&refs, now() - Dur::seconds(30));
+        idle.observe(&refs, now());
+        let Some(Stall::Tool { child: Some(c), .. }) =
+            diagnose_with(&r, &refs, &[], &[], TH, now(), &idle)
+        else {
+            panic!()
+        };
+        assert!(!c.idle_input_suspect);
+        // a busy sample resets the timer
+        let mut idle = IdleTracker::default();
+        idle.observe(&refs, now() - Dur::seconds(90));
+        let busy = [child(1, "cargo", "cargo test", 580, Some(50.0))];
+        let busy_refs: Vec<&ProcInfo> = busy.iter().collect();
+        idle.observe(&busy_refs, now() - Dur::seconds(40));
+        idle.observe(&refs, now());
+        assert!(!idle.is_suspect(&kids[0], now()));
+    }
+
+    #[test]
+    fn mcp_children_before_tool_call_ignored() {
+        let r = row("busy", 300, Some(tool("Bash", "ls", 100)));
+        let kids = [
+            child(1, "node", "node a", 5000, Some(0.0)),
+            child(2, "node", "node b", 5000, Some(0.0)),
+            child(3, "node", "node c", 5000, Some(0.0)),
+        ];
+        let mut idle = IdleTracker::default();
+        let refs: Vec<&ProcInfo> = kids.iter().collect();
+        idle.observe(&refs, now() - Dur::seconds(200));
+        match diagnose_with(&r, &refs, &[], &[], TH, now(), &idle) {
+            Some(Stall::Tool { child, .. }) => assert_eq!(child, None),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn first_frame_cpu_unknown() {
+        let r = row("busy", 300, Some(tool("Bash", "npm run build", 180)));
+        let kids = [child(1, "node", "node", 170, None)];
+        let s = diag(&r, &kids).unwrap().to_string();
+        assert!(s.contains("CPU ?"), "{s}");
+        assert!(!s.contains("waiting for input"), "{s}");
+    }
+
+    #[test]
+    fn nothing_local_is_model_or_api() {
+        assert_eq!(
+            diag(&row("busy", 360, None), &[]),
+            Some(Stall::NoLocalActivity { secs: 360 })
+        );
+    }
+
+    #[test]
+    fn display_texts_exact() {
+        let s = Stall::Subagent {
+            id: "a95598f5".into(),
+            agent_type: "general-purpose".into(),
+            last_write_secs: 10,
+            stalled: false,
+        };
+        assert_eq!(
+            s.to_string(),
+            "subagent a95598f5 (general-purpose): last write 10s ago"
+        );
+        let t = Stall::Tool {
+            name: "Bash".into(),
+            summary: "cargo test --workspace".into(),
+            secs: 480,
+            child: Some(ChildInfo {
+                name: "cargo".into(),
+                cpu: Some(0.0),
+                idle_input_suspect: true,
+            }),
+        };
+        assert_eq!(
+            t.to_string(),
+            "Bash: cargo test --workspace (8m) \u{b7} child cargo 0% CPU, may be waiting for input"
+        );
+        let t = Stall::Tool {
+            name: "Bash".into(),
+            summary: "npm run build".into(),
+            secs: 180,
+            child: Some(ChildInfo {
+                name: "node".into(),
+                cpu: None,
+                idle_input_suspect: false,
+            }),
+        };
+        assert_eq!(
+            t.to_string(),
+            "Bash: npm run build (3m) \u{b7} child node CPU ?"
+        );
+        assert_eq!(
+            Stall::NoLocalActivity { secs: 360 }.to_string(),
+            "waiting on model/API, no local activity (6m)"
+        );
+        assert_eq!(
+            Stall::HookOrMcp {
+                what: "MCP x busy".into()
+            }
+            .to_string(),
+            "MCP x busy"
+        );
+        assert_eq!(
+            Stall::NoLocalActivity { secs: 7300 }.to_string(),
+            "waiting on model/API, no local activity (2h)"
+        );
+    }
+}

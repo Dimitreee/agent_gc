@@ -34,6 +34,9 @@ pub struct Settings {
     /// Context size where `top` turns a row red (default 300_000).
     #[serde(default)]
     pub top_alert_tokens: Option<u32>,
+    /// Seconds of transcript silence before a busy session counts as stalled (default 120).
+    #[serde(default)]
+    pub top_stall_secs: Option<u64>,
     /// Start-cost budget per installation id: unused context sources are
     /// switched off, heaviest first, only until the start cost fits.
     #[serde(default)]
