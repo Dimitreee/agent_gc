@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { firstOf, formatBytes, formatTokens, formatUntil, idleSources, restorableLabel } from "./format";
+import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, nothingCleaned, restorableLabel, splitRestorable } from "./format";
 import type { Source } from "./api";
 import { dict, flagLabel, pickLanguage, t } from "./i18n";
 
@@ -42,6 +42,27 @@ describe("automatic switch-off", () => {
   test("summary line", () => {
     expect(t("en", "switchedOff", { n: 2, tokens: formatTokens(20000) })).toBe("switched off 2 · ≈20k");
     expect(t("ru", "switchedOff", { n: 2, tokens: formatTokens(20000) })).toBe("выключено 2 · ≈20k");
+  });
+  test("switched-off sources get their own list, all of them, not capped with files", () => {
+    const files = [1, 2, 3, 4].map((i) => ({ ...entry, id: `f${i}`, kind: "TmpDir", source: null, label: `temp ${i}` }));
+    const srcs = [1, 2, 3, 4].map((i) => ({ ...entry, id: `s${i}` }));
+    const { switchedOff, other } = splitRestorable([files[0], srcs[0], files[1], srcs[1], srcs[2], files[2], srcs[3], files[3]]);
+    expect(switchedOff.map((e) => e.id)).toEqual(["s1", "s2", "s3", "s4"]);
+    expect(other.map((e) => e.id)).toEqual(["f1", "f2", "f3", "f4"]);
+  });
+  test("'nothing cleaned' only when no source was switched off either", () => {
+    const c = { bytes: 0, processes: 0, worktrees: 0, errors: [], quarantined: 0, held: 0, sources: 2, tokens: 20000 };
+    expect(nothingCleaned(c)).toBe(false);
+    expect(cleanedFiles(c)).toBe(false);
+    expect(nothingCleaned({ ...c, sources: 0 })).toBe(true);
+    expect(nothingCleaned({ ...c, sources: undefined })).toBe(true);
+    expect(cleanedFiles({ ...c, bytes: 5 })).toBe(true);
+  });
+  test("a source in the confirm list reads as a switch-off, not 0 B", () => {
+    const g = { kind: "ContextSource", id: "source:i#plugin:meshy@m", label: "meshy · 16k tokens", bytes: 0, auto: true };
+    expect(garbageRow(g, "en")).toEqual({ label: "switch off · meshy · 16k tokens", size: "" });
+    expect(garbageRow(g, "ru")).toEqual({ label: "выключить · meshy · 16k tokens", size: "" });
+    expect(garbageRow({ ...g, kind: "TmpDir", label: "temp files · s1", bytes: 2000 }, "en")).toEqual({ label: "temp files · s1", size: "2.0 KB" });
   });
   test("restorable source row shows name and tokens", () => {
     expect(restorableLabel(entry)).toBe("meshy · 16k");

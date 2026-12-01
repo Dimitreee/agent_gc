@@ -36,6 +36,8 @@ const en = {
   cancel: "Cancel",
   switchedOff: "switched off {n} · ≈{tokens}",
   switchedOffRow: "switched off",
+  switchedOffAuto: "Switched off automatically",
+  switchOffItem: "switch off",
   bringBack: "Bring back",
 };
 
@@ -73,6 +75,8 @@ const ru: typeof en = {
   cancel: "Отмена",
   switchedOff: "выключено {n} · ≈{tokens}",
   switchedOffRow: "выключено",
+  switchedOffAuto: "Выключено автоматически",
+  switchOffItem: "выключить",
   bringBack: "Вернуть",
 };
 

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type JournalEntry, type Report } from "./lib/api";
-  import { firstOf, formatBytes, formatTokens, formatUntil, idleSources, restorableLabel } from "./lib/format";
+  import { cleanedFiles, firstOf, formatBytes, formatTokens, formatUntil, garbageRow, idleSources, nothingCleaned, restorableLabel, splitRestorable } from "./lib/format";
   import { pickLanguage, t } from "./lib/i18n";
   import SourceRow from "./components/SourceRow.svelte";
 
@@ -27,7 +27,10 @@
   const auto = $derived(report?.garbage.filter((g) => g.auto) ?? []);
   const autoBytes = $derived(auto.reduce((n, g) => n + g.bytes, 0));
   const cleaned = $derived(report?.cleaned_today);
-  const back = $derived(firstOf(report?.restorable ?? [], 3));
+  const split = $derived(splitRestorable(report?.restorable ?? []));
+  // Every automatic switch-off is listed; files and helpers show the newest few.
+  const switchedOff = $derived(split.switchedOff);
+  const back = $derived(firstOf(split.other, 3));
 
   async function run(f: () => Promise<Report>) {
     busy = true;
@@ -135,26 +138,30 @@
           <button class="link" onclick={() => (showGarbage = !showGarbage)}>{t(lang, "canClean", { bytes: formatBytes(autoBytes), n: auto.length })}</button>
           {#if showGarbage}
             <p class="muted small">{t(lang, "cleanAutoHint")}</p>
-            <ul class="garbage">{#each auto as g}<li><span title={g.id}>{g.label}</span><span>{formatBytes(g.bytes)}</span></li>{/each}</ul>
+            <ul class="garbage">{#each auto as g}{@const row = garbageRow(g, lang)}<li><span title={g.id}>{row.label}</span><span>{row.size}</span></li>{/each}</ul>
           {/if}
           <button class="primary" disabled={busy} onclick={() => run(api.confirmAutoClean)}>{t(lang, "cleanAuto")}</button>
-        {:else if cleaned && (cleaned.bytes || cleaned.held || cleaned.processes || cleaned.worktrees)}
+        {:else if cleaned && cleanedFiles(cleaned)}
           <button class="link" onclick={openJournal}>
             ✓ {t(lang, "cleanedToday", { bytes: formatBytes(cleaned.bytes + cleaned.held) })}{cleaned.processes ? `, ${t(lang, "processes", { n: cleaned.processes })}` : ""}{cleaned.worktrees ? `, ${t(lang, "worktrees", { n: cleaned.worktrees })}` : ""}
           </button>
-        {:else}
+        {:else if !cleaned || nothingCleaned(cleaned)}
           <span class="muted small">{t(lang, "nothingCleaned")}</span>
         {/if}
         {#if cleaned?.sources}<p class="muted small">{t(lang, "switchedOff", { n: cleaned.sources, tokens: formatTokens(cleaned.tokens ?? 0) })}</p>{/if}
+        {#if switchedOff.length}
+          <p class="muted small">{t(lang, "switchedOffAuto")}</p>
+          <ul class="garbage">
+            {#each switchedOff as e (e.id)}
+              <li><span title={e.original}>{restorableLabel(e)}</span><span class="muted">{t(lang, "switchedOffRow")}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "bringBack")}</button></li>
+            {/each}
+          </ul>
+        {/if}
         {#if back.shown.length}
           <p class="muted small">{t(lang, "restorable")}{cleaned?.held ? ` · ${t(lang, "heldBack", { bytes: formatBytes(cleaned.held) })}` : ""}</p>
           <ul class="garbage">
             {#each back.shown as e (e.id)}
-              {#if e.source}
-                <li><span title={e.original}>{restorableLabel(e)}</span><span class="muted">{t(lang, "switchedOffRow")}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "bringBack")}</button></li>
-              {:else}
-                <li><span title={e.original}>{e.label}</span><span class="muted">{t(lang, "until", { t: formatUntil(e.expires, new Date(), lang) })}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "restore")}</button></li>
-              {/if}
+              <li><span title={e.original}>{e.label}</span><span class="muted">{t(lang, "until", { t: formatUntil(e.expires, new Date(), lang) })}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "restore")}</button></li>
             {/each}
           </ul>
           {#if back.rest}<p class="muted small">{t(lang, "andMore", { n: back.rest })}</p>{/if}

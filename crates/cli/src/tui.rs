@@ -212,10 +212,12 @@ impl Screen {
 }
 
 pub fn draw(f: &mut Frame, s: &Screen) {
+    let off = switched_off_lines(s, f.area().width.max(1) as usize);
+    let off_rows = off.len() as u16;
     let [head, list, foot] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(3),
-        Constraint::Length(4),
+        Constraint::Length(4 + off_rows),
     ])
     .areas(f.area());
     let dim = Style::new().add_modifier(Modifier::DIM);
@@ -372,10 +374,41 @@ pub fn draw(f: &mut Frame, s: &Screen) {
         ),
         dim,
     );
-    f.render_widget(
-        Paragraph::new(vec![Line::raw(""), line1, help, help2]),
-        foot,
-    );
+    let mut lines = vec![Line::raw(""), line1];
+    lines.extend(off.into_iter().map(Line::raw));
+    lines.extend([help, help2]);
+    f.render_widget(Paragraph::new(lines), foot);
+}
+
+/// Every context source Agent GC switched off, apart from files and
+/// helpers (easy to miss otherwise), packed into lines of `width`.
+fn switched_off_lines(s: &Screen, width: usize) -> Vec<String> {
+    let names: Vec<String> = s
+        .report
+        .restorable
+        .iter()
+        .filter_map(|e| {
+            let src = e.source.as_ref()?;
+            let name = e.label.rsplit_once(" · ").map_or(e.label.as_str(), |l| l.0);
+            Some(format!("{name} · {}", crate::tokens(src.tokens)))
+        })
+        .collect();
+    let mut lines: Vec<String> = vec![];
+    if names.is_empty() {
+        return lines;
+    }
+    let mut cur = "Switched off automatically:".to_string();
+    for (i, name) in names.iter().enumerate() {
+        let piece = format!(" {name}{}", if i + 1 < names.len() { "," } else { "" });
+        if cur.chars().count() + piece.chars().count() > width && !cur.trim().is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            cur = format!(" {}", piece.trim_start());
+        } else {
+            cur.push_str(&piece);
+        }
+    }
+    lines.push(cur);
+    lines
 }
 
 fn restorable(s: &Screen) -> String {
@@ -799,6 +832,46 @@ mod tests {
             screen_text(&s).contains("switched off · meshy · 16k"),
             "{}",
             screen_text(&s)
+        );
+    }
+
+    #[test]
+    fn every_switched_off_source_is_listed_apart_from_files() {
+        let mut s = Screen::new(report(true));
+        let entry = |id: &str, tokens: Option<u32>| agent_gc_core::gc::graveyard::Entry {
+            id: id.into(),
+            kind: if tokens.is_some() {
+                GarbageKind::ContextSource
+            } else {
+                GarbageKind::TmpDir
+            },
+            original: format!("/x/{id}"),
+            label: match tokens {
+                Some(t) => format!("{id} · {}k tokens", t / 1000),
+                None => format!("temp files · {id}"),
+            },
+            bytes: 1,
+            at: agent_gc_core::chrono::Utc::now(),
+            expires: agent_gc_core::chrono::Utc::now(),
+            locks: vec![],
+            spared: false,
+            pid: None,
+            source: tokens.map(|t| agent_gc_core::gc::graveyard::SourceRef {
+                install: "claude:~/.claude".into(),
+                id: format!("plugin:{id}"),
+                tokens: t,
+            }),
+        };
+        s.report.restorable = vec![
+            entry("tmp1", None),
+            entry("meshy", Some(16000)),
+            entry("serena", Some(4000)),
+            entry("figma", Some(9000)),
+        ];
+        let text = screen_text(&s);
+        assert!(
+            text.contains("Switched off automatically: meshy · 16k, serena · 4k, figma · 9k"),
+            "{text}"
         );
     }
 

@@ -96,12 +96,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             } else {
                 anyhow::bail!("automatic cleaning is not confirmed yet; it removes what `agent-gc clean --dry-run` lists and, from then on, also switches off context sources unused for 30 days (reversibly: agent-gc restore); review, then run `agent-gc clean --yes`");
             };
-            println!(
-                "freed {}, {} processes, {} worktrees",
-                bytes(summary.bytes),
-                summary.processes,
-                summary.worktrees
-            );
+            println!("{}", clean_line(&summary));
             if summary.quarantined > 0 {
                 println!(
                     "{} items ({}) kept for a while so they can be put back: agent-gc restore",
@@ -295,20 +290,45 @@ fn daemon(engine: &Engine) -> anyhow::Result<()> {
                 agent_gc_core::live::run(engine, &cfg, &stop, &|g, s| {
                     trim_log(&log);
                     if s.touched() {
-                        eprintln!(
-                            "{g:?}: freed {}, kept {} restorable, {} processes, {} worktrees, {} errors",
-                            bytes(s.bytes),
-                            bytes(s.held),
-                            s.processes,
-                            s.worktrees,
-                            s.errors.len()
-                        );
+                        eprintln!("{g:?}: {}", daemon_line(s));
                     }
                 })?;
             }
             None => std::thread::sleep(std::time::Duration::from_secs(60)),
         }
     }
+}
+
+/// `, switched off 2 · ≈20k` when sources were switched off, else nothing.
+fn switched_off_part(s: &agent_gc_core::engine::CleanedSummary) -> String {
+    if s.sources == 0 {
+        return String::new();
+    }
+    format!(", switched off {} · ≈{}", s.sources, tokens(s.tokens))
+}
+
+/// What `agent-gc clean` did.
+fn clean_line(s: &agent_gc_core::engine::CleanedSummary) -> String {
+    format!(
+        "freed {}, {} processes, {} worktrees{}",
+        bytes(s.bytes),
+        s.processes,
+        s.worktrees,
+        switched_off_part(s)
+    )
+}
+
+/// What one live collection did, for the daemon log.
+fn daemon_line(s: &agent_gc_core::engine::CleanedSummary) -> String {
+    format!(
+        "freed {}, kept {} restorable, {} processes, {} worktrees{}, {} errors",
+        bytes(s.bytes),
+        bytes(s.held),
+        s.processes,
+        s.worktrees,
+        switched_off_part(s),
+        s.errors.len()
+    )
 }
 
 /// `switched off automatically: meshy (16k), serena (4k) · agent-gc restore <id> …`
@@ -375,6 +395,29 @@ fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_and_daemon_lines_count_switched_off_sources() {
+        let s = agent_gc_core::engine::CleanedSummary {
+            bytes: 2000,
+            processes: 1,
+            sources: 2,
+            tokens: 20000,
+            ..Default::default()
+        };
+        assert_eq!(
+            clean_line(&s),
+            "freed 2.0 KB, 1 processes, 0 worktrees, switched off 2 · ≈20k"
+        );
+        assert!(
+            daemon_line(&s).contains(", switched off 2 · ≈20k,"),
+            "{}",
+            daemon_line(&s)
+        );
+        let none = agent_gc_core::engine::CleanedSummary::default();
+        assert!(!clean_line(&none).contains("switched off"));
+        assert!(!daemon_line(&none).contains("switched off"));
+    }
 
     struct Failing;
     impl service::Runner for Failing {
