@@ -189,7 +189,11 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
                 approx |= size.approx;
             }
         }
-        tokens += plugin_agent_tokens(&seen, &p.short);
+        // A switched-off plugin's agents are not listed any more, even if
+        // an older session saw them.
+        if loaded(p) {
+            tokens += plugin_agent_tokens(&seen.seen, &p.short);
+        }
         let mcp_prefix = format!("mcp__plugin_{}_", tool_name_part(&p.short));
         let command_prefix = format!("{}:", p.short);
         let plugin_used = newest(
@@ -228,7 +232,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
                 list.push(skill_source(
                     format!("skill:{key}"),
                     key,
-                    s.chars,
+                    s,
                     on,
                     at,
                     full,
@@ -243,7 +247,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
         list.push(skill_source(
             format!("skill:{}", s.name),
             s.name.clone(),
-            s.chars,
+            &s,
             on,
             at,
             full,
@@ -383,13 +387,25 @@ struct McpSize {
 /// observed when it was; else, for a server that connects, its deferred tool
 /// names (`mcp__<part>__<tool>` plus about 20 characters each). A server that
 /// does not connect counts 0, even if an older session saw it; a remote one
-/// counts 0 only when it was not observed.
-fn mcp_size(probe: Option<&Probe>, seen: &ContextSeen, part: &str) -> McpSize {
-    match (probe, seen.mcp.get(part)) {
+/// counts 0 only when it was not observed. An observation from a session
+/// that deferred no MCP tools holds instructions only: the tool schemas were
+/// loaded in full, so the probe's schema estimate is added.
+fn mcp_size(probe: Option<&Probe>, seen: &Observed, part: &str) -> McpSize {
+    match (probe, seen.seen.mcp.get(part)) {
         (Some(Probe::Failed(_)), _) => McpSize {
             tokens: 0,
             approx: true,
         },
+        (_, Some(chars)) if seen.mcp_not_deferred.contains(part) => {
+            let schema = match probe {
+                Some(Probe::Tools { schema_chars, .. }) => estimate_tokens_n(*schema_chars),
+                _ => 0,
+            };
+            McpSize {
+                tokens: measured_tokens(*chars) + schema,
+                approx: true,
+            }
+        }
         (_, Some(chars)) => McpSize {
             tokens: measured_tokens(*chars),
             approx: false,
@@ -439,7 +455,8 @@ fn headline_for(inst: &Installation) -> Option<u32> {
 }
 
 /// Scale estimates down to the measured total if they exceed it, and add the
-/// unexplained remainder as "other".
+/// unexplained remainder as "other". A scaled row is no longer what was
+/// measured, so it is marked `approx`.
 pub(crate) fn calibrate(list: &mut Vec<Source>, headline: Option<u32>) {
     let counts = |s: &Source| s.enabled || s.flags.contains(&Flag::LoadedWhileDisabled);
     let sum: u64 = list
@@ -450,6 +467,9 @@ pub(crate) fn calibrate(list: &mut Vec<Source>, headline: Option<u32>) {
     let Some(total) = headline else { return };
     let other = if sum > total as u64 {
         for s in list.iter_mut().filter(|s| counts(s)) {
+            if s.tokens > 0 {
+                s.approx = true;
+            }
             s.tokens = (s.tokens as u64 * total as u64 / sum) as u32;
         }
         let scaled: u64 = list
@@ -506,24 +526,29 @@ fn newest(times: impl Iterator<Item = SystemTime>) -> Option<SystemTime> {
 fn skill_source(
     id: String,
     name: String,
-    chars: usize,
+    skill: &SkillInfo,
     on: bool,
     last_used: Option<SystemTime>,
     usage_known: bool,
-    seen: &ContextSeen,
+    seen: &Observed,
 ) -> Source {
     let flags = if usage_known && last_used.is_none() {
         vec![Flag::Unused { days: UNUSED_DAYS }]
     } else {
         vec![]
     };
-    // Observed in Claude Code's skill listing; absent from a listing that was
-    // seen costs nothing; with no listing seen, estimated from SKILL.md.
-    let (tokens, approx) = match (on, seen.skills.get(&name)) {
+    // Observed in Claude Code's skill listing. Absent from a listing made
+    // after its SKILL.md was last written: not listed, costs nothing. Else
+    // (no listing seen, or the skill is newer than it) estimated from SKILL.md.
+    let older_than_listing = match (seen.listing_at, skill.modified) {
+        (Some(listed), Some(modified)) => DateTime::<Utc>::from(modified) < listed,
+        _ => false,
+    };
+    let (tokens, approx) = match (on, seen.seen.skills.get(&name)) {
         (false, _) => (0, false),
         (true, Some(listed)) => (measured_tokens(*listed), false),
-        (true, None) if seen.listing_seen => (0, false),
-        (true, None) => (estimate_tokens_n(chars), true),
+        (true, None) if older_than_listing => (0, false),
+        (true, None) => (estimate_tokens_n(skill.chars), true),
     };
     let mut s = source(id, SourceKind::Skill, name, tokens, on, true, flags);
     s.approx = approx;
@@ -542,6 +567,8 @@ pub(crate) struct SkillInfo {
     pub name: String,
     /// Characters of name + description: what the skill listing costs.
     pub chars: usize,
+    /// When its SKILL.md was last written.
+    pub modified: Option<SystemTime>,
 }
 
 pub(crate) struct Plugin {
@@ -643,7 +670,12 @@ pub(crate) fn skills_in(dir: &Path, depth: usize) -> Vec<SkillInfo> {
                     .to_string()
             });
             let chars = name.chars().count() + description.chars().count();
-            out.push(SkillInfo { name, chars });
+            let modified = fs::metadata(&md).and_then(|m| m.modified()).ok();
+            out.push(SkillInfo {
+                name,
+                chars,
+                modified,
+            });
         } else if depth > 1 {
             out.extend(skills_in(&p, depth - 1));
         }
@@ -769,25 +801,49 @@ pub(crate) fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<P
 }
 
 struct RecentSession {
+    /// When the transcript was last written.
+    at: SystemTime,
     outputs: Vec<HookOutput>,
     commands: HashSet<String>,
     seen: ContextSeen,
 }
 
+/// What the newest sessions put in context.
+#[derive(Default)]
+struct Observed {
+    /// Per name, the size from the newest session that has it.
+    seen: ContextSeen,
+    /// When the newest skill listing was made: its recorded time, else the
+    /// time its transcript was last written.
+    listing_at: Option<DateTime<Utc>>,
+    /// Servers whose size came from a session that deferred no MCP tool:
+    /// the tools were loaded in full, so only their instructions were seen.
+    mcp_not_deferred: HashSet<String>,
+}
+
 /// What the newest sessions put in context: per name, the size from the
 /// newest session (`recent` is newest first) that has it.
-fn newest_seen(recent: &[RecentSession]) -> ContextSeen {
-    let mut out = ContextSeen::default();
+fn newest_seen(recent: &[RecentSession]) -> Observed {
+    let mut out = Observed::default();
     for s in recent {
         let merge = |into: &mut HashMap<String, usize>, from: &HashMap<String, usize>| {
             for (k, v) in from {
                 into.entry(k.clone()).or_insert(*v);
             }
         };
-        merge(&mut out.mcp, &s.seen.mcp);
-        merge(&mut out.skills, &s.seen.skills);
-        merge(&mut out.agents, &s.seen.agents);
-        out.listing_seen |= s.seen.listing_seen;
+        for server in s.seen.mcp.keys() {
+            if !s.seen.deferred_seen && !out.seen.mcp.contains_key(server) {
+                out.mcp_not_deferred.insert(server.clone());
+            }
+        }
+        merge(&mut out.seen.mcp, &s.seen.mcp);
+        merge(&mut out.seen.skills, &s.seen.skills);
+        merge(&mut out.seen.agents, &s.seen.agents);
+        if s.seen.listing_seen {
+            let at = s.seen.listing_at.unwrap_or_else(|| DateTime::from(s.at));
+            out.listing_at = out.listing_at.max(Some(at));
+        }
+        out.seen.listing_seen |= s.seen.listing_seen;
     }
     out
 }
@@ -796,7 +852,10 @@ fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
     newest_sessions(measure::transcripts(cfg))
 }
 
-/// The newest RECENT_SESSIONS of these transcripts, read.
+/// The newest RECENT_SESSIONS interactive sessions of these transcripts,
+/// each read once. Headless SDK sessions (background tools driving Claude)
+/// are skipped, as for the measured start cost: they load other things and
+/// would crowd out the sessions a person runs.
 fn newest_sessions(paths: Vec<PathBuf>) -> Vec<RecentSession> {
     let mut files: Vec<(SystemTime, PathBuf)> = paths
         .into_iter()
@@ -805,15 +864,16 @@ fn newest_sessions(paths: Vec<PathBuf>) -> Vec<RecentSession> {
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files
         .into_iter()
-        .take(RECENT_SESSIONS)
-        .filter_map(|(_, p)| {
-            let open = || fs::File::open(&p).ok().map(BufReader::new);
-            Some(RecentSession {
-                outputs: measure::hook_outputs(open()?),
-                commands: measure::hook_commands(open()?),
-                seen: measure::context_seen(open()?),
+        .filter_map(|(at, p)| {
+            let read = measure::read_session(BufReader::new(fs::File::open(&p).ok()?));
+            (!read.headless).then_some(RecentSession {
+                at,
+                outputs: read.outputs,
+                commands: read.commands,
+                seen: read.seen,
             })
         })
+        .take(RECENT_SESSIONS)
         .collect()
 }
 
@@ -1137,6 +1197,11 @@ mod tests {
             .filter(|s| s.enabled && matches!(s.kind, SourceKind::Skill | SourceKind::McpServer))
             .all(|s| s.approx));
         assert!(!by_id(&list, "plugin:sp@m").approx);
+        // Hook output and CLAUDE.md are never read from listings: estimates.
+        assert!(list
+            .iter()
+            .filter(|s| matches!(s.kind, SourceKind::Hook | SourceKind::Instructions))
+            .all(|s| s.approx));
         let claude_md = by_id(&list, "instructions:CLAUDE.md");
         assert!(!claude_md.toggleable);
         assert!(
@@ -1223,6 +1288,17 @@ mod tests {
         fs::File::options()
             .write(true)
             .open(&path)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+    }
+
+    /// Sets `path`'s mtime `days` ago.
+    fn age(path: &Path, days: u64) {
+        let t = SystemTime::now() - Duration::from_secs(days * 86400);
+        fs::File::options()
+            .write(true)
+            .open(path)
             .unwrap()
             .set_modified(t)
             .unwrap();
@@ -1415,6 +1491,13 @@ mod tests {
         )
     }
 
+    /// One deferred tool line of `server`: MCP tools were behind tool search.
+    fn deferred(server: &str) -> Value {
+        attachment(
+            serde_json::json!({"type": "deferred_tools_delta", "addedLines": [format!("mcp__{server}__x")]}),
+        )
+    }
+
     fn heavy_probe() -> Probe {
         Probe::Tools {
             schema_chars: 80_000,
@@ -1477,6 +1560,7 @@ mod tests {
             "---\nname: x\ndescription: a skill Claude Code does not list\n---\n",
         )
         .unwrap();
+        age(&cfg.join("skills/x/SKILL.md"), 2);
         transcript(cfg, "s.jsonl", &[listing(&["mine"])], 0);
         let list = sources(&f.inst, &f.store);
         let x = by_id(&list, "skill:x");
@@ -1488,6 +1572,43 @@ mod tests {
             crate::tokens::measured_tokens("- mine: does things\n".len())
         );
         assert!(!mine.approx);
+    }
+
+    #[test]
+    fn skill_newer_than_the_listing_is_estimated() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        transcript(cfg, "s.jsonl", &[listing(&["mine"])], 1);
+        fs::create_dir_all(cfg.join("skills/x")).unwrap();
+        let description = "added after that session";
+        fs::write(
+            cfg.join("skills/x/SKILL.md"),
+            format!("---\nname: x\ndescription: {description}\n---\n"),
+        )
+        .unwrap();
+        let list = sources(&f.inst, &f.store);
+        let x = by_id(&list, "skill:x");
+        assert_eq!(x.tokens, estimate_tokens_n(1 + description.len()));
+        assert!(x.approx);
+    }
+
+    #[test]
+    fn listing_time_recorded_in_the_transcript_wins() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        // Listed 3 days ago in a session written to until now.
+        let mut l = listing(&["mine"]);
+        l["timestamp"] = Value::String((Utc::now() - chrono::Duration::days(3)).to_rfc3339());
+        transcript(cfg, "s.jsonl", &[l], 0);
+        fs::create_dir_all(cfg.join("skills/x")).unwrap();
+        fs::write(
+            cfg.join("skills/x/SKILL.md"),
+            "---\nname: x\ndescription: d\n---\n",
+        )
+        .unwrap();
+        age(&cfg.join("skills/x/SKILL.md"), 1);
+        let list = sources(&f.inst, &f.store);
+        assert!(by_id(&list, "skill:x").approx);
     }
 
     #[test]
@@ -1523,8 +1644,18 @@ mod tests {
         let config = cached_server(&f, "heavy", heavy_probe());
         add_global_server(&f, "heavy", config);
         let cfg = &f.inst.config_dir;
-        transcript(cfg, "new.jsonl", &[instructions("heavy", 3000)], 1);
-        transcript(cfg, "old.jsonl", &[instructions("heavy", 1000)], 2);
+        transcript(
+            cfg,
+            "new.jsonl",
+            &[instructions("heavy", 3000), deferred("other")],
+            1,
+        );
+        transcript(
+            cfg,
+            "old.jsonl",
+            &[instructions("heavy", 1000), deferred("other")],
+            2,
+        );
         let list = sources(&f.inst, &f.store);
         assert_eq!(
             by_id(&list, "mcp:global:heavy").tokens,
@@ -1558,7 +1689,11 @@ mod tests {
         transcript(
             cfg,
             "s.jsonl",
-            &[instructions("plugin_mem_search", 2000), agent],
+            &[
+                instructions("plugin_mem_search", 2000),
+                agent,
+                deferred("other"),
+            ],
             0,
         );
         let list = sources(&f.inst, &f.store);
@@ -1586,6 +1721,7 @@ mod tests {
             &[
                 instructions("remote", 1500),
                 instructions("plugin_tiny_web", 700),
+                deferred("other"),
             ],
             0,
         );
@@ -1600,8 +1736,99 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tools_not_deferred_add_the_schema_estimate() {
+        let f = build();
+        let config = cached_server(&f, "heavy", heavy_probe());
+        add_global_server(&f, "heavy", config);
+        // Tool search off: instructions arrive, tool definitions are loaded
+        // in full and never show up as deferred lines.
+        transcript(
+            &f.inst.config_dir,
+            "s.jsonl",
+            &[instructions("heavy", 2000)],
+            0,
+        );
+        let list = sources(&f.inst, &f.store);
+        let heavy = by_id(&list, "mcp:global:heavy");
+        assert!(heavy.approx);
+        assert_eq!(
+            heavy.tokens,
+            crate::tokens::measured_tokens(2000) + estimate_tokens_n(80_000)
+        );
+    }
+
+    /// A session as an entrypoint writes it: `cli` for a person's, `sdk-cli`
+    /// for a background tool's.
+    fn session_by(cfg: &Path, name: &str, entry: &str, chars: usize, age_days: u64) {
+        let first = serde_json::json!({"type": "assistant", "isSidechain": false, "entrypoint": entry, "sessionId": name, "timestamp": Utc::now().to_rfc3339(), "message": {"usage": {"input_tokens": 100000}}});
+        transcript(
+            cfg,
+            name,
+            &[instructions("heavy", chars), deferred("other"), first],
+            age_days,
+        );
+    }
+
+    #[test]
+    fn headless_sessions_do_not_crowd_out_real_ones() {
+        let f = build();
+        let config = cached_server(&f, "heavy", heavy_probe());
+        add_global_server(&f, "heavy", config);
+        let cfg = &f.inst.config_dir;
+        session_by(cfg, "cli1.jsonl", "cli", 3000, 2);
+        session_by(cfg, "cli2.jsonl", "cli", 3000, 3);
+        for name in ["sdk1.jsonl", "sdk2.jsonl", "sdk3.jsonl"] {
+            session_by(cfg, name, "sdk-cli", 1000, 1);
+        }
+        let list = sources(&f.inst, &f.store);
+        let heavy = by_id(&list, "mcp:global:heavy");
+        assert_eq!(heavy.tokens, crate::tokens::measured_tokens(3000));
+        assert!(!heavy.approx);
+    }
+
+    #[test]
+    fn switched_off_plugin_shows_no_agent_cost() {
+        let f = build();
+        let cfg = &f.inst.config_dir;
+        let settings = cfg.join("settings.json");
+        let mut v = read_json(&settings);
+        v["enabledPlugins"]["tiny@m"] = Value::Bool(false);
+        fs::write(&settings, v.to_string()).unwrap();
+        let agent = attachment(
+            serde_json::json!({"type": "agent_listing_delta", "addedTypes": ["tiny:helper"], "addedLines": ["a".repeat(400)]}),
+        );
+        transcript(cfg, "s.jsonl", &[agent], 0);
+        let list = sources(&f.inst, &f.store);
+        assert_eq!(by_id(&list, "plugin:tiny@m").tokens, 0);
+    }
+
+    #[test]
+    fn calibrate_marks_scaled_rows_approx() {
+        let row = |id: &str, tokens: u32| {
+            let mut s = source(
+                id.into(),
+                SourceKind::Skill,
+                id.into(),
+                tokens,
+                true,
+                true,
+                vec![],
+            );
+            s.approx = false;
+            s
+        };
+        let mut fits = vec![row("a", 100)];
+        calibrate(&mut fits, Some(1000));
+        assert!(!fits[0].approx, "not scaled, still measured");
+        let mut over = vec![row("a", 1000), row("b", 1000)];
+        calibrate(&mut over, Some(1000));
+        assert!(over.iter().filter(|s| s.id != "other").all(|s| s.approx));
+    }
+
+    #[test]
     fn newest_seen_prefers_newest_session_per_key() {
         let session = |mcp: &[(&str, usize)], listing_seen: bool| RecentSession {
+            at: SystemTime::now(),
             outputs: vec![],
             commands: HashSet::new(),
             seen: measure::ContextSeen {
@@ -1614,8 +1841,8 @@ mod tests {
             session(&[("a", 3)], false),
             session(&[("a", 1), ("b", 2)], true),
         ]);
-        assert_eq!(seen.mcp["a"], 3);
-        assert_eq!(seen.mcp["b"], 2);
-        assert!(seen.listing_seen);
+        assert_eq!(seen.seen.mcp["a"], 3);
+        assert_eq!(seen.seen.mcp["b"], 2);
+        assert!(seen.seen.listing_seen);
     }
 }
