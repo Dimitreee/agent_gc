@@ -648,3 +648,74 @@ fn sched_status_lists_stopped_with_reason() {
         "{s}"
     );
 }
+
+#[test]
+fn sched_on_failing_midway_keeps_previous_statusline_recoverable() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&foreign_settings());
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    let bad = home.path().join(".claude-zzz");
+    fs::create_dir_all(bad.join("projects")).unwrap();
+    fs::write(bad.join("settings.json"), "{ not json").unwrap();
+    let out = agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let mid = fs::read_to_string(cfg.join("settings.json")).unwrap();
+    assert!(
+        mid.contains("sched --statusline"),
+        "first install was wrapped: {mid}"
+    );
+    // a second attempt must not overwrite the saved previous value either
+    let _ = agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    agc(home.path()).args(["sched", "off"]).output().unwrap();
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn sched_statusline_works_for_config_dir_with_space() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join(".claude");
+    fs::create_dir_all(&cfg).unwrap();
+    // a second install whose path has a space and a quote
+    let spaced = home.path().join(".claude-my dir's");
+    fs::create_dir_all(spaced.join("projects")).unwrap();
+    let original = rendered(&serde_json::json!({
+        "statusLine": {"type": "command", "command": "echo prev-line"}
+    }));
+    fs::write(spaced.join("settings.json"), &original).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let v: serde_json::Value =
+        serde_json::from_slice(&fs::read(spaced.join("settings.json")).unwrap()).unwrap();
+    let cmd = v["statusLine"]["command"].as_str().unwrap().to_string();
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "prev-line\n", "{cmd}");
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        fs::read_to_string(spaced.join("settings.json")).unwrap(),
+        original
+    );
+}

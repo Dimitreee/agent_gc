@@ -249,8 +249,12 @@ const HOOKS: [(&str, Option<&str>, &str); 3] = [
     ("UserPromptSubmit", None, "sched --hook prompt"),
 ];
 
+/// The statusLine arguments; the dir is single-quoted for `sh`.
 fn status_line_args(config_dir: &str) -> String {
-    format!("sched --statusline --install {config_dir}")
+    format!(
+        "sched --statusline --install '{}'",
+        config_dir.replace('\'', "'\\''")
+    )
 }
 
 /// Is this statusLine value the one we installed (for any config dir)?
@@ -259,12 +263,7 @@ fn is_our_status_line(v: &Value) -> bool {
         return false;
     };
     cmd.split_once(" sched --statusline --install ")
-        .is_some_and(|(exe, dir)| {
-            is_agent_gc_command(
-                &format!("{exe} {}", status_line_args(dir)),
-                &status_line_args(dir),
-            )
-        })
+        .is_some_and(|(exe, _)| is_agent_gc_command(&format!("{exe} x"), "x"))
 }
 
 fn claude_installs(engine: &Engine) -> Vec<PathBuf> {
@@ -330,7 +329,24 @@ pub fn sched_on(engine: &Engine, exe: &Path, yes: bool) -> anyhow::Result<usize>
         let key = dir.display().to_string();
         let path = dir.join("settings.json");
         let line = json!({"type": "command", "command": command_for(exe, &status_line_args(&key))});
-        let prev: RefCell<Option<Value>> = RefCell::new(None);
+        // Persist the previous statusLine before touching the file, so a
+        // later failure can never lose it.
+        let existing: Value = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|_| {
+                anyhow::anyhow!("{} is not valid JSON; left untouched", path.display())
+            })?,
+            Err(_) => json!({}),
+        };
+        match existing.get("statusLine") {
+            Some(c) if is_our_status_line(c) => {}
+            other => {
+                settings
+                    .sched
+                    .prev_status_line
+                    .insert(key.clone(), other.cloned().unwrap_or(Value::Null));
+                engine.store.save_settings(&settings)?;
+            }
+        }
         edit_json(&path, &engine.store.backups_dir(), |v| {
             for (event, matcher, args) in HOOKS {
                 let command = command_for(exe, args);
@@ -338,17 +354,9 @@ pub fn sched_on(engine: &Engine, exe: &Path, yes: bool) -> anyhow::Result<usize>
                     is_agent_gc_command(c, args)
                 })?;
             }
-            let current = v.get("statusLine").cloned();
-            *prev.borrow_mut() = match &current {
-                Some(c) if is_our_status_line(c) => None,
-                other => Some(other.clone().unwrap_or(Value::Null)),
-            };
             v["statusLine"] = line.clone();
             Ok(())
         })?;
-        if let Some(p) = prev.into_inner() {
-            settings.sched.prev_status_line.insert(key, p);
-        }
     }
     settings.sched.enabled = true;
     engine.store.save_settings(&settings)?;
@@ -366,7 +374,7 @@ pub fn sched_off(engine: &Engine, exe: &Path) -> anyhow::Result<usize> {
         }
         let saved = settings.sched.prev_status_line.get(&key).cloned();
         let restored = RefCell::new(false);
-        edit_json(&path, &engine.store.backups_dir(), |v| {
+        let edited = edit_json(&path, &engine.store.backups_dir(), |v| {
             for (event, matcher, args) in HOOKS {
                 let command = command_for(exe, args);
                 set_hook(v, event, matcher, &command, false, &|c| {
@@ -386,9 +394,14 @@ pub fn sched_off(engine: &Engine, exe: &Path) -> anyhow::Result<usize> {
                 *restored.borrow_mut() = true;
             }
             Ok(())
-        })?;
+        });
+        if let Err(e) = edited {
+            eprintln!("skipped {}: {e}", path.display());
+            continue;
+        }
         if restored.into_inner() {
             settings.sched.prev_status_line.remove(&key);
+            engine.store.save_settings(&settings)?;
         }
     }
     settings.sched.enabled = false;
