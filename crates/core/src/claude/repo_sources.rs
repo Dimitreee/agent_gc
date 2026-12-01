@@ -56,7 +56,9 @@ pub fn repo_sources(repo: &Path, probing: &Probing, loads: &dyn Fn(&str) -> bool
         .filter(|(name, config)| config.is_object() && loads(name))
         .collect();
     let configs: Vec<Value> = servers.iter().map(|(_, c)| (*c).clone()).collect();
-    probing.prepare(&configs);
+    // Claude Code starts a project's servers from the project: relative
+    // commands resolve there, and the result is the repo's own.
+    probing.prepare_in(&configs, Some(repo));
     for (name, config) in servers {
         let floor = estimate_tokens_n(config.to_string().chars().count());
         let mut s = repo_source(
@@ -65,7 +67,7 @@ pub fn repo_sources(repo: &Path, probing: &Probing, loads: &dyn Fn(&str) -> bool
             name.clone(),
             floor,
         );
-        match probing.get(config) {
+        match probing.get_in(config, Some(repo)) {
             Some(Probe::Tools { schema_chars, .. }) => s.tokens = estimate_tokens_n(schema_chars),
             Some(Probe::Failed(_)) => {
                 s.tokens = 0;
@@ -181,7 +183,9 @@ mod tests {
         assert_eq!(by(&cold, "repo:mcp:db").tokens, floor);
         // Probing allowed: the server's real tool schema.
         let full = super::repo_sources(r, &Probing::Start(&store), &|_| true);
-        let Probe::Tools { schema_chars, .. } = Probing::cached(&store).get(&fake).unwrap() else {
+        let Probe::Tools { schema_chars, .. } =
+            Probing::cached(&store).get_in(&fake, Some(r)).unwrap()
+        else {
             panic!("not cached")
         };
         assert_eq!(
@@ -193,6 +197,61 @@ mod tests {
         assert_eq!(
             by(&warm, "repo:mcp:db").tokens,
             estimate_tokens_n(schema_chars)
+        );
+    }
+
+    const TWO: &str = r#"[{"name":"a","description":"first","inputSchema":{"type":"object"}},{"name":"b","description":"second","inputSchema":{"type":"object"}}]"#;
+    const ONE: &str = r#"[{"name":"only","description":"a single tool with a much longer description than the others","inputSchema":{"type":"object"}}]"#;
+
+    /// A repo whose `.mcp.json` starts `./srv.sh` (relative, as Claude Code
+    /// starts it from the repo), serving `tools`.
+    fn relative_repo(dir: &Path, tools: &str) -> PathBuf {
+        use crate::claude::sources::fixture::write_server;
+        fs::create_dir_all(dir).unwrap();
+        write_server(dir, tools, &dir.join("started"));
+        fs::write(
+            dir.join(".mcp.json"),
+            r#"{"mcpServers":{"local":{"command":"./srv.sh","args":[]}}}"#,
+        )
+        .unwrap();
+        dir.to_path_buf()
+    }
+
+    fn schema_tokens(tools: &str) -> u32 {
+        let v: Value = serde_json::from_str(tools).unwrap();
+        estimate_tokens_n(v.to_string().chars().count())
+    }
+
+    #[test]
+    fn relative_server_is_started_from_the_repo_and_keyed_by_it() {
+        let d = tempfile::tempdir().unwrap();
+        let a = relative_repo(&d.path().join("a"), TWO);
+        let b = relative_repo(&d.path().join("b"), ONE);
+        let store = Store::open(d.path().join("s")).unwrap();
+        let la = super::repo_sources(&a, &Probing::Start(&store), &|_| true);
+        let lb = super::repo_sources(&b, &Probing::Start(&store), &|_| true);
+        let (ta, tb) = (by(&la, "repo:mcp:local"), by(&lb, "repo:mcp:local"));
+        assert!(ta.flags.is_empty() && tb.flags.is_empty(), "{ta:?} {tb:?}");
+        assert_eq!(ta.tokens, schema_tokens(TWO));
+        assert_eq!(tb.tokens, schema_tokens(ONE));
+        assert_ne!(ta.tokens, tb.tokens);
+        // The hook's cache-only look finds each repo's own result.
+        let cached = Probing::cached(&store);
+        assert_eq!(
+            by(
+                &super::repo_sources(&a, &cached, &|_| true),
+                "repo:mcp:local"
+            )
+            .tokens,
+            schema_tokens(TWO)
+        );
+        assert_eq!(
+            by(
+                &super::repo_sources(&b, &cached, &|_| true),
+                "repo:mcp:local"
+            )
+            .tokens,
+            schema_tokens(ONE)
         );
     }
 

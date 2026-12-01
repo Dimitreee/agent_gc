@@ -303,3 +303,63 @@ fn budget_repo_unmeasured_install_and_sources_heaviest_first() {
     let skill = text.find(".claude/skills/big").expect(&text);
     assert!(claude < skill, "CLAUDE.md (4000 chars) is heavier: {text}");
 }
+
+/// An executable `srv.sh` in `dir` that touches `marker` when started and
+/// answers as an MCP server with one tool.
+fn marker_server(dir: &std::path::Path, marker: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("srv.sh");
+    fs::write(
+        &script,
+        format!(
+            r#"#!/bin/bash
+touch '{}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"t"}}]}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn scan_elsewhere_never_runs_that_folders_script_for_a_repo_server() {
+    // Repo `app` (budgeted, with a session) approves its `./srv.sh` server.
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let root = home.path().canonicalize().unwrap();
+    let repo_marker = root.join("repo-started");
+    marker_server(&repo, &repo_marker);
+    fs::write(
+        repo.join(".mcp.json"),
+        r#"{"mcpServers":{"local":{"command":"./srv.sh"}}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    fs::write(
+        repo.join(".claude/settings.local.json"),
+        r#"{"enableAllProjectMcpServers": true}"#,
+    )
+    .unwrap();
+    // Another repo, where scan runs, has its own unapproved `./srv.sh`.
+    let other = root.join("other");
+    fs::create_dir_all(other.join(".git")).unwrap();
+    let other_marker = root.join("other-started");
+    marker_server(&other, &other_marker);
+
+    let out = run_in(home.path(), &other, &["scan"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!other_marker.exists(), "ran the other folder's script");
+    assert!(repo_marker.exists(), "the repo's own server was not probed");
+}

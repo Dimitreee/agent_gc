@@ -1052,6 +1052,56 @@ mod tests {
         assert_eq!(a.repo_part, b.repo_part + db.tokens);
     }
 
+    #[test]
+    fn relative_repo_server_counts_in_repo_part_and_at_start() {
+        use crate::claude::sources::fixture::write_server;
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let repo = d.path().join("app");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        let tools = r#"[{"name":"q","description":"query","inputSchema":{"type":"object"}}]"#;
+        write_server(&repo, tools, &d.path().join("started"));
+        fs::write(
+            repo.join(".mcp.json"),
+            r#"{"mcpServers":{"local":{"command":"./srv.sh"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"enableAllProjectMcpServers": true}"#,
+        )
+        .unwrap();
+        let cfg = home.join(".claude-a");
+        fs::create_dir_all(cfg.join("projects/p")).unwrap();
+        fs::write(cfg.join("projects/p/s.jsonl"), "{}\n").unwrap();
+        let schema = crate::claude::sources::estimate_tokens_n(
+            serde_json::from_str::<serde_json::Value>(tools)
+                .unwrap()
+                .to_string()
+                .chars()
+                .count(),
+        );
+        let e = engine(&home);
+        let r = e.repo_budget(&repo).unwrap();
+        let s = r
+            .repo_sources
+            .iter()
+            .find(|s| s.id == "repo:mcp:local")
+            .unwrap();
+        assert!(s.flags.is_empty(), "{s:?}");
+        assert_eq!(s.tokens, schema);
+        assert_eq!(r.installs[0].repo_part, schema);
+        // The session-start hook (cache only) finds the same result.
+        let r = e.repo_budget_at_start(&repo, &cfg).unwrap();
+        let s = r
+            .repo_sources
+            .iter()
+            .find(|s| s.id == "repo:mcp:local")
+            .unwrap();
+        assert_eq!(s.tokens, schema);
+    }
+
     /// Delegates to Claude Code, counting how often the sources are sized.
     struct Counting(std::sync::Arc<std::sync::atomic::AtomicUsize>);
     impl Agent for Counting {

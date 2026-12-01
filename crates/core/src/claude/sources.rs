@@ -884,6 +884,31 @@ pub(crate) mod fixture {
         .unwrap();
     }
 
+    /// An executable stdio MCP server at `dir/srv.sh` that reports `tools`
+    /// (a JSON array) and, when started, touches `marker`.
+    pub fn write_server(dir: &Path, tools: &str, marker: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("srv.sh");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/bash
+touch '{marker}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"srv","version":"1"}}}}}}\n' "$id" ;;
+    *'"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":%s}}}}\n' "$id" '{tools}' ;;
+  esac
+done
+"#,
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     pub fn fixture_path(name: &str) -> String {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
