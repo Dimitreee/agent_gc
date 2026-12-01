@@ -377,7 +377,12 @@ mod tests {
     fn npx_tree(agent_alive: bool) -> Vec<Proc> {
         let mut t = vec![
             p(201, 100, "npm exec @scope/srv /vault", 2),
-            p(202, 201, "node /Users/me/.npm/_npx/ab12/node_modules/.bin/srv /vault", 3),
+            p(
+                202,
+                201,
+                "node /Users/me/.npm/_npx/ab12/node_modules/.bin/srv /vault",
+                3,
+            ),
             // The agent's Bash tool: what runs under it belongs to the user.
             p(203, 100, "/bin/zsh -c npm run dev", 4),
             p(204, 203, "node /code/app/node_modules/.bin/vite", 5),
@@ -401,10 +406,17 @@ mod tests {
         update_registry(&npx_tree(true), &mut reg, &mcp);
         let mut known: Vec<_> = reg.children.keys().copied().collect();
         known.sort();
-        assert_eq!(known, [201, 202, 203], "the server subtree, and the shell itself");
+        assert_eq!(
+            known,
+            [201, 202, 203],
+            "the server subtree, and the shell itself"
+        );
         let after = npx_tree(false);
         update_registry(&after, &mut reg, &mcp);
-        let mut ids: Vec<_> = orphans(&after, &reg, &[]).into_iter().map(|i| i.id).collect();
+        let mut ids: Vec<_> = orphans(&after, &reg, &[])
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
         ids.sort();
         // The wrapper and the real server; the dev server stays the user's.
         assert_eq!(ids, ["201:2", "202:3", "203:4"]);
@@ -416,9 +428,17 @@ mod tests {
         let mut reg = ProcessRegistry::default();
         update_registry(&npx_tree(true), &mut reg, &mcp);
         // The wrapper exits with the agent; the server is re-parented to launchd.
-        let after = [p(202, 1, "node /Users/me/.npm/_npx/ab12/node_modules/.bin/srv /vault", 3)];
+        let after = [p(
+            202,
+            1,
+            "node /Users/me/.npm/_npx/ab12/node_modules/.bin/srv /vault",
+            3,
+        )];
         update_registry(&after, &mut reg, &mcp);
-        let ids: Vec<_> = orphans(&after, &reg, &[]).into_iter().map(|i| i.id).collect();
+        let ids: Vec<_> = orphans(&after, &reg, &[])
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
         assert_eq!(ids, ["202:3"]);
     }
 
