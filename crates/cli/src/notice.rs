@@ -70,10 +70,10 @@ fn budget_text(engine: &Engine, input: &HookInput) -> Option<String> {
     let BudgetFile::Budget(limit) = read_budget(&repo) else {
         return None;
     };
-    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let want = canon(&input.config_dir);
-    let rb = engine.repo_budget(&input.cwd)?;
-    let i = rb.installs.iter().find(|i| canon(&i.config_dir) == want)?;
+    // Only this installation, sized from caches and the repo's own
+    // transcripts: nothing is started, the rest of the machine is not read.
+    let rb = engine.repo_budget_at_start(&input.cwd, &input.config_dir)?;
+    let i = rb.installs.first()?;
     let measured = i.measured?;
     if !i.over {
         return None;
@@ -447,6 +447,46 @@ mod tests {
         // No budget file: nothing, without needing the engine's report.
         fs::remove_file(input.cwd.join(".agent-gc.toml")).unwrap();
         assert_eq!(hook_json(&e, Some(&input)).unwrap(), None);
+    }
+
+    /// The hook never starts an MCP server and reads no transcript outside
+    /// the repository's folders of its own installation.
+    #[test]
+    fn hook_is_cheap_on_a_cold_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let (e, input) = budget_fixture(d.path(), 9000);
+        let marker = d.path().join("started");
+        let slow = json!({"command": "bash",
+            "args": ["-c", format!("touch '{}'; sleep 5", marker.display())]});
+        fs::write(
+            input.config_dir.parent().unwrap().join(".claude.json"),
+            json!({"mcpServers": {"slow": slow}}).to_string(),
+        )
+        .unwrap();
+        // A named pipe blocks whoever opens it for reading.
+        let pipe = input.config_dir.join("projects/-elsewhere/x.jsonl");
+        fs::create_dir_all(pipe.parent().unwrap()).unwrap();
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let _ = tx.send(hook_json(&e, Some(&input)).map_err(|e| e.to_string()));
+        });
+        let out = rx
+            .recv_timeout(std::time::Duration::from_secs(8))
+            .expect("the hook blocked");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(message(out.unwrap()).starts_with("Sessions in this repo start at 9k"));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!marker.exists(), "the hook started an MCP server");
     }
 
     #[test]

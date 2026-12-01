@@ -192,6 +192,44 @@ pub fn probe_config(config: &Value, store: &Store) -> Probe {
     probe
 }
 
+/// How MCP servers are sized: by starting the ones not yet probed, or from
+/// cached results only (nothing is started; an unknown server is `None`).
+pub enum Probing<'a> {
+    Start(&'a Store),
+    Cached(HashMap<String, Probe>),
+}
+
+impl<'a> Probing<'a> {
+    /// Cached results only, read once.
+    pub fn cached(store: &Store) -> Probing<'static> {
+        Probing::Cached(
+            store
+                .cache_prefixed("mcp-probe:")
+                .into_iter()
+                .filter_map(|(k, v)| Some((k, serde_json::from_value(v).ok()?)))
+                .collect(),
+        )
+    }
+
+    /// Probe these servers up front, in parallel, when starting is allowed.
+    pub fn prepare(&self, configs: &[Value]) {
+        if let Probing::Start(store) = self {
+            probe_many(configs, store);
+        }
+    }
+
+    pub fn get(&self, config: &Value) -> Option<Probe> {
+        let kind = config["type"].as_str().unwrap_or("stdio");
+        if kind != "stdio" || config["command"].as_str().is_none() {
+            return Some(Probe::Remote);
+        }
+        match self {
+            Probing::Start(store) => Some(probe_config(config, store)),
+            Probing::Cached(known) => known.get(&cache_key(config)).cloned(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +349,27 @@ mod tests {
             "took {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn cached_probing_starts_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path().join("s")).unwrap();
+        let marker = d.path().join("started");
+        let config = serde_json::json!({"command": "bash",
+            "args": ["-c", format!("touch '{}'", marker.display())]});
+        let known = serde_json::json!({"command": fixture("fake_mcp.sh"), "args": []});
+        probe_config(&known, &store);
+        let p = Probing::cached(&store);
+        p.prepare(std::slice::from_ref(&config));
+        assert_eq!(p.get(&config), None);
+        assert!(matches!(p.get(&known), Some(Probe::Tools { count: 2, .. })));
+        assert_eq!(
+            p.get(&serde_json::json!({"type": "http", "url": "https://x"})),
+            Some(Probe::Remote)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!marker.exists());
     }
 
     #[test]

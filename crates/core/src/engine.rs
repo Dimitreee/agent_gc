@@ -10,9 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::Agent;
 use crate::budget::{self, RepoBudget, RepoInstallBudget};
-use crate::claude::measure;
 use crate::claude::source_heap::ContextSourceHeap;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
+use crate::claude::{measure, sources};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
@@ -100,6 +100,19 @@ pub struct RepoBudgetLine {
 }
 
 pub const TREND_WEEKS: usize = 8;
+const FOLDER_CWDS_TTL: std::time::Duration = std::time::Duration::from_secs(31 * 86400);
+
+fn folder_cwds_key(config_dir: &Path) -> String {
+    format!("project-cwds:{}", config_dir.display())
+}
+
+/// How a repo budget sizes the machine sources.
+enum Pass<'a> {
+    /// Fully, reusing sources already computed (by installation id).
+    Full(Option<&'a HashMap<String, Vec<Source>>>),
+    /// For the session-start hook: see [`Engine::repo_budget_at_start`].
+    Cheap,
+}
 const PACER: &str = "pacer.json";
 
 /// What [`Engine::switch_off`] did.
@@ -234,9 +247,57 @@ impl Engine {
         out
     }
 
-    /// Start-cost report for the repository containing `path`; `None` when
-    /// `path` is not inside one.
+    /// Start-cost report for the repository containing `path`, for every
+    /// Claude installation; `None` when `path` is not inside one. Machine
+    /// sources are sized fully: MCP servers not probed yet are started.
     pub fn repo_budget(&self, path: &Path) -> Option<RepoBudget> {
+        self.repo_budget_in(path, self.claude_installs(), Pass::Full(None))
+    }
+
+    /// The same for the one installation at `config_dir`, cheaply enough for
+    /// every session start: no MCP server is started (cached probe results
+    /// only), and only the repository's own transcripts of that installation
+    /// are read (project folders not named like the repository only when
+    /// already known to hold its sessions).
+    pub fn repo_budget_at_start(&self, path: &Path, config_dir: &Path) -> Option<RepoBudget> {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let want = canon(config_dir);
+        let installs = self
+            .claude_installs()
+            .into_iter()
+            .filter(|(_, i)| canon(&i.config_dir) == want)
+            .collect();
+        self.repo_budget_in(path, installs, Pass::Cheap)
+    }
+
+    fn claude_installs(&self) -> Vec<(usize, Installation)> {
+        self.installs()
+            .into_iter()
+            .filter(|(_, inst)| inst.agent == AgentKind::Claude)
+            .collect()
+    }
+
+    /// Which project folders' sessions ran where, as learnt before. With
+    /// `peek`, folders not known yet are looked into (and the answer kept).
+    fn folder_cwds(&self, config_dir: &Path, peek: bool) -> measure::FolderCwds {
+        let known = self
+            .store
+            .cache_get(&folder_cwds_key(config_dir))
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        measure::FolderCwds {
+            known,
+            peek,
+            changed: false,
+        }
+    }
+
+    fn repo_budget_in(
+        &self,
+        path: &Path,
+        installs: Vec<(usize, Installation)>,
+        pass: Pass,
+    ) -> Option<RepoBudget> {
         let repo = budget::repo_root(path)?;
         let file = budget::read_budget(&repo);
         let limit = match file {
@@ -246,15 +307,35 @@ impl Engine {
         let repo_sources = crate::claude::repo_sources::repo_sources(&repo);
         let repo_part: u32 = repo_sources.iter().map(|s| s.tokens).sum();
         let now = Utc::now();
-        let installs = self
-            .installs()
+        let full = matches!(pass, Pass::Full(_));
+        let installs = installs
             .into_iter()
-            .filter(|(_, inst)| inst.agent == AgentKind::Claude)
             .map(|(i, inst)| {
-                let ms = measure::repo_measurements(&inst.config_dir, &repo);
-                let measured = measure::repo_headline(&ms, now);
-                let mut machine: Vec<Source> = self.agents[i]
-                    .sources(&inst, &self.store)
+                let mut cwds = self.folder_cwds(&inst.config_dir, full);
+                let files = measure::repo_transcripts(&inst.config_dir, &repo, &mut cwds);
+                if cwds.changed {
+                    let _ = self.store.cache_put(
+                        &folder_cwds_key(&inst.config_dir),
+                        serde_json::to_value(&cwds.known).unwrap_or_default(),
+                        FOLDER_CWDS_TTL,
+                    );
+                }
+                let measured = measure::repo_headline(&measure::measurements_of(&files), now);
+                let all = match pass {
+                    Pass::Full(Some(known)) if known.contains_key(&inst.id) => {
+                        known[&inst.id].clone()
+                    }
+                    Pass::Full(_) => self.agents[i].sources(&inst, &self.store),
+                    Pass::Cheap => {
+                        sources::sources_with(
+                            &inst,
+                            &self.store,
+                            sources::Depth::Cheap { recent: &files },
+                        )
+                        .0
+                    }
+                };
+                let mut machine: Vec<Source> = all
                     .into_iter()
                     .filter(|s| s.scope == Scope::Machine && s.enabled && s.id != "other")
                     .collect();
@@ -808,6 +889,87 @@ mod tests {
             .iter()
             .any(|(n, _)| n == "~/.claude-b/CLAUDE.md"));
         assert!(b.heaviest_machine.iter().all(|(n, _)| n != "CLAUDE.md"));
+    }
+
+    /// A repo with one 9k session in `home/.claude-a`, plus things the
+    /// session-start path must leave alone: a slow MCP server that leaves a
+    /// marker when started, a transcript of another project and one of
+    /// another installation, both named pipes (reading one blocks).
+    #[cfg(unix)]
+    fn hook_fixture(d: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        use crate::claude::measure::tests::fifo;
+        let home = d.join("home");
+        let repo = d.join("app");
+        let marker = d.join("started");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("CLAUDE.md"), "r".repeat(4000)).unwrap();
+        let slow = serde_json::json!({"command": "bash",
+            "args": ["-c", format!("touch '{}'; sleep 5", marker.display())]});
+        fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({"mcpServers": {"repo-slow": slow}}).to_string(),
+        )
+        .unwrap();
+        fs::create_dir_all(repo.join(".claude")).unwrap();
+        fs::write(
+            repo.join(".claude/settings.local.json"),
+            r#"{"enableAllProjectMcpServers": true}"#,
+        )
+        .unwrap();
+        let cfg = home.join(".claude-a");
+        let proj = cfg
+            .join("projects")
+            .join(crate::claude::measure::encode_project_dir(&repo));
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(cfg.join("CLAUDE.md"), "m".repeat(12000)).unwrap();
+        fs::write(
+            cfg.join(".claude.json"),
+            serde_json::json!({"mcpServers": {"slow": slow}}).to_string(),
+        )
+        .unwrap();
+        let user = serde_json::json!({"type":"user","cwd":repo});
+        let asst = serde_json::json!({"type":"assistant","isSidechain":false,
+            "sessionId":"s1","timestamp":Utc::now().to_rfc3339(),
+            "message":{"usage":{"input_tokens":9000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}});
+        fs::write(proj.join("s1.jsonl"), format!("{user}\n{asst}\n")).unwrap();
+        fifo(&cfg.join("projects/-elsewhere/x.jsonl"));
+        let other = home.join(".claude-b");
+        fs::create_dir_all(other.join("projects/p")).unwrap();
+        fs::write(
+            other.join("projects/p/ok.jsonl"),
+            format!("{user}\n{asst}\n"),
+        )
+        .unwrap();
+        fifo(
+            &other
+                .join("projects")
+                .join(crate::claude::measure::encode_project_dir(&repo))
+                .join("y.jsonl"),
+        );
+        (home, repo, cfg, marker)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_start_budget_is_cheap() {
+        use crate::claude::measure::tests::within;
+        let d = tempfile::tempdir().unwrap();
+        let (home, repo, cfg, marker) = hook_fixture(d.path());
+        let start = std::time::Instant::now();
+        let r = within(8, move || engine(&home).repo_budget_at_start(&repo, &cfg)).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "{:?}",
+            start.elapsed()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!marker.exists(), "an MCP server was started");
+        assert_eq!(r.installs.len(), 1);
+        assert_eq!(r.installs[0].measured, Some(9000));
+        assert!(r.installs[0]
+            .heaviest_machine
+            .iter()
+            .any(|(n, _)| n.ends_with(".claude-a/CLAUDE.md")));
     }
 
     #[test]
