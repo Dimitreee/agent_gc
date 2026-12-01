@@ -264,7 +264,17 @@ mod tests {
         let first = s.try_own().expect("first owner");
         assert!(other.try_own().is_none());
         drop(first);
-        assert!(other.try_own().is_some());
+        // A child another test forks at this moment holds a copy of the
+        // descriptor until it execs; the lock is free right after.
+        let mut taken = None;
+        for _ in 0..40 {
+            taken = other.try_own();
+            if taken.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(taken.is_some());
     }
 
     #[test]
