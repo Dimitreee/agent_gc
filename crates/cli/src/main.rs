@@ -366,12 +366,17 @@ fn print_garbage(items: &[GarbageItem]) {
     let total: u64 = items.iter().map(|g| g.bytes).sum();
     println!("{} items to clean, {}", items.len(), bytes(total));
     for g in items {
-        println!(
-            "  {}{}  {}",
-            if g.auto { "" } else { "(ask) " },
-            bytes(g.bytes),
-            g.label
-        );
+        println!("{}", garbage_line(g));
+    }
+}
+
+/// One item of `clean --dry-run`: a context source is switched off, not sized.
+fn garbage_line(g: &GarbageItem) -> String {
+    let ask = if g.auto { "" } else { "(ask) " };
+    if g.kind == agent_gc_core::model::GarbageKind::ContextSource {
+        format!("  {ask}switch off · {}", g.label)
+    } else {
+        format!("  {ask}{}  {}", bytes(g.bytes), g.label)
     }
 }
 
@@ -395,6 +400,33 @@ fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_run_lists_a_source_as_a_switch_off_not_bytes() {
+        let g = |kind, label: &str, bytes| GarbageItem {
+            kind,
+            id: "x".into(),
+            label: label.into(),
+            bytes,
+            auto: true,
+        };
+        assert_eq!(
+            garbage_line(&g(
+                agent_gc_core::model::GarbageKind::ContextSource,
+                "meshy · 16k tokens",
+                0
+            )),
+            "  switch off · meshy · 16k tokens"
+        );
+        assert_eq!(
+            garbage_line(&g(
+                agent_gc_core::model::GarbageKind::TmpDir,
+                "temp files · s1",
+                2000
+            )),
+            "  2.0 KB  temp files · s1"
+        );
+    }
 
     #[test]
     fn clean_and_daemon_lines_count_switched_off_sources() {
