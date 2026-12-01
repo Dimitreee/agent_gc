@@ -26,7 +26,8 @@ const CACHE_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 /// What one run of the wrapped command gave.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Wrapped {
-    /// Its first stdout line, trimmed and not empty (whatever the exit status).
+    /// Its whole stdout, trailing whitespace of each line and blank lines at
+    /// either end removed; not empty (whatever the exit status).
     Line(String),
     /// It finished without printing anything.
     Empty,
@@ -42,15 +43,22 @@ pub fn run_wrapped(command: &str, stdin: &[u8], limit: Duration) -> Wrapped {
     cmd.arg("-c").arg(command);
     match output_within_stdin(cmd, limit, stdin) {
         Ok(out) => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            match text.lines().next().map(str::trim) {
-                Some(line) if !line.is_empty() => Wrapped::Line(line.to_string()),
-                _ => Wrapped::Empty,
+            let text = tidy(&String::from_utf8_lossy(&out.stdout));
+            if text.is_empty() {
+                Wrapped::Empty
+            } else {
+                Wrapped::Line(text)
             }
         }
         Err(TermError::Other(m)) if m == "timed out" => Wrapped::TimedOut,
         Err(_) => Wrapped::Failed,
     }
+}
+
+/// Each line without trailing whitespace, blank lines at either end dropped.
+fn tidy(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+    lines.join("\n").trim_matches('\n').to_string()
 }
 
 /// Floored, so a limit is never shown as reached before it is.
@@ -59,12 +67,11 @@ fn pct(w: f64) -> String {
 }
 
 fn read_cached(cache: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(cache).ok()?;
-    let line = text.lines().next()?.trim();
-    (!line.is_empty()).then(|| line.to_string())
+    let text = tidy(&std::fs::read_to_string(cache).ok()?);
+    (!text.is_empty()).then_some(text)
 }
 
-/// Last good line of the wrapped command, per session: a line is never shown
+/// Last good output of the wrapped command (all its lines), per session: a line is never shown
 /// in another session. Without a session id, one line per install.
 pub fn cache_path(data_dir: &Path, install_id: &str, session: Option<&str>) -> PathBuf {
     match session {
@@ -546,7 +553,7 @@ mod tests {
         );
         assert_eq!(
             run_wrapped("cat", b"from stdin\nsecond", l),
-            Wrapped::Line("from stdin".into())
+            Wrapped::Line("from stdin\nsecond".into())
         );
         // Output counts whatever the exit status.
         assert_eq!(
@@ -560,6 +567,38 @@ mod tests {
             Wrapped::TimedOut
         );
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn multiline_wrapped_output_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let run = |c: &str, i: &[u8]| run_wrapped(c, i, Duration::from_secs(5));
+        assert_eq!(
+            run_wrapped("printf 'a  \\nb\\n\\n'", b"", Duration::from_secs(5)),
+            Wrapped::Line("a\nb".into())
+        );
+        assert_eq!(
+            r(
+                &input(42.0, 18.0),
+                Some("printf 'a\\nb\\n'"),
+                d.path(),
+                &run
+            ),
+            "a\nb \u{b7} 5h 42% \u{b7} 7d 18%"
+        );
+    }
+
+    #[test]
+    fn multiline_cached_output_round_trips() {
+        let d = tempfile::tempdir().unwrap();
+        let two = |_: &str, _: &[u8]| Wrapped::Line("a\nb".into());
+        r(&in_session("s1"), Some("x"), d.path(), &two);
+        assert_eq!(r(&in_session("s1"), Some("x"), d.path(), &timeout), "a\nb");
+        assert_eq!(
+            r(&input(42.0, 18.0), Some("x"), d.path(), &timeout),
+            "5h 42% \u{b7} 7d 18%",
+            "no session: no cached line"
+        );
     }
 
     #[test]
