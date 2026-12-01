@@ -1,0 +1,33 @@
+# Temporary: find which test group hangs on macOS runners.
+name: CI bisect
+on: pull_request
+jobs:
+  part:
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - { name: graveyard, cmd: "cargo test -p agent-gc-core gc::graveyard" }
+          - { name: live, cmd: "cargo test -p agent-gc-core live::" }
+          - { name: procs, cmd: "cargo test -p agent-gc-core procs" }
+          - { name: core-rest, cmd: "cargo test -p agent-gc-core -- --skip gc::graveyard --skip live:: --skip procs" , extra: "" }
+          - { name: cli, cmd: "cargo test -p agent-gc" }
+          - { name: app, cmd: "cargo test -p agent-gc-app" }
+    name: ${{ matrix.part.name }}
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: app/package-lock.json }
+      - run: npm ci && npm run build
+        working-directory: app
+      - run: cargo test --workspace --no-run
+      - name: test with a watchdog
+        timeout-minutes: 10
+        run: |
+          ( sleep 360; echo "=== WATCHDOG: still running after 6 min"; ps -axo pid,ppid,pgid,stat,%cpu,rss,etime,command | grep -vE "^ *[0-9]+ +[0-9]+ +[0-9]+ +[^ ]+ +0[.,]0 " | head -80; df -h /; vm_stat | head -8; pkill -f 'target/debug/deps' ) &
+          cmd="${{ matrix.part.cmd }}"
+          case "$cmd" in *" -- "*) cmd="$cmd --test-threads=1" ;; *) cmd="$cmd -- --test-threads=1" ;; esac
+          $cmd 2>&1 | tee test.log
