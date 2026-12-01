@@ -33,7 +33,7 @@ When an agent exits, its stdio MCP servers are re-parented to `launchd`/`init` a
 - Worktrees that agents create for parallel work outlive their branches.
 
 **Context.**
-- Every enabled plugin, skill description, MCP tool schema, hook output and `CLAUDE.md` import is paid for at the start of every session. Users rarely see the total, and even more rarely see what it is made of.
+- Every enabled plugin, skill description, MCP server, hook output and `CLAUDE.md` import is paid for at the start of every session. Users rarely see the total, and even more rarely see what it is made of.
 
 The two problems need different treatment:
 - **Leftovers** can be collected automatically, but only if the collector is provably conservative.
@@ -223,24 +223,27 @@ Agent GC does not estimate the start cost; it reads it. The first assistant mess
 - Headless sessions (`entrypoint` other than `cli`) are excluded, because they are started by tools with a different context.
 - The headline is the median of the last 7 days; the trend is weekly over 8 weeks.
 
-Each source of that context is listed with an estimate:
-- plugins;
-- skills;
-- MCP servers, measured by probing `initialize` and `tools/list` in parallel, cached for 24 h;
-- hooks, measured from their recorded output;
-- `CLAUDE.md` with its imports.
+Each source of that context is listed with its share, read from the same transcripts. Claude Code records what it put in context as attachments, and the 5 newest interactive sessions show, per source:
+- MCP servers: their instructions and deferred tool names (tool schemas are mostly deferred and load only when a tool is used);
+- skills: their lines in the skill listing;
+- plugins: their MCP servers and agent lines.
 
-The estimates are scaled down to the measured total when they would exceed it. Sources are flagged as *duplicate*, *not connecting*, *unused for N days*, *loaded while disabled* or *remote*.
+Characters become tokens at 2.05 per token, calibrated against an A/B run (the same session start with a source on and off). Everything else is an estimate and is marked `≈`:
+- a source not seen in those sessions: an MCP server from its tool names, found by probing `initialize` and `tools/list` in parallel (cached for 24 h); a skill from its `SKILL.md`;
+- a server whose tools were loaded in full (no deferred tools in that session): its instructions plus its probed schema;
+- hook output (a settings hook's or a plugin's), from its recorded text, and `CLAUDE.md` with its imports.
+
+A switched-off source counts 0. The sources are scaled down to the measured total when they would exceed it, and a scaled row is marked `≈` too. Sources are flagged as *duplicate*, *not connecting*, *unused for N days*, *loaded while disabled* or *remote*.
 
 Turning a source off is reversible:
 - plugins and skills use the agent's own settings;
 - MCP servers and hooks are moved to a stash, and the config is edited atomically with a backup, retried if the agent wrote the file in between, with symlinks and key order preserved.
 
 Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Switching off sources needs its own confirmation (`auto_switch_off_confirmed`) for users who confirmed automatic mode before this version; without it the heap is not registered and takes nothing. This is the context-source heap of §4: it runs in the old generation, so a source is checked when its 30 days run out and in the daily old collection, never while an agent of the machine runs.
-- **Visible.** Each switch-off is a graveyard entry (installation, source, tokens). The app and the TUI list it with *Bring back*; `agent-gc scan` prints `switched off automatically: meshy (16k) · agent-gc restore <id>` per installation, and today's summary counts it (`switched off N · ≈Xk`).
+- **Visible.** Each switch-off is a graveyard entry (installation, source, tokens). The app and the TUI list it with *Bring back*; `agent-gc scan` prints `switched off automatically: meshy (2k) · agent-gc restore <id>` per installation, and today's summary counts it (`switched off N · ≈Xk`).
 - **Undoable in one step.** `agent-gc restore <id>` switches the source back on and marks it *spared*: it is never taken automatically again, though the user can still switch it off by hand. When the 30 days of the entry expire, the source stays off and can be switched on from the source list.
 - **Budget.** `agent-gc budget <install-id> <tokens>|off` sets an optional start-up budget: only the heaviest unused sources are switched off, until the start cost fits.
-- **Notice (opt-in).** `agent-gc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 16k tokens). `agent-gc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
+- **Notice (opt-in).** `agent-gc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 2k tokens). `agent-gc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
 
 ### 8.1 Repository budget
 

@@ -19,10 +19,11 @@ agent-gc scan
 
 ```
 ~/.claude — 68k tokens at session start
-  [on ] ≈   19k  meshy  unused 30 days
-  [on ] ≈   18k  system & other
-  [on ] ≈    5k  serena  unused 30 days
-  [on ] ≈    4k  superpowers-ccg@superpowers-ccg-marketplace  duplicate
+  [on ] ≈   39k  system & other
+  [on ]      9k  superpowers-ccg@superpowers-ccg-marketplace  duplicate
+  [on ]      3k  claude-mem@thedotmack
+  [on ]      2k  meshy  unused 30 days
+  [on ]      2k  serena  unused 30 days
 
 0 items to clean, 0 B
 ```
