@@ -117,7 +117,10 @@ echo "$LIST" | sed 's/^/    /'
 HID=$(echo "$LIST" | awk '/orphaned helper · sleep 778/ {print $1}')
 "$BIN" restore "$HID" >/dev/null
 sleep 1; check "restored helper runs again" '[[ "$(state "$HELPER")" != T* ]]'
-sleep 13; check "restored helper is not taken again" '[[ "$(state "$HELPER")" != T* ]]'
+# Watched over a whole agent poll and more, not sampled once at the end.
+TAKEN=0
+for i in $(seq 1 30); do [[ "$(state "$HELPER")" == T* ]] && { TAKEN=1; break; }; sleep 0.5; done
+check "restored helper is not taken again" '[ "$TAKEN" -eq 0 ] && [[ "$(state "$HELPER")" != T* ]]'
 WID=$(echo "$LIST" | awk '/merged worktree/ {print $1}')
 "$BIN" restore "$WID" >/dev/null
 check "restored worktree is whole" 'git -C "$WT" status --porcelain >/dev/null 2>&1 && ! git -C "$REPO" worktree list --porcelain | grep -qE "^(locked|prunable)"'
@@ -259,6 +262,17 @@ export HOME=$HOME_BAK AGENT_GC_DATA_DIR=$DATA_BAK
 C=$HOME/.claude
 
 echo "== TUI in a terminal"
+# Both consents given (no daemon runs on this data dir any more): the TUI
+# would otherwise first ask for the switch-off consent and take the keys
+# meant for the auto-mode prompt.
+python3 - "$AGENT_GC_DATA_DIR/settings.json" <<'PY'
+import json, sys
+p = sys.argv[1]
+try: s = json.load(open(p))
+except Exception: s = {}
+s.update({"auto_clean_confirmed": True, "auto_switch_off_confirmed": True})
+json.dump(s, open(p, "w"))
+PY
 python3 - "$BIN" > "$ROOT/tui.txt" 2>&1 <<'PY'
 import os, pty, sys, time, select
 pid, fd = pty.fork()
