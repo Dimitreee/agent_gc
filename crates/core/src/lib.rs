@@ -7,6 +7,7 @@ pub mod model;
 pub mod procs;
 pub mod store;
 pub mod tokens;
+pub mod worktrees;
 
 pub use agent::Agent;
 pub use model::*;
