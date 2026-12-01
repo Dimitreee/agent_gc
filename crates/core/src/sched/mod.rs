@@ -4,6 +4,7 @@ pub mod fp;
 pub mod journal;
 pub mod lag;
 pub mod usage;
+pub mod window;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -169,3 +169,58 @@ fn notice_hook_survives_a_closed_stdout() {
         .unwrap();
     assert!(status.success(), "{status:?}");
 }
+
+fn statusline(data: &std::path::Path, stdin: &str) -> std::process::Output {
+    Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("AGENT_GC_DATA_DIR", data)
+        .args(["sched", "--statusline", "--install", "/cfg"])
+        .write_stdin(stdin.to_string())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn statusline_passes_stdin_to_previous_command() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"cat"}}}}"#,
+    )
+    .unwrap();
+    let input =
+        r#"{"x":1,"rate_limits":{"five_hour":{"used_percentage":64,"resets_at":4102444800}}}"#;
+    let out = statusline(d.path(), input);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), input);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(d.path().join("sched/rate_limits.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["five_hour_pct"], 64.0);
+}
+
+#[test]
+fn statusline_without_previous_prints_empty_line() {
+    let d = tempfile::tempdir().unwrap();
+    let out = statusline(
+        d.path(),
+        r#"{"rate_limits":{"five_hour":{"used_percentage":5}}}"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
+}
+
+#[test]
+fn statusline_survives_bad_stdin_and_slow_previous() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"sleep 30"}}}}"#,
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let out = statusline(d.path(), "not json");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
+    assert!(t.elapsed().as_secs() < 15);
+}

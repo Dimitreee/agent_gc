@@ -2,6 +2,7 @@
 //! `agent-gc restore [id]` and `agent-gc toggle`.
 
 mod notice;
+mod sched;
 mod service;
 mod tui;
 
@@ -42,6 +43,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     if args.first().map(String::as_str) == Some("notice") && has("--hook") {
         notice::run_hook();
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("sched") && has("--statusline") {
+        sched::run_statusline(&args);
         return Ok(());
     }
     let engine = Engine::system()?;
