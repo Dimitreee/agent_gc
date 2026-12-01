@@ -22,8 +22,9 @@ export interface Source {
 export interface Installation { agent: string; id: string; config_dir: string; label: string }
 export interface InstallReport { install: Installation; headline: number | null; week_ago: number | null; trend: (number | null)[]; sources: Source[] }
 export interface GarbageItem { kind: string; id: string; label: string; bytes: number; auto: boolean }
-export interface CleanedSummary { bytes: number; processes: number; worktrees: number; errors: string[] }
-export interface Report { installs: InstallReport[]; garbage: GarbageItem[]; cleaned_today: CleanedSummary; auto_clean_confirmed: boolean; clean_errors: string[] }
+export interface CleanedSummary { bytes: number; processes: number; worktrees: number; errors: string[]; quarantined: number }
+export interface GraveyardEntry { id: string; kind: string; original: string; label: string; bytes: number; at: string; expires: string }
+export interface Report { installs: InstallReport[]; garbage: GarbageItem[]; cleaned_today: CleanedSummary; auto_clean_confirmed: boolean; clean_errors: string[]; restorable: GraveyardEntry[] }
 export interface JournalEntry { at: string; action: string; target: string; bytes: number }
 
 export const api = {
@@ -32,6 +33,7 @@ export const api = {
   setEnabled: (installId: string, sourceId: string, on: boolean) => invoke<Report>("set_enabled", { installId, sourceId, on }),
   confirmAutoClean: () => invoke<Report>("confirm_auto_clean"),
   terminate: (pid: number, startTime: number) => invoke<Report>("terminate_session", { pid, startTime }),
+  restore: (id: string) => invoke<Report>("restore", { id }),
   journal: () => invoke<JournalEntry[]>("journal_today"),
   onReport: (f: (r: Report) => void) => listen<Report>("report-updated", (e) => f(e.payload)),
 };

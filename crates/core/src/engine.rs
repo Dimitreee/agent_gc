@@ -12,6 +12,7 @@ use crate::agent::Agent;
 use crate::claude::measure;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
+use crate::gc::graveyard::{disk_space, Entry, Graveyard};
 use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::{Collector, Heap, Snapshot};
 use crate::model::{GarbageItem, Installation, Source};
@@ -34,6 +35,9 @@ pub struct CleanedSummary {
     pub processes: u32,
     pub worktrees: u32,
     pub errors: Vec<String>,
+    /// Of those, still restorable from the graveyard.
+    #[serde(default)]
+    pub quarantined: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -45,6 +49,9 @@ pub struct Report {
     /// What the last automatic cleaning could not do, so it is not silent.
     #[serde(default)]
     pub clean_errors: Vec<String>,
+    /// What can still be put back, newest first.
+    #[serde(default)]
+    pub restorable: Vec<Entry>,
 }
 
 pub const TREND_WEEKS: usize = 8;
@@ -121,6 +128,7 @@ impl Engine {
             cleaned_today: self.cleaned_today(),
             auto_clean_confirmed: self.store.settings().auto_clean_confirmed,
             clean_errors: self.store.last_clean_errors(),
+            restorable: self.graveyard().list(),
         }
     }
 
@@ -187,11 +195,63 @@ impl Engine {
             return Ok(CleanedSummary::default());
         }
         let snap = self.snapshot();
-        let summary =
-            self.collector()
-                .collect(None, snap, self.trasher.as_ref(), self.procs.as_ref());
+        let graveyard = self.graveyard();
+        let mut summary = self.collector().collect(
+            None,
+            snap,
+            self.trasher.as_ref(),
+            self.procs.as_ref(),
+            &graveyard,
+        );
+        summary.errors.extend(self.expire_graveyard());
         let _ = self.store.set_last_clean_errors(&summary.errors);
         Ok(summary)
+    }
+
+    pub fn graveyard(&self) -> Graveyard {
+        Graveyard::new(self.store.root().join("graveyard"))
+    }
+
+    /// Less than 10 % or 5 GB free on the home volume.
+    pub fn disk_low(&self) -> bool {
+        disk_space(&self.home).is_some_and(|(free, total)| {
+            free < 5_000_000_000 || (free as f64) < total as f64 * 0.10
+        })
+    }
+
+    /// Finish graveyard entries whose time is up; returns what failed.
+    fn expire_graveyard(&self) -> Vec<String> {
+        let free = disk_space(self.store.root()).map(|(f, _)| f);
+        let mut errors = Vec::new();
+        for (e, result) in
+            self.graveyard()
+                .expire(Utc::now(), self.disk_low(), free, self.procs.as_ref())
+        {
+            match result {
+                Ok(()) => {
+                    let _ = self.store.journal(&JournalEntry {
+                        at: Utc::now(),
+                        action: "reclaim".into(),
+                        target: e.original.clone(),
+                        bytes: e.bytes,
+                    });
+                }
+                Err(err) => errors.push(format!("{}: {err:#}", e.label)),
+            }
+        }
+        errors
+    }
+
+    /// Put a graveyard entry back where it was.
+    pub fn restore(&self, id: &str) -> Result<Entry> {
+        let e = self.graveyard().restore(id, self.procs.as_ref())?;
+        self.store.journal(&JournalEntry {
+            at: Utc::now(),
+            action: "restore".into(),
+            target: e.original.clone(),
+            bytes: e.bytes,
+        })?;
+        Ok(e)
     }
 
     pub fn confirm_auto_clean(&self) -> Result<CleanedSummary> {
@@ -241,6 +301,19 @@ impl Engine {
                     s.worktrees += 1;
                 }
                 "kill" => s.processes += 1,
+                "quarantine" => {
+                    s.bytes += e.bytes;
+                    s.quarantined += 1;
+                }
+                "quarantine-worktree" => {
+                    s.bytes += e.bytes;
+                    s.worktrees += 1;
+                    s.quarantined += 1;
+                }
+                "stop" => {
+                    s.processes += 1;
+                    s.quarantined += 1;
+                }
                 _ => {}
             }
         }
@@ -392,12 +465,6 @@ mod tests {
 
     #[test]
     fn clean_errors_reach_the_report() {
-        struct BrokenTrash;
-        impl Trasher for BrokenTrash {
-            fn trash(&self, _: &Path) -> Result<()> {
-                anyhow::bail!("Finder said no")
-            }
-        }
         let f = build();
         let home = f._home.path();
         let leftover = f.inst.config_dir.join("plugins/cache/temp_git_1");
@@ -406,15 +473,35 @@ mod tests {
             &leftover,
             SystemTime::now() - std::time::Duration::from_secs(3 * 86400),
         );
-        let mut e = engine(home);
-        e.trasher = Box::new(BrokenTrash);
+        let e = engine(home);
+        // The graveyard cannot be created: a file is in its way.
+        fs::write(e.store.root().join("graveyard"), "in the way").unwrap();
         e.confirm_auto_clean().unwrap();
         let r = e.scan();
         assert!(
-            r.clean_errors.iter().any(|m| m.contains("Finder said no")),
+            r.clean_errors
+                .iter()
+                .any(|m| m.contains("interrupted plugin install")),
             "{:?}",
             r.clean_errors
         );
+        assert!(leftover.exists(), "kept when it cannot be quarantined");
+    }
+
+    #[test]
+    fn restore_brings_tmp_back() {
+        let f = build();
+        let home = f._home.path();
+        let s = old_session(home, "s1");
+        let e = engine(home);
+        let summary = e.confirm_auto_clean().unwrap();
+        assert!(!s.exists());
+        let r = e.scan();
+        assert_eq!(r.restorable.len(), 1, "{summary:?}");
+        assert_eq!(r.cleaned_today.quarantined, 1);
+        e.restore(&r.restorable[0].id).unwrap();
+        assert_eq!(fs::read_to_string(s.join("out.txt")).unwrap().len(), 2000);
+        assert!(e.scan().restorable.is_empty());
     }
 
     #[test]

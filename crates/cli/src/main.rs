@@ -1,4 +1,5 @@
-//! `agent-gc scan [--json]` and `agent-gc clean [--dry-run] [--yes]`.
+//! `agent-gc scan [--json]`, `agent-gc clean [--dry-run] [--yes]`,
+//! `agent-gc restore [id]` and `agent-gc toggle`.
 
 mod tui;
 
@@ -7,7 +8,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc toggle <install-id> <source-id> on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc toggle <install-id> <source-id> on|off";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -90,8 +91,37 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 summary.processes,
                 summary.worktrees
             );
+            if !engine.graveyard().list().is_empty() {
+                println!("restorable for a while: agent-gc restore");
+            }
             for e in &summary.errors {
                 eprintln!("  skipped: {e}");
+            }
+            Ok(())
+        }
+        Some("restore") => {
+            match args.get(1) {
+                None => {
+                    let entries = engine.graveyard().list();
+                    if entries.is_empty() {
+                        println!("nothing to restore");
+                    }
+                    for e in entries {
+                        println!(
+                            "{}  {}  {}  until {}",
+                            e.id,
+                            bytes(e.bytes),
+                            e.label,
+                            e.expires
+                                .with_timezone(&agent_gc_core::chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                        );
+                    }
+                }
+                Some(id) => {
+                    let e = engine.restore(id)?;
+                    println!("put back {}", e.original);
+                }
             }
             Ok(())
         }

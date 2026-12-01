@@ -7,7 +7,8 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::cleanup::{children, newest_mtime, size_of, PLUGIN_TEMP_AGE, PLUGIN_VERSION_AGE};
-use crate::gc::heaps::trash_reclaim;
+use crate::gc::graveyard::{TTL_FILES, TTL_TEMP};
+use crate::gc::heaps::quarantine_or_trash;
 use crate::gc::{
     canonical_lenient, Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot,
 };
@@ -75,7 +76,7 @@ impl Heap for PluginTempHeap {
         p.is_dir().then(|| Self::object(p))
     }
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
-        trash_reclaim(obj, env)
+        quarantine_or_trash(obj, env, TTL_TEMP)
     }
 }
 
@@ -141,7 +142,7 @@ impl Heap for PluginVersionHeap {
         p.is_dir().then(|| Self::object(p))
     }
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
-        trash_reclaim(obj, env)
+        quarantine_or_trash(obj, env, TTL_FILES)
     }
 }
 

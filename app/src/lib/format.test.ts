@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { formatBytes, formatTokens } from "./format";
+import { firstOf, formatBytes, formatTokens, formatUntil } from "./format";
 import { dict, flagLabel, pickLanguage } from "./i18n";
 
 describe("format", () => {
@@ -13,6 +13,18 @@ describe("format", () => {
     expect(formatBytes(3_100_000_000)).toBe("3.1 GB");
     expect(formatBytes(6_700_000)).toBe("6.7 MB");
     expect(formatBytes(512)).toBe("512 B");
+  });
+});
+
+describe("restorable list", () => {
+  test("until today shows the time, later the date", () => {
+    const now = new Date(2026, 11, 1, 10, 0);
+    expect(formatUntil(new Date(2026, 11, 1, 14, 5).toISOString(), now, "en-GB")).toBe("14:05");
+    expect(formatUntil(new Date(2026, 11, 8, 9, 0).toISOString(), now, "en-GB")).toBe("8 Dec");
+  });
+  test("shows the newest few and counts the rest", () => {
+    expect(firstOf([1, 2, 3, 4, 5], 3)).toEqual({ shown: [1, 2, 3], rest: 2 });
+    expect(firstOf([1], 3)).toEqual({ shown: [1], rest: 0 });
   });
 });
 

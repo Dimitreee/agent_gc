@@ -9,6 +9,7 @@ use anyhow::Result;
 
 use crate::cleanup::tests::set_mtime;
 use crate::cleanup::Trasher;
+use crate::gc::graveyard::Graveyard;
 use crate::gc::{canonical_lenient, Collector, Heap, ReclaimEnv, Snapshot};
 use crate::model::GarbageItem;
 use crate::procs::{Proc, ProcessTable};
@@ -71,13 +72,23 @@ pub fn store_and_trash(root: &Path) -> (Store, FakeTrash) {
     )
 }
 
-pub fn env<'a>(store: &'a Store, trash: &'a FakeTrash, s: &'a Snapshot) -> ReclaimEnv<'a> {
+pub fn env<'a>(
+    store: &'a Store,
+    trash: &'a FakeTrash,
+    s: &'a Snapshot,
+    graveyard: &'a Graveyard,
+) -> ReclaimEnv<'a> {
     ReclaimEnv {
         store,
         trasher: trash,
         procs: &NoProcs,
         snap: s,
+        graveyard,
     }
+}
+
+pub fn graveyard(root: &Path) -> Graveyard {
+    Graveyard::new(root.join("graveyard"))
 }
 
 pub fn git_repo(dir: &Path) {

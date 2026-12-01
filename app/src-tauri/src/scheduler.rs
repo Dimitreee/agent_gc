@@ -61,6 +61,7 @@ mod tests {
                 cleaned_today: CleanedSummary::default(),
                 auto_clean_confirmed: true,
                 clean_errors: vec![],
+                restorable: vec![],
             }
         }
         fn clean_auto(&self) -> anyhow::Result<CleanedSummary> {
@@ -90,6 +91,7 @@ mod tests {
                 cleaned_today: CleanedSummary::default(),
                 auto_clean_confirmed: true,
                 clean_errors: vec![],
+                restorable: vec![],
             }
         }
         fn clean_auto(&self) -> anyhow::Result<CleanedSummary> {
@@ -116,6 +118,7 @@ mod tests {
                     cleaned_today: CleanedSummary::default(),
                     auto_clean_confirmed: false,
                     clean_errors: vec![],
+                    restorable: vec![],
                 }
             }
             fn clean_auto(&self) -> anyhow::Result<CleanedSummary> {

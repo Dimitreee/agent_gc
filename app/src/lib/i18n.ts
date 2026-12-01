@@ -15,7 +15,7 @@ const en = {
   nothingCleaned: "Nothing to clean today",
   canClean: "Can clean {bytes}, {n} items",
   cleanAuto: "Clean automatically",
-  cleanAutoHint: "Temp files, interrupted installs, orphaned helpers and merged worktrees. Anything outside temp goes to the Trash.",
+  cleanAutoHint: "Temp files, interrupted installs, orphaned helpers and merged worktrees. Everything stays restorable for a while: temp files for a day, the rest for a week.",
   end: "End",
   idle: "Idle session",
   journal: "Today",
@@ -25,6 +25,10 @@ const en = {
   scanning: "Scanning…",
   other: "system & other",
   cleanErrors: "Could not clean {n}: {first}",
+  restorable: "Can put back",
+  restore: "Put back",
+  until: "until {t}",
+  andMore: "and {n} more",
 };
 
 const ru: typeof en = {
@@ -40,7 +44,7 @@ const ru: typeof en = {
   nothingCleaned: "Сегодня убирать нечего",
   canClean: "Можно убрать {bytes}, объектов: {n}",
   cleanAuto: "Убирать автоматически",
-  cleanAutoHint: "Временные файлы, прерванные установки, осиротевшие процессы и смёрженные worktree. Всё, что вне временных папок, уходит в Корзину.",
+  cleanAutoHint: "Временные файлы, прерванные установки, осиротевшие процессы и смёрженные worktree. Всё убранное какое-то время можно вернуть: временные файлы день, остальное неделю.",
   end: "Завершить",
   idle: "Висящая сессия",
   journal: "Сегодня",
@@ -50,6 +54,10 @@ const ru: typeof en = {
   scanning: "Сканирую…",
   other: "системное и прочее",
   cleanErrors: "Не удалось убрать {n}: {first}",
+  restorable: "Можно вернуть",
+  restore: "Вернуть",
+  until: "до {t}",
+  andMore: "и ещё {n}",
 };
 
 export const dict = { en, ru };

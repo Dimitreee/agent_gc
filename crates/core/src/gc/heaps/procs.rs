@@ -8,9 +8,10 @@ use std::time::SystemTime;
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 
+use crate::gc::graveyard::TTL_PROCESS;
 use crate::gc::{Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::{GarbageKind, Installation};
-use crate::procs::{self, is_agent, is_orphaned, Proc, IDLE_AFTER};
+use crate::procs::{is_agent, is_orphaned, Proc, IDLE_AFTER};
 use crate::store::JournalEntry;
 
 fn shorten(s: &str) -> String {
@@ -90,10 +91,16 @@ impl Heap for OrphanHeap {
     }
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
         let (pid, start) = obj.id.split_once(':').context("bad process id")?;
-        procs::terminate(env.procs, pid.parse()?, start.parse()?)?;
+        env.graveyard.put_process(
+            pid.parse()?,
+            start.parse()?,
+            &obj.label,
+            obj.bytes,
+            TTL_PROCESS,
+        )?;
         env.store.journal(&JournalEntry {
             at: Utc::now(),
-            action: "kill".into(),
+            action: "stop".into(),
             target: obj.id.clone(),
             bytes: 0,
         })?;
@@ -215,6 +222,7 @@ mod tests {
             start_time: start,
             cwd: None,
             rss: 1000,
+            stopped: false,
         }
     }
 

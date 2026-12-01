@@ -5,6 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::cleanup::Trasher;
 use crate::engine::CleanedSummary;
+use crate::gc::graveyard::Graveyard;
 use crate::gc::mark::{mark, mark_untenured, Verdict};
 use crate::gc::plan::{plan, MAX_OBJECTS_PER_TICK, MAX_YOUNG_TICK};
 use crate::gc::{Generation, Heap, Object, ReclaimEnv, Snapshot};
@@ -71,6 +72,7 @@ impl<'a> Collector<'a> {
         mut snap: Snapshot,
         trasher: &dyn Trasher,
         procs: &dyn ProcessTable,
+        graveyard: &Graveyard,
     ) -> CleanedSummary {
         let mut summary = CleanedSummary::default();
         let mut dead_since: BTreeMap<String, SystemTime> = BTreeMap::new();
@@ -116,6 +118,7 @@ impl<'a> Collector<'a> {
                 trasher,
                 procs,
                 snap: &snap,
+                graveyard,
             };
             match heap.reclaim(&now, &env) {
                 Ok(bytes) => {

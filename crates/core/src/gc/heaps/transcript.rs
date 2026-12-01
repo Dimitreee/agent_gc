@@ -7,7 +7,8 @@ use anyhow::Result;
 
 use crate::claude::sources::read_json;
 use crate::cleanup::{newest_mtime, size_of, DEFAULT_CLEANUP_PERIOD_DAYS};
-use crate::gc::heaps::trash_reclaim;
+use crate::gc::graveyard::TTL_FILES;
+use crate::gc::heaps::quarantine_or_trash;
 use crate::gc::{Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::GarbageKind;
 
@@ -62,7 +63,7 @@ impl Heap for TranscriptHeap {
         p.is_file().then(|| Self::object(p))
     }
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
-        trash_reclaim(obj, env)
+        quarantine_or_trash(obj, env, TTL_FILES)
     }
 }
 
@@ -123,23 +124,31 @@ mod tests {
     }
 
     #[test]
-    fn transcript_reclaim_trashes_and_journals() {
+    fn transcript_reclaim_quarantines_or_trashes() {
         let root = tempfile::tempdir().unwrap();
         let (store, trash) = store_and_trash(root.path());
         let file = root.path().join("old.jsonl");
         fs::write(&file, "12345").unwrap();
         let s = snap(vec![]);
-        let obj = TranscriptHeap::object(&file);
         let h = TranscriptHeap {
             config_dir: root.path().into(),
         };
-        assert_eq!(h.reclaim(&obj, &env(&store, &trash, &s)).unwrap(), 5);
+        let g = graveyard(root.path());
+        let obj = TranscriptHeap::object(&file);
+        assert_eq!(h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap(), 5);
+        assert!(!file.exists());
+        assert_eq!(g.list().len(), 1);
+        assert!(trash.0.borrow().is_empty());
+        // On another filesystem: to the system trash instead.
+        fs::write(&file, "12345").unwrap();
+        let far = crate::gc::graveyard::Graveyard::cross_device(root.path().join("graveyard"));
+        assert_eq!(h.reclaim(&obj, &env(&store, &trash, &s, &far)).unwrap(), 5);
         assert_eq!(*trash.0.borrow(), vec![file]);
-        assert_eq!(
-            store
-                .journal_since(chrono::Utc::now() - chrono::Duration::minutes(1))
-                .len(),
-            1
-        );
+        let actions: Vec<_> = store
+            .journal_since(chrono::Utc::now() - chrono::Duration::minutes(1))
+            .into_iter()
+            .map(|e| e.action)
+            .collect();
+        assert_eq!(actions, ["quarantine", "trash"]);
     }
 }

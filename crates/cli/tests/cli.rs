@@ -87,3 +87,49 @@ fn version_flag_prints_the_version() {
         format!("agent-gc {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+#[test]
+fn restore_lists_and_restores() {
+    let home = tempfile::tempdir().unwrap();
+    let session = home.path().join("tmp/-proj/s1");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(session.join("out.txt"), "x".repeat(2000)).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(400 * 86400);
+    for p in [session.join("out.txt"), session.clone()] {
+        fs::File::options()
+            .write(true)
+            .open(&p)
+            .or_else(|_| fs::File::open(&p))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    let gc = |args: &[&str]| {
+        let out = Command::cargo_bin("agent-gc")
+            .unwrap()
+            .env("HOME", home.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+            .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+    gc(&["clean", "--yes"]);
+    assert!(!session.exists());
+    let listing = gc(&["restore"]);
+    assert!(listing.contains("temp files · s1"), "{listing}");
+    let id = listing.split_whitespace().next().unwrap().to_string();
+    gc(&["restore", &id]);
+    assert_eq!(
+        fs::read_to_string(session.join("out.txt")).unwrap().len(),
+        2000
+    );
+    assert!(gc(&["restore"]).contains("nothing to restore"));
+}

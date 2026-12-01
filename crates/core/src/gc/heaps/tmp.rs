@@ -7,6 +7,8 @@ use anyhow::Result;
 use chrono::Utc;
 
 use crate::cleanup::{children, newest_mtime, size_of, TMP_IDLE};
+use crate::gc::graveyard::TTL_TEMP;
+use crate::gc::heaps::quarantine;
 use crate::gc::{Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
 use crate::model::GarbageKind;
 use crate::store::JournalEntry;
@@ -72,18 +74,22 @@ impl Heap for TmpHeap {
         let path = Path::new(&obj.id);
         (path.is_dir() && !path.is_symlink()).then(|| self.object(path))
     }
+    /// Into the graveyard; on another filesystem (Linux /tmp on tmpfs)
+    /// deleted right away, as temp files are.
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
-        let path = Path::new(&obj.id);
-        let bytes = size_of(path);
-        fs::remove_dir_all(path)?;
-        let _ = worktrees::prune_worktrees_under(path, &env.snap.repos);
-        env.store.journal(&JournalEntry {
-            at: Utc::now(),
-            action: "delete".into(),
-            target: obj.id.clone(),
-            bytes,
-        })?;
-        Ok(bytes)
+        quarantine(obj, env, TTL_TEMP, None, || {
+            let path = Path::new(&obj.id);
+            let bytes = size_of(path);
+            fs::remove_dir_all(path)?;
+            let _ = worktrees::prune_worktrees_under(path, &env.snap.repos);
+            env.store.journal(&JournalEntry {
+                at: Utc::now(),
+                action: "delete".into(),
+                target: obj.id.clone(),
+                bytes,
+            })?;
+            Ok(bytes)
+        })
     }
 }
 
@@ -175,25 +181,40 @@ mod tests {
     }
 
     #[test]
-    fn tmp_reclaim_deletes_and_journals() {
+    fn tmp_reclaim_quarantines_and_journals() {
         let root = tempfile::tempdir().unwrap();
         let (store, trash) = store_and_trash(root.path());
+        let g = graveyard(root.path());
         let tmp = session(root.path(), "gone", 5);
         let h = heap(root.path());
         let s = snap(vec![]);
         let obj = h.enumerate(&s).remove(0);
-        let bytes = h.reclaim(&obj, &env(&store, &trash, &s)).unwrap();
+        let bytes = h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap();
         assert!(bytes >= 1000);
         assert!(!tmp.exists());
+        assert_eq!(g.list().len(), 1);
+        let j = store.journal_since(Utc::now() - chrono::Duration::minutes(1));
+        assert_eq!(j.len(), 1);
+        assert_eq!(j[0].action, "quarantine");
+    }
+
+    #[test]
+    fn tmp_on_another_filesystem_is_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let (store, trash) = store_and_trash(root.path());
+        let g = crate::gc::graveyard::Graveyard::cross_device(root.path().join("graveyard"));
+        let tmp = session(root.path(), "gone", 5);
+        let h = heap(root.path());
+        let s = snap(vec![]);
+        let obj = h.enumerate(&s).remove(0);
+        h.reclaim(&obj, &env(&store, &trash, &s, &g)).unwrap();
+        assert!(!tmp.exists());
+        assert!(g.list().is_empty());
         assert!(
             trash.0.borrow().is_empty(),
             "temp files are deleted, not trashed"
         );
-        assert_eq!(
-            store
-                .journal_since(Utc::now() - chrono::Duration::minutes(1))
-                .len(),
-            1
-        );
+        let j = store.journal_since(Utc::now() - chrono::Duration::minutes(1));
+        assert_eq!(j[0].action, "delete");
     }
 }

@@ -1,0 +1,573 @@
+//! Quarantine: what was collected automatically stays restorable for a while.
+//!
+//! Files and directories are moved into `<data>/graveyard/<id>/payload`;
+//! processes are suspended (SIGSTOP). After the entry's time is up the
+//! payload is deleted or the process ended.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::cleanup::size_of;
+use crate::config_edit::write_atomic;
+use crate::model::GarbageKind;
+use crate::procs::ProcessTable;
+
+/// Temp files are garbage by nature: keep them a day.
+pub const TTL_TEMP: Duration = Duration::from_secs(86400);
+pub const TTL_FILES: Duration = Duration::from_secs(7 * 86400);
+pub const TTL_PROCESS: Duration = Duration::from_secs(3600);
+/// When disk space is low, files stay at most this long.
+pub const TTL_DISK_LOW: Duration = Duration::from_secs(86400);
+/// The graveyard may hold at most this share of the free space.
+pub const MAX_SHARE_OF_FREE: f64 = 0.10;
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub id: String,
+    pub kind: GarbageKind,
+    /// Where it was: a path, or "pid:start_time".
+    pub original: String,
+    pub label: String,
+    pub bytes: u64,
+    pub at: DateTime<Utc>,
+    pub expires: DateTime<Utc>,
+    /// For a worktree: its repository, pruned once the entry expires.
+    #[serde(default)]
+    pub repo: Option<PathBuf>,
+    /// For a process: pid and start time.
+    #[serde(default)]
+    pub pid: Option<(u32, u64)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PutError {
+    /// The object lives on another filesystem; moving it would mean copying.
+    #[error("on another filesystem")]
+    CrossDevice,
+    #[error(transparent)]
+    Io(#[from] anyhow::Error),
+}
+
+pub struct Graveyard {
+    root: PathBuf,
+    same_device: fn(&Path, &Path) -> bool,
+}
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn new_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!(
+        "{nanos:x}-{:x}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn deadline(at: DateTime<Utc>, ttl: Duration) -> DateTime<Utc> {
+    at + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::days(1))
+}
+
+fn exists(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+fn remove(p: &Path) -> Result<()> {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(p)?,
+        Ok(_) => fs::remove_file(p)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// Free and total bytes of the filesystem holding `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = st.f_frsize as u64;
+    Some((st.f_bavail as u64 * block, st.f_blocks as u64 * block))
+}
+
+impl Graveyard {
+    pub fn new(root: PathBuf) -> Graveyard {
+        Graveyard { root, same_device }
+    }
+
+    /// A graveyard that sees every object as being on another filesystem.
+    #[cfg(test)]
+    pub(crate) fn cross_device(root: PathBuf) -> Graveyard {
+        Graveyard {
+            root,
+            same_device: |_, _| false,
+        }
+    }
+
+    fn dir(&self, id: &str) -> PathBuf {
+        self.root.join(id)
+    }
+
+    fn save(&self, e: &Entry) -> Result<()> {
+        write_atomic(
+            &self.dir(&e.id).join("manifest.json"),
+            &serde_json::to_vec_pretty(e)?,
+        )
+    }
+
+    fn load(&self, id: &str) -> Result<Entry> {
+        if id.is_empty() || id.contains('/') || id.contains("..") {
+            bail!("no such entry: {id}");
+        }
+        let bytes = fs::read(self.dir(id).join("manifest.json"))
+            .with_context(|| format!("no such entry: {id}"))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn drop_entry(&self, id: &str) -> Result<()> {
+        remove(&self.dir(id))
+    }
+
+    /// Move a file or directory into the graveyard. Nothing is moved when
+    /// it lives on another filesystem than the graveyard.
+    pub fn put_path(
+        &self,
+        kind: GarbageKind,
+        path: &Path,
+        label: &str,
+        ttl: Duration,
+        repo: Option<PathBuf>,
+    ) -> Result<Entry, PutError> {
+        fs::create_dir_all(&self.root).map_err(anyhow::Error::from)?;
+        if !(self.same_device)(path, &self.root) {
+            return Err(PutError::CrossDevice);
+        }
+        let at = Utc::now();
+        let e = Entry {
+            id: new_id(),
+            kind,
+            original: path.display().to_string(),
+            label: label.into(),
+            bytes: size_of(path),
+            at,
+            expires: deadline(at, ttl),
+            repo,
+            pid: None,
+        };
+        let dir = self.dir(&e.id);
+        fs::create_dir_all(&dir).map_err(anyhow::Error::from)?;
+        // The manifest first: a payload without one would be lost to restore.
+        if let Err(err) = self.save(&e) {
+            let _ = remove(&dir);
+            return Err(err.into());
+        }
+        if let Err(err) = fs::rename(path, dir.join("payload")) {
+            let _ = remove(&dir);
+            if err.raw_os_error() == Some(libc::EXDEV) {
+                return Err(PutError::CrossDevice);
+            }
+            return Err(anyhow::Error::from(err)
+                .context(format!("moving {}", path.display()))
+                .into());
+        }
+        Ok(e)
+    }
+
+    /// Suspend a process; it is ended once the entry expires.
+    pub fn put_process(
+        &self,
+        pid: u32,
+        start_time: u64,
+        label: &str,
+        bytes: u64,
+        ttl: Duration,
+    ) -> Result<Entry> {
+        fs::create_dir_all(&self.root)?;
+        let at = Utc::now();
+        let e = Entry {
+            id: new_id(),
+            kind: GarbageKind::OrphanProcess,
+            original: format!("{pid}:{start_time}"),
+            label: label.into(),
+            bytes,
+            at,
+            expires: deadline(at, ttl),
+            repo: None,
+            pid: Some((pid, start_time)),
+        };
+        fs::create_dir_all(self.dir(&e.id))?;
+        self.save(&e)?;
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) } != 0 {
+            let _ = self.drop_entry(&e.id);
+            bail!("cannot suspend process {pid}");
+        }
+        Ok(e)
+    }
+
+    /// Newest first.
+    pub fn list(&self) -> Vec<Entry> {
+        let mut out: Vec<Entry> = fs::read_dir(&self.root)
+            .map(|it| {
+                it.filter_map(|d| d.ok())
+                    .filter_map(|d| self.load(&d.file_name().to_string_lossy()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|e| std::cmp::Reverse(e.at));
+        out
+    }
+
+    /// Put it back where it was. Refuses when something else is there now.
+    pub fn restore(&self, id: &str, procs: &dyn ProcessTable) -> Result<Entry> {
+        let e = self.load(id)?;
+        if let Some((pid, start)) = e.pid {
+            let alive = procs
+                .list()
+                .into_iter()
+                .any(|p| p.pid == pid && p.start_time == start);
+            if !alive {
+                self.drop_entry(id)?;
+                bail!("process {pid} is no longer running");
+            }
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGCONT) };
+        } else {
+            let original = Path::new(&e.original);
+            if exists(original) {
+                bail!("{} exists again; kept in the graveyard", original.display());
+            }
+            if let Some(parent) = original.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::rename(self.dir(id).join("payload"), original)
+                .with_context(|| format!("restoring {}", original.display()))?;
+        }
+        self.drop_entry(id)?;
+        Ok(e)
+    }
+
+    /// Finish entries whose time is up: at `expires`, or after
+    /// `TTL_DISK_LOW` for files when the disk is low, or oldest first while
+    /// the graveyard holds more than its share of `free` bytes.
+    pub fn expire(
+        &self,
+        now: DateTime<Utc>,
+        disk_low: bool,
+        free: Option<u64>,
+        procs: &dyn ProcessTable,
+    ) -> Vec<(Entry, Result<()>)> {
+        let mut entries = self.list();
+        entries.reverse(); // oldest first
+        let mut held: u64 = entries
+            .iter()
+            .filter(|e| e.pid.is_none())
+            .map(|e| e.bytes)
+            .sum();
+        let cap = free.map(|f| (f as f64 * MAX_SHARE_OF_FREE) as u64);
+        let mut out = Vec::new();
+        for e in entries {
+            let file = e.pid.is_none();
+            let due = e.expires <= now
+                || (file && disk_low && deadline(e.at, TTL_DISK_LOW) <= now)
+                || (file && cap.is_some_and(|c| held > c));
+            if !due {
+                continue;
+            }
+            if file {
+                held = held.saturating_sub(e.bytes);
+            }
+            let result = self.finish(&e, procs);
+            out.push((e, result));
+        }
+        out
+    }
+
+    fn finish(&self, e: &Entry, procs: &dyn ProcessTable) -> Result<()> {
+        match e.pid {
+            Some((pid, start)) => {
+                let same = procs
+                    .list()
+                    .into_iter()
+                    .find(|p| p.pid == pid && p.start_time == start);
+                // Resumed by someone, or gone: not ours to end any more.
+                if same.is_some_and(|p| p.stopped) {
+                    end(procs, pid, start);
+                }
+            }
+            None => {
+                remove(&self.dir(&e.id).join("payload"))?;
+                if let Some(repo) = &e.repo {
+                    crate::worktrees::git(repo, &["worktree", "prune"])?;
+                }
+            }
+        }
+        self.drop_entry(&e.id)
+    }
+}
+
+/// SIGTERM, wake it so it can handle the signal, then SIGKILL after 5 s.
+fn end(procs: &dyn ProcessTable, pid: u32, start: u64) {
+    let p = pid as libc::pid_t;
+    unsafe {
+        libc::kill(p, libc::SIGTERM);
+        libc::kill(p, libc::SIGCONT);
+    }
+    for _ in 0..25 {
+        std::thread::sleep(Duration::from_millis(200));
+        if !procs
+            .list()
+            .iter()
+            .any(|x| x.pid == pid && x.start_time == start)
+        {
+            return;
+        }
+    }
+    unsafe { libc::kill(p, libc::SIGKILL) };
+}
+
+fn same_device(path: &Path, root: &Path) -> bool {
+    let dev = |p: &Path| fs::symlink_metadata(p).ok().map(|m| m.dev());
+    let parent = path.parent().unwrap_or(path);
+    matches!((dev(parent), dev(root)), (Some(a), Some(b)) if a == b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procs::SystemProcesses;
+
+    fn yard(d: &Path) -> Graveyard {
+        Graveyard::new(d.join("graveyard"))
+    }
+
+    fn file(d: &Path, name: &str, body: &str) -> PathBuf {
+        let p = d.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, body).unwrap();
+        p
+    }
+
+    #[test]
+    fn put_then_restore_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let dir = d.path().join("session");
+        file(&dir, "a/out.txt", "hello");
+        let e = g
+            .put_path(GarbageKind::TmpDir, &dir, "temp", TTL_TEMP, None)
+            .unwrap();
+        assert!(!dir.exists());
+        assert_eq!(e.bytes, 5);
+        assert_eq!(g.list(), std::slice::from_ref(&e));
+        g.restore(&e.id, &SystemProcesses).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("a/out.txt")).unwrap(), "hello");
+        assert!(g.list().is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_occupied_path() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let f = file(d.path(), "t.jsonl", "old");
+        let e = g
+            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None)
+            .unwrap();
+        fs::write(&f, "new").unwrap();
+        assert!(g.restore(&e.id, &SystemProcesses).is_err());
+        assert_eq!(fs::read_to_string(&f).unwrap(), "new");
+        assert_eq!(g.list().len(), 1, "entry is kept");
+    }
+
+    #[test]
+    fn cross_device_falls_back() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let f = file(d.path(), "t.jsonl", "x");
+        let g = Graveyard::cross_device(g.root.clone());
+        let r = g.put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None);
+        assert!(matches!(r, Err(PutError::CrossDevice)));
+        assert!(f.exists(), "nothing is moved");
+        assert!(g.list().is_empty());
+    }
+
+    #[test]
+    fn expire_deletes_after_ttl() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let f = file(d.path(), "t.jsonl", "x");
+        let e = g
+            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None)
+            .unwrap();
+        let none = g.expire(Utc::now(), false, None, &SystemProcesses);
+        assert!(none.is_empty());
+        let done = g.expire(e.expires, false, None, &SystemProcesses);
+        assert_eq!(done.len(), 1);
+        assert!(done[0].1.is_ok());
+        assert!(g.list().is_empty());
+        assert!(!g.dir(&e.id).exists());
+    }
+
+    #[test]
+    fn disk_low_shortens_file_ttl() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let f = file(d.path(), "t.jsonl", "x");
+        let e = g
+            .put_path(GarbageKind::Transcript, &f, "t", TTL_FILES, None)
+            .unwrap();
+        let later = e.at + chrono::Duration::days(1);
+        assert!(g.expire(later, false, None, &SystemProcesses).is_empty());
+        assert_eq!(g.expire(later, true, None, &SystemProcesses).len(), 1);
+    }
+
+    #[test]
+    fn cap_expires_oldest_first() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let a = g
+            .put_path(
+                GarbageKind::Transcript,
+                &file(d.path(), "a", &"x".repeat(60)),
+                "a",
+                TTL_FILES,
+                None,
+            )
+            .unwrap();
+        let b = g
+            .put_path(
+                GarbageKind::Transcript,
+                &file(d.path(), "b", &"x".repeat(60)),
+                "b",
+                TTL_FILES,
+                None,
+            )
+            .unwrap();
+        // 1000 bytes free: the graveyard may hold 100; it holds 120.
+        let done = g.expire(Utc::now(), false, Some(1000), &SystemProcesses);
+        assert_eq!(done.iter().map(|(e, _)| &e.id).collect::<Vec<_>>(), [&a.id]);
+        assert_eq!(g.list(), [b]);
+    }
+
+    fn sleeper() -> (std::process::Child, u64) {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let start = SystemProcesses
+            .list()
+            .into_iter()
+            .find(|p| p.pid == child.id())
+            .unwrap()
+            .start_time;
+        (child, start)
+    }
+
+    fn stopped(pid: u32) -> bool {
+        SystemProcesses
+            .list()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .is_some_and(|p| p.stopped)
+    }
+
+    #[test]
+    fn process_stop_restore() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let (mut child, start) = sleeper();
+        let e = g
+            .put_process(child.id(), start, "sleep", 0, TTL_PROCESS)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(stopped(child.id()));
+        g.restore(&e.id, &SystemProcesses).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!stopped(child.id()));
+        assert!(child.try_wait().unwrap().is_none(), "still running");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn expired_process_is_terminated() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let (mut child, start) = sleeper();
+        let e = g
+            .put_process(child.id(), start, "sleep", 0, TTL_PROCESS)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let done = g.expire(e.expires, false, None, &SystemProcesses);
+        assert_eq!(done.len(), 1);
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(g.list().is_empty());
+    }
+
+    #[test]
+    fn expired_process_not_stopped_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let (mut child, start) = sleeper();
+        let e = g
+            .put_process(child.id(), start, "sleep", 0, TTL_PROCESS)
+            .unwrap();
+        // The user resumed it themselves.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGCONT) };
+        std::thread::sleep(Duration::from_millis(100));
+        g.expire(e.expires, false, None, &SystemProcesses);
+        assert!(child.try_wait().unwrap().is_none(), "was killed");
+        assert!(g.list().is_empty(), "entry is dropped");
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn worktree_restore_round_trip() {
+        use crate::worktrees::list;
+        use crate::worktrees::tests::{age_worktree, repo};
+        let (d, repo, wt) = repo();
+        age_worktree(&wt, 4);
+        let g = yard(d.path());
+        let e = g
+            .put_path(
+                GarbageKind::Worktree,
+                &wt,
+                "wt",
+                TTL_FILES,
+                Some(repo.clone()),
+            )
+            .unwrap();
+        assert!(!wt.exists());
+        // Not pruned yet: the record is still there, so restore is complete.
+        assert_eq!(list(&repo).len(), 2);
+        g.restore(&e.id, &SystemProcesses).unwrap();
+        let wts = list(&repo);
+        assert_eq!(wts.len(), 2);
+        assert!(wts.iter().all(|w| !w.prunable), "{wts:?}");
+        // And once expired, the record goes with the files.
+        let e = g
+            .put_path(
+                GarbageKind::Worktree,
+                &wt,
+                "wt",
+                TTL_FILES,
+                Some(repo.clone()),
+            )
+            .unwrap();
+        g.expire(e.expires, false, None, &SystemProcesses);
+        assert_eq!(list(&repo).len(), 1);
+    }
+}

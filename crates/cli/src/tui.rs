@@ -24,6 +24,10 @@ pub enum Action {
     Clean {
         confirm: bool,
     },
+    /// Put a graveyard entry back.
+    Restore {
+        id: String,
+    },
 }
 
 pub struct Screen {
@@ -110,6 +114,13 @@ impl Screen {
                     _ => Action::None,
                 }
             }
+            KeyCode::Char('u') => match self.report.restorable.first() {
+                Some(e) => Action::Restore { id: e.id.clone() },
+                None => {
+                    self.status = "Nothing to restore".into();
+                    Action::None
+                }
+            },
             KeyCode::Char('c') => {
                 if self.report.auto_clean_confirmed {
                     Action::Clean { confirm: false }
@@ -250,19 +261,33 @@ pub fn draw(f: &mut Frame, s: &Screen) {
         ))
     } else if c.bytes > 0 || c.processes > 0 || c.worktrees > 0 {
         Line::raw(format!(
-            "Cleaned today: {}, {} processes, {} worktrees",
+            "Cleaned today: {}, {} processes, {} worktrees{}",
             crate::bytes(c.bytes),
             c.processes,
-            c.worktrees
+            c.worktrees,
+            restorable(s)
         ))
+    } else if !s.report.restorable.is_empty() {
+        Line::raw(restorable(s).trim_start_matches(" · ").to_string())
     } else {
         Line::styled("Nothing to clean today", dim)
     };
     let help = Line::styled(
-        "↑↓ move  space on/off  tab install  c clean  r rescan  q quit",
+        "↑↓ move  space on/off  tab install  c clean  u undo  r rescan  q quit",
         dim,
     );
     f.render_widget(Paragraph::new(vec![Line::raw(""), line1, help]), foot);
+}
+
+fn restorable(s: &Screen) -> String {
+    match s.report.restorable.first() {
+        None => String::new(),
+        Some(e) => format!(
+            " · {} restorable, u puts back {}",
+            s.report.restorable.len(),
+            e.label
+        ),
+    }
 }
 
 /// Run the screen until the user quits. Scans happen on the calling thread;
@@ -336,6 +361,15 @@ pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
                             s.errors[0]
                         ),
                         Err(e) => format!("Cleaning failed: {e:#}"),
+                    };
+                    screen.replace(engine.scan());
+                    screen.status = msg;
+                }
+                Action::Restore { id } => {
+                    busy(&mut screen, "Restoring…", &mut terminal)?;
+                    let msg = match engine.restore(&id) {
+                        Ok(e) => format!("Put back {}", e.original),
+                        Err(e) => format!("Could not restore: {e:#}"),
                     };
                     screen.replace(engine.scan());
                     screen.status = msg;
@@ -415,6 +449,7 @@ mod tests {
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: confirmed,
             clean_errors: vec![],
+            restorable: vec![],
         }
     }
 
@@ -547,6 +582,35 @@ mod tests {
     }
 
     #[test]
+    fn u_restores_newest() {
+        let mut s = Screen::new(report(true));
+        assert_eq!(s.on_key(key(KeyCode::Char('u'))), Action::None);
+        assert_eq!(s.status, "Nothing to restore");
+        let entry = |id: &str| agent_gc_core::gc::graveyard::Entry {
+            id: id.into(),
+            kind: GarbageKind::TmpDir,
+            original: format!("/tmp/{id}"),
+            label: format!("temp files · {id}"),
+            bytes: 1,
+            at: agent_gc_core::chrono::Utc::now(),
+            expires: agent_gc_core::chrono::Utc::now(),
+            repo: None,
+            pid: None,
+        };
+        s.report.restorable = vec![entry("new"), entry("old")];
+        s.status.clear();
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('u'))),
+            Action::Restore { id: "new".into() }
+        );
+        assert!(
+            screen_text(&s).contains("2 restorable"),
+            "{}",
+            screen_text(&s)
+        );
+    }
+
+    #[test]
     fn empty_report_does_not_panic() {
         let mut s = Screen::new(Report {
             installs: vec![],
@@ -554,6 +618,7 @@ mod tests {
             cleaned_today: CleanedSummary::default(),
             auto_clean_confirmed: false,
             clean_errors: vec![],
+            restorable: vec![],
         });
         assert!(s.sources().is_empty());
         assert_eq!(s.on_key(key(KeyCode::Char(' '))), Action::None);

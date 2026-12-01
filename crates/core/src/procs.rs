@@ -19,6 +19,8 @@ pub struct Proc {
     pub start_time: u64,
     pub cwd: Option<PathBuf>,
     pub rss: u64,
+    /// Suspended (SIGSTOP); Agent GC's quarantine for processes.
+    pub stopped: bool,
 }
 
 pub trait ProcessTable {
@@ -54,6 +56,7 @@ impl ProcessTable for SystemProcesses {
                 start_time: p.start_time(),
                 cwd: p.cwd().map(Path::to_path_buf),
                 rss: p.memory(),
+                stopped: p.status() == sysinfo::ProcessStatus::Stop,
             })
             .collect()
     }

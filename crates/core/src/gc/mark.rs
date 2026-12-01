@@ -124,6 +124,7 @@ mod tests {
             start_time: start,
             cwd: cwd.map(Into::into),
             rss: 0,
+            stopped: false,
         }
     }
 

@@ -7,6 +7,8 @@ use anyhow::Result;
 use chrono::Utc;
 
 use crate::cleanup::size_of;
+use crate::gc::graveyard::TTL_FILES;
+use crate::gc::heaps::quarantine;
 use crate::gc::{
     canonical_lenient, Anchor, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot,
 };
@@ -84,15 +86,19 @@ impl Heap for WorktreeHeap {
             .find(|w| w.path.display().to_string() == obj.id)?;
         Some(self.object(&w, default_ref(&self.repo()).as_deref()))
     }
-    /// To the trash rather than `git worktree remove`, so ignored files
-    /// (.env, local data) stay recoverable.
+    /// Into the graveyard, not `git worktree remove`: ignored files (.env,
+    /// local data) stay recoverable, and the worktree record is pruned only
+    /// when the entry expires, so a restored worktree is whole again.
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<u64> {
-        let path = Path::new(&obj.id);
-        let bytes = size_of(path);
-        env.trasher.trash(path)?;
-        git(&self.repo(), &["worktree", "prune"])?;
-        journal(env, &obj.id, bytes)?;
-        Ok(bytes)
+        let repo = self.repo();
+        quarantine(obj, env, TTL_FILES, Some(repo.clone()), || {
+            let path = Path::new(&obj.id);
+            let bytes = size_of(path);
+            env.trasher.trash(path)?;
+            git(&repo, &["worktree", "prune"])?;
+            journal(env, &obj.id, bytes)?;
+            Ok(bytes)
+        })
     }
 }
 
@@ -184,7 +190,8 @@ mod tests {
             ],
             store,
         };
-        c.collect(None, snap(vec![]), trash, &crate::gc::testkit::NoProcs)
+        let g = crate::gc::testkit::graveyard(store.root());
+        c.collect(None, snap(vec![]), trash, &crate::gc::testkit::NoProcs, &g)
     }
 
     #[test]
@@ -283,6 +290,7 @@ mod tests {
         let summary = collect(&repo, &store, &trash);
         assert_eq!(summary.worktrees, 1, "{summary:?}");
         assert!(!wt.exists());
-        assert_eq!(list(&repo).len(), 1);
+        // In the graveyard: the record stays until the entry expires.
+        assert_eq!(list(&repo).len(), 2);
     }
 }

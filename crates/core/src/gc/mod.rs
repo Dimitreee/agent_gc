@@ -5,6 +5,7 @@
 //! is decided in one place, [`mark::mark`].
 
 pub mod collector;
+pub mod graveyard;
 pub mod heaps;
 pub mod mark;
 pub mod plan;
@@ -100,6 +101,7 @@ pub struct ReclaimEnv<'a> {
     pub trasher: &'a dyn Trasher,
     pub procs: &'a dyn ProcessTable,
     pub snap: &'a Snapshot,
+    pub graveyard: &'a graveyard::Graveyard,
 }
 
 /// One kind of garbage.

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { api, type JournalEntry, type Report } from "./lib/api";
-  import { formatBytes, formatTokens } from "./lib/format";
+  import { firstOf, formatBytes, formatTokens, formatUntil } from "./lib/format";
   import { pickLanguage, t } from "./lib/i18n";
   import SourceRow from "./components/SourceRow.svelte";
 
@@ -24,6 +24,7 @@
   const auto = $derived(report?.garbage.filter((g) => g.auto) ?? []);
   const autoBytes = $derived(auto.reduce((n, g) => n + g.bytes, 0));
   const cleaned = $derived(report?.cleaned_today);
+  const back = $derived(firstOf(report?.restorable ?? [], 3));
 
   async function run(f: () => Promise<Report>) {
     busy = true;
@@ -125,6 +126,15 @@
           </button>
         {:else}
           <span class="muted small">{t(lang, "nothingCleaned")}</span>
+        {/if}
+        {#if back.shown.length}
+          <p class="muted small">{t(lang, "restorable")}</p>
+          <ul class="garbage">
+            {#each back.shown as e (e.id)}
+              <li><span title={e.original}>{e.label}</span><span class="muted">{t(lang, "until", { t: formatUntil(e.expires, new Date(), lang) })}</span><button class="link" disabled={busy} onclick={() => run(() => api.restore(e.id))}>{t(lang, "restore")}</button></li>
+            {/each}
+          </ul>
+          {#if back.rest}<p class="muted small">{t(lang, "andMore", { n: back.rest })}</p>{/if}
         {/if}
       </footer>
     {/if}

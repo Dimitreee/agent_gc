@@ -78,6 +78,14 @@ fn terminate_session(
 }
 
 #[tauri::command(async)]
+fn restore(app: AppHandle, state: State<AppState>, id: String) -> CmdResult<Report> {
+    scheduler::lock(&state.engine)
+        .restore(&id)
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(state.rescan(&app))
+}
+
+#[tauri::command(async)]
 fn journal_today(state: State<AppState>) -> Vec<JournalEntry> {
     let since = chrono_midnight();
     scheduler::lock(&state.engine).store.journal_since(since)
@@ -154,6 +162,7 @@ pub fn run() {
             set_enabled,
             confirm_auto_clean,
             terminate_session,
+            restore,
             journal_today
         ])
         .on_window_event(|window, event| {
