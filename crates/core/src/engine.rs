@@ -1,8 +1,7 @@
 //! Ties agents, cleanup, processes and worktrees into one scan / clean cycle.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result};
@@ -13,9 +12,9 @@ use crate::agent::Agent;
 use crate::claude::measure;
 use crate::claude::sources::{claude_json, mcp_scopes, read_json};
 use crate::cleanup::{self, Trasher};
-use crate::gc::heaps::{TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
+use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
 use crate::gc::{Collector, Heap, Snapshot};
-use crate::model::{GarbageItem, GarbageKind, Installation, Source};
+use crate::model::{GarbageItem, Installation, Source};
 use crate::procs::{self, ProcessTable};
 use crate::store::{JournalEntry, Store};
 use crate::worktrees;
@@ -153,9 +152,13 @@ impl Engine {
 
     /// Every heap on this machine.
     pub fn heaps(&self) -> Vec<Box<dyn Heap + '_>> {
-        let mut heaps: Vec<Box<dyn Heap + '_>> = vec![Box::new(TmpHeap {
-            root: self.tmp_root(),
-        })];
+        let mut heaps: Vec<Box<dyn Heap + '_>> = vec![
+            Box::new(TmpHeap {
+                root: self.tmp_root(),
+            }),
+            Box::new(OrphanHeap),
+            Box::new(IdleSessionHeap::default()),
+        ];
         let installs = self.installs();
         let all: Vec<Installation> = installs.iter().map(|(_, i)| i.clone()).collect();
         for repo in worktrees::repos_from_installs(&all) {
@@ -176,39 +179,17 @@ impl Engine {
     }
 
     pub fn garbage(&self) -> Vec<GarbageItem> {
-        let snap = self.snapshot();
-        let mut out = self.collector().garbage(&snap);
-        out.extend(procs::orphans(
-            &snap.procs,
-            &snap.registry,
-            &snap.mcp_commands,
-        ));
-        out.extend(procs::idle_sessions(
-            &snap.procs,
-            |p| last_write(&snap.installs, p.cwd.as_deref()?),
-            SystemTime::now(),
-        ));
-        out
+        self.collector().garbage(&self.snapshot())
     }
 
     pub fn clean_auto(&self) -> Result<CleanedSummary> {
-        let mut summary = CleanedSummary::default();
         if !self.store.settings().auto_clean_confirmed {
-            return Ok(summary);
+            return Ok(CleanedSummary::default());
         }
         let snap = self.snapshot();
-        summary = self
-            .collector()
-            .collect(None, snap, self.trasher.as_ref(), self.procs.as_ref());
-        for item in self.garbage().into_iter().filter(|g| g.auto) {
-            if item.kind != GarbageKind::OrphanProcess {
-                continue;
-            }
-            let result = self.kill(&item.id, "kill").map(|_| summary.processes += 1);
-            if let Err(e) = result {
-                summary.errors.push(format!("{}: {e:#}", item.label));
-            }
-        }
+        let summary =
+            self.collector()
+                .collect(None, snap, self.trasher.as_ref(), self.procs.as_ref());
         let _ = self.store.set_last_clean_errors(&summary.errors);
         Ok(summary)
     }
@@ -291,32 +272,15 @@ fn mcp_commands(installs: &[Installation]) -> Vec<String> {
         .collect()
 }
 
-/// Newest transcript write for a working directory, across installations.
-/// Claude Code names project dirs after the path with every non-alphanumeric
-/// character replaced by '-'.
-fn last_write(installs: &[Installation], cwd: &Path) -> Option<SystemTime> {
-    let name: String = cwd
-        .display()
-        .to_string()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    installs
-        .iter()
-        .filter_map(|i| fs::read_dir(i.config_dir.join("projects").join(&name)).ok())
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-        .filter_map(|e| e.metadata().ok()?.modified().ok())
-        .max()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::claude::sources::fixture::build;
     use crate::claude::ClaudeAgent;
     use crate::cleanup::tests::set_mtime;
+    use crate::model::GarbageKind;
+    use std::fs;
+    use std::path::Path;
     use std::process::Command;
 
     struct NoProcs;
