@@ -136,7 +136,7 @@ fn restore_lists_and_restores() {
 
 #[test]
 fn top_json_lists_a_fixture_session() {
-    use agent_gc_core::chrono::{Local, TimeZone};
+    use agent_gc_core::chrono::{TimeZone, Utc};
     use agent_gc_core::procs::{ProcessTable, SystemProcesses};
     let pid = std::process::id();
     let me = SystemProcesses
@@ -144,7 +144,7 @@ fn top_json_lists_a_fixture_session() {
         .into_iter()
         .find(|p| p.pid == pid)
         .unwrap();
-    let proc_start = Local
+    let proc_start = Utc
         .timestamp_opt(me.start_time as i64, 0)
         .unwrap()
         .format("%a %b %e %H:%M:%S %Y")

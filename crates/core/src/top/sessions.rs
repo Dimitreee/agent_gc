@@ -51,9 +51,26 @@ fn as_u64(v: &Value) -> Option<u64> {
     }
 }
 
-fn parse_proc_start(s: &str) -> Option<i64> {
-    let naive = NaiveDateTime::parse_from_str(s.trim(), PROC_START_FORMAT).ok()?;
-    Some(Local.from_local_datetime(&naive).earliest()?.timestamp())
+fn parse_proc_start(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s.trim(), PROC_START_FORMAT).ok()
+}
+
+/// Claude Code writes `procStart` in UTC. A reading in local time is accepted
+/// too (`local_offset` = seconds east of UTC at that moment) as a safety net.
+fn start_matches(written: NaiveDateTime, proc_start: i64, local_offset: i32) -> bool {
+    let as_utc = written.and_utc().timestamp();
+    let as_local = as_utc - i64::from(local_offset);
+    [as_utc, as_local]
+        .iter()
+        .any(|t| (t - proc_start).abs() <= START_TOLERANCE_SECS)
+}
+
+fn local_offset_at(naive: NaiveDateTime) -> i32 {
+    use chrono::Offset;
+    Local
+        .offset_from_local_datetime(&naive)
+        .earliest()
+        .map_or(0, |o| o.fix().local_minus_utc())
 }
 
 fn pid_from_file_name(name: &str) -> Option<u32> {
@@ -82,17 +99,21 @@ pub fn read_sessions(config_dir: &Path, procs: &[Proc]) -> Option<Vec<LiveSessio
         let Ok(raw) = serde_json::from_str::<RawSession>(&text) else {
             continue;
         };
-        if let Some(start) = raw.proc_start.as_deref().and_then(parse_proc_start) {
-            if (start - proc.start_time as i64).abs() > START_TOLERANCE_SECS {
+        if let Some(written) = raw.proc_start.as_deref().and_then(parse_proc_start) {
+            if !start_matches(written, proc.start_time as i64, local_offset_at(written)) {
                 continue;
             }
         }
-        let pid = raw
+        // The pid that was checked against the process list is the file's.
+        if raw
             .pid
             .as_ref()
             .and_then(as_u64)
-            .map(|p| p as u32)
-            .unwrap_or(file_pid);
+            .is_some_and(|p| p != u64::from(file_pid))
+        {
+            continue;
+        }
+        let pid = file_pid;
         out.push(LiveSession {
             pid,
             session_id: raw.session_id.unwrap_or_default(),
@@ -132,8 +153,7 @@ mod tests {
     }
 
     fn proc_start_str(secs: u64) -> String {
-        Local
-            .timestamp_opt(secs as i64, 0)
+        Utc.timestamp_opt(secs as i64, 0)
             .unwrap()
             .format(PROC_START_FORMAT)
             .to_string()
@@ -213,6 +233,31 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn mismatched_pid_field_is_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let sessions = d.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("7.json"), r#"{"pid":8,"sessionId":"a"}"#).unwrap();
+        assert!(read_sessions(d.path(), &[proc(7, START), proc(8, START)])
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn proc_start_in_utc_matches_regardless_of_local_offset() {
+        let written = parse_proc_start("Tue Dec  1 17:37:54 2026").unwrap();
+        let utc = written.and_utc().timestamp();
+        for offset in [0, 3 * 3600, -5 * 3600] {
+            assert!(start_matches(written, utc, offset), "offset {offset}");
+            assert!(start_matches(written, utc + 2, offset));
+            assert!(!start_matches(written, utc + 60, offset));
+        }
+        // a reading in local time (UTC+3) is still accepted
+        assert!(start_matches(written, utc - 3 * 3600, 3 * 3600));
+        assert!(!start_matches(written, utc - 3 * 3600, 0));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
@@ -20,7 +20,7 @@ pub struct TranscriptStats {
     pub ctx_tokens: Option<u32>,
     pub model: Option<String>,
     pub last_activity: Option<DateTime<Utc>>,
-    /// `None` until counted (see `TranscriptReader::count_compactions_full`).
+    /// `None` until counted (see `count_compactions_until`).
     pub compactions: Option<u32>,
     /// The latest model reply has a `tool_use` with no `tool_result` after it.
     pub dangling_tool_use: bool,
@@ -41,6 +41,15 @@ pub struct TranscriptReader {
     /// `message.id` of the latest assistant line; one reply spans several lines.
     last_message_id: Option<String>,
     stats: TranscriptStats,
+    /// Byte offset where this reader's own reading began; the bytes before it
+    /// are counted by `count_compactions_until` in the background.
+    head_end: u64,
+    /// Compactions in the bytes before `head_end`, once counted.
+    head: Option<u32>,
+    /// Compactions read by this reader itself since `head_end`.
+    incremental: u32,
+    /// Bumped every time the reader starts over (open, shrunk file).
+    generation: u64,
 }
 
 fn is_compaction(v: &Value) -> bool {
@@ -59,6 +68,10 @@ impl TranscriptReader {
             open_tool_ids: HashSet::new(),
             last_message_id: None,
             stats: TranscriptStats::default(),
+            head_end: 0,
+            head: None,
+            incremental: 0,
+            generation: 0,
         };
         r.read_from_tail();
         r
@@ -79,28 +92,31 @@ impl TranscriptReader {
         &self.stats
     }
 
-    /// Streams the whole file once and counts compaction markers.
-    pub fn count_compactions_full(&self) -> u32 {
-        let Ok(f) = File::open(&self.path) else {
-            return 0;
-        };
-        BufReader::new(f)
-            .split(b'\n')
-            .map_while(|l| l.ok())
-            .filter(|l| {
-                let text = String::from_utf8_lossy(l);
-                text.contains("compact")
-                    && serde_json::from_str::<Value>(&text).is_ok_and(|v| is_compaction(&v))
-            })
-            .count() as u32
+    pub fn head_end(&self) -> u64 {
+        self.head_end
     }
 
-    pub fn set_compactions(&mut self, n: u32) {
-        self.stats.compactions = Some(n);
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Applies the count of `[0, head_end)` made for `generation`; a result
+    /// from before a reset is dropped (returns false).
+    pub fn set_head_compactions(&mut self, generation: u64, n: u32) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.head = Some(n);
+        self.stats.compactions = Some(n + self.incremental);
+        true
     }
 
     fn read_from_tail(&mut self) {
         self.stats = TranscriptStats::default();
+        self.generation += 1;
+        self.head = None;
+        self.incremental = 0;
+        self.head_end = 0;
         self.open_tool_ids.clear();
         self.last_message_id = None;
         self.pending.clear();
@@ -110,6 +126,7 @@ impl TranscriptReader {
         };
         let start = len.saturating_sub(TAIL_BYTES);
         self.offset = start;
+        self.head_end = start;
         // A read that starts mid-file begins inside a line: drop that line.
         self.read_new(start, start > 0);
     }
@@ -130,10 +147,13 @@ impl TranscriptReader {
         data.extend_from_slice(&buf);
         let mut rest: &[u8] = &data;
         if drop_first_line {
-            match rest.iter().position(|&b| b == b'\n') {
-                Some(i) => rest = &rest[i + 1..],
-                None => rest = &[],
-            }
+            let skip = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(rest.len(), |i| i + 1);
+            rest = &rest[skip..];
+            // The head count stops where the first line parsed here begins.
+            self.head_end = from + skip as u64;
         }
         while let Some(i) = rest.iter().position(|&b| b == b'\n') {
             self.apply_line(&rest[..i]);
@@ -155,8 +175,9 @@ impl TranscriptReader {
             }
         }
         if is_compaction(&v) {
-            if let Some(n) = self.stats.compactions.as_mut() {
-                *n += 1;
+            self.incremental += 1;
+            if let Some(head) = self.head {
+                self.stats.compactions = Some(head + self.incremental);
             }
         }
         match v["type"].as_str() {
@@ -216,6 +237,22 @@ impl TranscriptReader {
             }
         }
     }
+}
+
+/// Counts compaction markers in the first `end` bytes of the file.
+pub fn count_compactions_until(path: &Path, end: u64) -> u32 {
+    let Ok(f) = File::open(path) else {
+        return 0;
+    };
+    BufReader::new(f.take(end))
+        .split(b'\n')
+        .map_while(|l| l.ok())
+        .filter(|l| {
+            let text = String::from_utf8_lossy(l);
+            text.contains("compact")
+                && serde_json::from_str::<Value>(&text).is_ok_and(|v| is_compaction(&v))
+        })
+        .count() as u32
 }
 
 #[cfg(test)]
@@ -344,32 +381,67 @@ mod tests {
         assert_eq!(r.stats.spawned, expect);
     }
 
+    const BOUNDARY: &str = r#"{"type":"system","subtype":"compact_boundary"}"#;
+    const SUMMARY: &str = r#"{"type":"user","isCompactSummary":true,"message":{"content":"s"}}"#;
+
+    /// A file whose first compaction lies before the tail window.
+    fn big_fixture() -> (tempfile::TempDir, PathBuf) {
+        let mut lines = vec![BOUNDARY.to_string(), SUMMARY.to_string()];
+        let pad = assistant("m", 1, 1, 1);
+        lines.extend(std::iter::repeat_n(
+            pad,
+            (TAIL_BYTES as usize * 2) / 200 + 10,
+        ));
+        lines.push(BOUNDARY.to_string());
+        fixture(&lines)
+    }
+
     #[test]
-    fn full_pass_counts_compactions() {
-        let boundary = r#"{"type":"system","subtype":"compact_boundary"}"#;
-        let summary = r#"{"type":"user","isCompactSummary":true,"message":{"content":"s"}}"#;
-        let (_d, p) = fixture(&[
-            assistant("m", 1, 1, 1),
-            boundary.into(),
-            summary.into(),
-            r#"{"type":"system","subtype":"info"}"#.into(),
-            boundary.into(),
-            summary.into(),
-        ]);
-        let mut r = TranscriptReader::open(p);
-        assert_eq!(r.count_compactions_full(), 2);
-        r.set_compactions(2);
-        assert_eq!(r.stats.compactions, Some(2));
+    fn head_count_stops_where_the_reader_begins() {
+        let (_d, p) = big_fixture();
+        let r = TranscriptReader::open(p.clone());
+        assert!(r.head_end() > 0);
+        assert_eq!(count_compactions_until(&p, r.head_end()), 1);
+        assert_eq!(r.stats.compactions, None);
+    }
+
+    #[test]
+    fn compaction_appended_during_pending_count_is_counted_once() {
+        let (_d, p) = big_fixture();
+        let mut r = TranscriptReader::open(p.clone());
+        let g = r.generation();
+        let head = count_compactions_until(&p, r.head_end());
+        // appended after the background count started, read before it lands
+        append(&p, &format!("{BOUNDARY}\n"));
+        assert_eq!(r.refresh().compactions, None);
+        assert!(r.set_head_compactions(g, head));
+        // 1 in the head, 1 in the tail, 1 appended
+        assert_eq!(r.refresh().compactions, Some(3));
+        append(&p, &format!("{BOUNDARY}\n"));
+        assert_eq!(r.refresh().compactions, Some(4));
+    }
+
+    #[test]
+    fn result_from_before_a_shrink_is_discarded() {
+        let (_d, p) = big_fixture();
+        let mut r = TranscriptReader::open(p.clone());
+        let g = r.generation();
+        write_lines(&p, &[assistant("m", 1, 1, 1)]);
+        assert_eq!(r.refresh().compactions, None);
+        assert_ne!(r.generation(), g);
+        assert!(!r.set_head_compactions(g, 1));
+        assert_eq!(r.refresh().compactions, None);
+        assert!(r.set_head_compactions(r.generation(), 0));
+        assert_eq!(r.refresh().compactions, Some(0));
     }
 
     #[test]
     fn compact_summary_line_alone_is_not_counted() {
-        let (_d, p) = fixture(&[
-            r#"{"type":"user","isCompactSummary":true,"message":{"content":"s"}}"#.into(),
-        ]);
+        let (_d, p) = fixture(&[SUMMARY.into()]);
         let mut r = TranscriptReader::open(p.clone());
-        assert_eq!(r.count_compactions_full(), 0);
-        r.set_compactions(0);
+        assert_eq!(count_compactions_until(&p, r.head_end()), 0);
+        let g = r.generation();
+        r.set_head_compactions(g, 0);
         append(&p, "{\"type\":\"user\",\"isCompactSummary\":true}\n");
         assert_eq!(r.refresh().compactions, Some(0));
     }

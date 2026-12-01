@@ -3,14 +3,14 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::thread::JoinHandle;
+use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use super::sessions::read_sessions;
 use super::subagents::{parent_of, read_subagents};
-use super::transcript::{TranscriptReader, TranscriptStats};
+use super::transcript::{count_compactions_until, TranscriptReader, TranscriptStats};
 use crate::model::{AgentKind, Installation};
 use crate::procs::{is_agent, Proc};
 
@@ -130,12 +130,17 @@ fn newest_transcript_for(config_dir: &Path, cwd: &Path) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
+/// How long a one-shot run waits for the background compaction counts.
+const COUNT_DEADLINE: StdDuration = StdDuration::from_secs(5);
+
+type CountKey = (PathBuf, u64);
+
 pub struct Top {
     readers: HashMap<PathBuf, TranscriptReader>,
-    counting: HashSet<PathBuf>,
-    tx: Sender<(PathBuf, u32)>,
-    rx: Receiver<(PathBuf, u32)>,
-    handles: Vec<JoinHandle<()>>,
+    /// Counts in flight, by (path, reader generation).
+    counting: HashSet<CountKey>,
+    tx: Sender<(CountKey, u32)>,
+    rx: Receiver<(CountKey, u32)>,
 }
 
 impl Top {
@@ -146,41 +151,55 @@ impl Top {
             counting: HashSet::new(),
             tx,
             rx,
-            handles: Vec::new(),
         }
     }
 
-    /// Waits for every background compaction count (one-shot output).
+    /// Waits (at most 5 s) for the background compaction counts, for
+    /// one-shot output. Counts still missing stay `None`.
     pub fn finish_counts(&mut self) {
-        for h in self.handles.drain(..) {
-            let _ = h.join();
+        self.finish_counts_within(COUNT_DEADLINE);
+    }
+
+    fn finish_counts_within(&mut self, limit: StdDuration) {
+        let deadline = Instant::now() + limit;
+        while !self.counting.is_empty() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(done) => self.apply_count(done),
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn apply_count(&mut self, ((path, generation), n): (CountKey, u32)) {
+        self.counting.remove(&(path.clone(), generation));
+        if let Some(r) = self.readers.get_mut(&path) {
+            r.set_head_compactions(generation, n);
         }
     }
 
     fn drain_counts(&mut self) {
-        while let Ok((path, n)) = self.rx.try_recv() {
-            self.counting.remove(&path);
-            if let Some(r) = self.readers.get_mut(&path) {
-                r.set_compactions(n);
-            }
+        while let Ok(done) = self.rx.try_recv() {
+            self.apply_count(done);
         }
-        self.handles.retain(|h| !h.is_finished());
     }
 
-    /// Refreshes the reader of `path` and starts a compaction count if the
-    /// reader has none and none is running.
+    /// Refreshes the reader of `path`; if its compactions are unknown and no
+    /// count runs for this generation of the reader, starts one for the bytes
+    /// before the reader's own start.
     fn stats(&mut self, path: &Path) -> TranscriptStats {
         let r = self
             .readers
             .entry(path.to_path_buf())
             .or_insert_with(|| TranscriptReader::open(path.to_path_buf()));
         let stats = r.refresh().clone();
-        if stats.compactions.is_none() && self.counting.insert(path.to_path_buf()) {
-            let (tx, p) = (self.tx.clone(), path.to_path_buf());
-            self.handles.push(std::thread::spawn(move || {
-                let n = TranscriptReader::open(p.clone()).count_compactions_full();
-                let _ = tx.send((p, n));
-            }));
+        let key = (path.to_path_buf(), r.generation());
+        if stats.compactions.is_none() && self.counting.insert(key.clone()) {
+            let (tx, end) = (self.tx.clone(), r.head_end());
+            std::thread::spawn(move || {
+                let n = count_compactions_until(&key.0, end);
+                let _ = tx.send((key, n));
+            });
         }
         stats
     }
@@ -526,6 +545,15 @@ mod tests {
         top.finish_counts();
         let rows = top.snapshot(&ins, &procs, &tt, TH, now());
         assert_eq!(rows[0].stats.compactions, Some(0));
+    }
+
+    #[test]
+    fn a_count_that_never_arrives_does_not_block_past_the_deadline() {
+        let mut top = Top::new();
+        top.counting.insert((PathBuf::from("/nowhere.jsonl"), 1));
+        let t = Instant::now();
+        top.finish_counts_within(StdDuration::from_millis(50));
+        assert!(t.elapsed() < StdDuration::from_secs(2));
     }
 
     #[test]

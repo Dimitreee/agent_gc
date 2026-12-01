@@ -48,7 +48,7 @@
 
 ## Источники данных (проверено на машине пользователя, Claude Code 2.1.326)
 
-- **`<config_dir>/sessions/<pid>.json`** — Claude Code сам ведёт файл на каждую живую сессию: `pid`, `sessionId`, `cwd`, `name` (например `emcd-18`), `status` (`busy` / `idle`, встречались только они), `statusUpdatedAt`, `procStart`, `entrypoint` (`cli` или `sdk-cli`), `version`. Это главный источник: pid → sessionId без эвристик.
+- **`<config_dir>/sessions/<pid>.json`** — Claude Code сам ведёт файл на каждую живую сессию: `pid`, `sessionId`, `cwd`, `name` (например `emcd-18`), `status` (`busy` / `idle`, встречались только они), `statusUpdatedAt`, `procStart` (время в UTC, формат `Tue Dec  1 17:37:54 2026`), `entrypoint` (`cli` или `sdk-cli`), `version`. Это главный источник: pid → sessionId без эвристик.
   - Формат внутренний и недокументированный: парсим терпимо (неизвестные поля игнорируем, неизвестный `status` показываем как есть).
   - Файл может пережить процесс: строку показываем, только если pid жив и время старта процесса совпадает с `procStart`.
   - `entrypoint: sdk-cli` — служебные сессии (например наблюдатели claude-mem). По умолчанию скрыты, клавиша `h` показывает их.
