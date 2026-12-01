@@ -40,21 +40,36 @@ pub fn tmp_garbage(ctx: &GarbageCtx) -> Vec<GarbageItem> {
     let mut out = Vec::new();
     // Claude names per-project dirs after the absolute path ("-Users-me-x");
     // anything else (bundled-skills, ...) belongs to Claude Code itself.
-    let projects = children(&ctx.tmp_root).into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('-')));
+    let projects = children(&ctx.tmp_root).into_iter().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with('-'))
+    });
     for project in projects {
         for session in children(&project) {
             if !older_than(&session, TMP_IDLE, ctx.now) {
                 continue;
             }
             let touched = newest_mtime(&session);
-            if ctx.live_agent_starts.iter().any(|start| touched.is_some_and(|t| *start <= t)) {
+            if ctx
+                .live_agent_starts
+                .iter()
+                .any(|start| touched.is_some_and(|t| *start <= t))
+            {
                 continue;
             }
             let c = canonical(&session);
             if live.iter().any(|l| l.starts_with(&c)) {
                 continue;
             }
-            out.push(item(GarbageKind::TmpDir, &session, format!("temp files · {}", session.file_name().unwrap_or_default().to_string_lossy()), true));
+            out.push(item(
+                GarbageKind::TmpDir,
+                &session,
+                format!(
+                    "temp files · {}",
+                    session.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                true,
+            ));
         }
     }
     out
@@ -79,16 +94,27 @@ pub fn plugin_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem>
         .collect();
     let mut out = Vec::new();
     for entry in children(&cache) {
-        let name = entry.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let name = entry
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
         if name.starts_with("temp_") {
             if older_than(&entry, PLUGIN_TEMP_AGE, ctx.now) {
-                out.push(item(GarbageKind::PluginTemp, &entry, format!("interrupted plugin install · {name}"), true));
+                out.push(item(
+                    GarbageKind::PluginTemp,
+                    &entry,
+                    format!("interrupted plugin install · {name}"),
+                    true,
+                ));
             }
             continue;
         }
         for plugin in children(&entry) {
             for version in children(&plugin) {
-                if keep.contains(&canonical(&version)) || !older_than(&version, PLUGIN_VERSION_AGE, ctx.now) {
+                if keep.contains(&canonical(&version))
+                    || !older_than(&version, PLUGIN_VERSION_AGE, ctx.now)
+                {
                     continue;
                 }
                 let label = format!(
@@ -106,13 +132,18 @@ pub fn plugin_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem>
 /// Transcripts older than the installation's own `cleanupPeriodDays`.
 pub fn transcript_garbage(inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {
     let settings = read_json(&inst.config_dir.join("settings.json"));
-    let days = settings["cleanupPeriodDays"].as_u64().unwrap_or(DEFAULT_CLEANUP_PERIOD_DAYS);
+    let days = settings["cleanupPeriodDays"]
+        .as_u64()
+        .unwrap_or(DEFAULT_CLEANUP_PERIOD_DAYS);
     let max_age = Duration::from_secs(days * 86400);
     crate::claude::measure::transcripts(&inst.config_dir)
         .into_iter()
         .filter(|p| older_than(p, max_age, ctx.now))
         .map(|p| {
-            let label = format!("old transcript · {}", p.file_name().unwrap_or_default().to_string_lossy());
+            let label = format!(
+                "old transcript · {}",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            );
             item(GarbageKind::Transcript, &p, label, true)
         })
         .collect()
@@ -137,17 +168,33 @@ pub fn apply(item: &GarbageItem, store: &Store, trasher: &dyn Trasher) -> Result
         }
         other => bail!("{other:?} is not a file item"),
     };
-    store.journal(&JournalEntry { at: Utc::now(), action: action.into(), target: item.id.clone(), bytes })?;
+    store.journal(&JournalEntry {
+        at: Utc::now(),
+        action: action.into(),
+        target: item.id.clone(),
+        bytes,
+    })?;
     Ok(bytes)
 }
 
 fn item(kind: GarbageKind, path: &Path, label: String, auto: bool) -> GarbageItem {
-    GarbageItem { kind, id: path.display().to_string(), label, bytes: size_of(path), auto }
+    GarbageItem {
+        kind,
+        id: path.display().to_string(),
+        label,
+        bytes: size_of(path),
+        auto,
+    }
 }
 
 fn children(dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = fs::read_dir(dir)
-        .map(|it| it.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir() && !p.is_symlink()).collect())
+        .map(|it| {
+            it.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && !p.is_symlink())
+                .collect()
+        })
         .unwrap_or_default();
     out.sort();
     out
@@ -162,11 +209,15 @@ fn older_than(path: &Path, age: Duration, now: SystemTime) -> bool {
 }
 
 pub fn size_of(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else { return 0 };
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
     if !meta.is_dir() {
         return meta.len();
     }
-    fs::read_dir(path).map(|it| it.filter_map(|e| e.ok()).map(|e| size_of(&e.path())).sum()).unwrap_or(0)
+    fs::read_dir(path)
+        .map(|it| it.filter_map(|e| e.ok()).map(|e| size_of(&e.path())).sum())
+        .unwrap_or(0)
 }
 
 /// Newest modification time of anything inside `path`, itself included.
@@ -220,11 +271,22 @@ pub(crate) mod tests {
     }
 
     fn inst(dir: &Path) -> Installation {
-        Installation { agent: AgentKind::Claude, id: format!("claude:{}", dir.display()), config_dir: dir.to_path_buf(), label: dir.display().to_string() }
+        Installation {
+            agent: AgentKind::Claude,
+            id: format!("claude:{}", dir.display()),
+            config_dir: dir.to_path_buf(),
+            label: dir.display().to_string(),
+        }
     }
 
     fn ctx(root: &Path, installs: Vec<Installation>, live: Vec<PathBuf>) -> GarbageCtx {
-        GarbageCtx { now: SystemTime::now(), installs, live_cwds: live, live_agent_starts: vec![], tmp_root: root.join("tmp") }
+        GarbageCtx {
+            now: SystemTime::now(),
+            installs,
+            live_cwds: live,
+            live_agent_starts: vec![],
+            tmp_root: root.join("tmp"),
+        }
     }
 
     fn session(root: &Path, name: &str, days: u64) -> PathBuf {
@@ -287,7 +349,13 @@ pub(crate) mod tests {
         assert!(items[0].id.ends_with("ten-days"));
     }
 
-    fn plugin_install(root: &Path, name: &str, versions: &[&str], installed: &str, enabled: bool) -> Installation {
+    fn plugin_install(
+        root: &Path,
+        name: &str,
+        versions: &[&str],
+        installed: &str,
+        enabled: bool,
+    ) -> Installation {
         let cfg = root.join(name);
         for v in versions {
             fs::create_dir_all(cfg.join(format!("plugins/cache/mk/sp/{v}/skills"))).unwrap();
@@ -297,7 +365,11 @@ pub(crate) mod tests {
             serde_json::json!({"plugins": {"sp@mk": [{"installPath": cfg.join(format!("plugins/cache/mk/sp/{installed}"))}]}}).to_string(),
         )
         .unwrap();
-        fs::write(cfg.join("settings.json"), serde_json::json!({"enabledPlugins": {"sp@mk": enabled}}).to_string()).unwrap();
+        fs::write(
+            cfg.join("settings.json"),
+            serde_json::json!({"enabledPlugins": {"sp@mk": enabled}}).to_string(),
+        )
+        .unwrap();
         inst(&cfg)
     }
 
@@ -311,7 +383,11 @@ pub(crate) mod tests {
         fs::create_dir_all(&new).unwrap();
         age(&old, 2);
         let items = plugin_garbage(&i, &ctx(root.path(), vec![i.clone()], vec![]));
-        let ids: Vec<_> = items.iter().filter(|g| g.kind == GarbageKind::PluginTemp).map(|g| g.id.clone()).collect();
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|g| g.kind == GarbageKind::PluginTemp)
+            .map(|g| g.id.clone())
+            .collect();
         assert_eq!(ids, [old.display().to_string()]);
     }
 
@@ -322,8 +398,18 @@ pub(crate) mod tests {
         age(&i.config_dir.join("plugins/cache/mk/sp/1.0"), 8);
         age(&i.config_dir.join("plugins/cache/mk/sp/2.0"), 8);
         let items = plugin_garbage(&i, &ctx(root.path(), vec![i.clone()], vec![]));
-        let ids: Vec<_> = items.iter().filter(|g| g.kind == GarbageKind::PluginVersion).map(|g| g.id.clone()).collect();
-        assert_eq!(ids, [i.config_dir.join("plugins/cache/mk/sp/1.0").display().to_string()]);
+        let ids: Vec<_> = items
+            .iter()
+            .filter(|g| g.kind == GarbageKind::PluginVersion)
+            .map(|g| g.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [i.config_dir
+                .join("plugins/cache/mk/sp/1.0")
+                .display()
+                .to_string()]
+        );
     }
 
     #[test]
@@ -350,7 +436,10 @@ pub(crate) mod tests {
         .unwrap();
         let b = inst(&b_cfg);
         let items = plugin_garbage(&a, &ctx(root.path(), vec![a.clone(), b], vec![]));
-        assert!(items.iter().all(|g| g.kind != GarbageKind::PluginVersion), "{items:?}");
+        assert!(
+            items.iter().all(|g| g.kind != GarbageKind::PluginVersion),
+            "{items:?}"
+        );
     }
 
     #[test]
@@ -377,15 +466,32 @@ pub(crate) mod tests {
         let trash = FakeTrash(RefCell::new(vec![]));
         let file = root.path().join("old.jsonl");
         fs::write(&file, "12345").unwrap();
-        let item = GarbageItem { kind: GarbageKind::Transcript, id: file.display().to_string(), label: "old".into(), bytes: 5, auto: true };
+        let item = GarbageItem {
+            kind: GarbageKind::Transcript,
+            id: file.display().to_string(),
+            label: "old".into(),
+            bytes: 5,
+            auto: true,
+        };
         assert_eq!(apply(&item, &store, &trash).unwrap(), 5);
         assert_eq!(*trash.0.borrow(), vec![file.clone()]);
 
         let tmp = session(root.path(), "gone", 5);
-        let item = GarbageItem { kind: GarbageKind::TmpDir, id: tmp.display().to_string(), label: "gone".into(), bytes: 1000, auto: true };
+        let item = GarbageItem {
+            kind: GarbageKind::TmpDir,
+            id: tmp.display().to_string(),
+            label: "gone".into(),
+            bytes: 1000,
+            auto: true,
+        };
         apply(&item, &store, &trash).unwrap();
         assert!(!tmp.exists());
         assert_eq!(trash.0.borrow().len(), 1);
-        assert_eq!(store.journal_since(Utc::now() - chrono::Duration::minutes(1)).len(), 2);
+        assert_eq!(
+            store
+                .journal_since(Utc::now() - chrono::Duration::minutes(1))
+                .len(),
+            2
+        );
     }
 }

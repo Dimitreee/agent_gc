@@ -24,7 +24,12 @@ pub enum Probe {
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 
-pub fn probe_stdio(command: &str, args: &[String], env: &HashMap<String, String>, timeout: Duration) -> Probe {
+pub fn probe_stdio(
+    command: &str,
+    args: &[String],
+    env: &HashMap<String, String>,
+    timeout: Duration,
+) -> Probe {
     let child = Command::new(command)
         .args(args)
         .envs(env)
@@ -40,7 +45,10 @@ pub fn probe_stdio(command: &str, args: &[String], env: &HashMap<String, String>
     let result = talk(&mut child, timeout);
     kill_group(&mut child);
     match result {
-        Ok(tools) => Probe::Tools { schema_chars: tools.to_string().chars().count(), count: tools.as_array().map_or(0, |a| a.len()) },
+        Ok(tools) => Probe::Tools {
+            schema_chars: tools.to_string().chars().count(),
+            count: tools.as_array().map_or(0, |a| a.len()),
+        },
         Err(e) => Probe::Failed(e),
     }
 }
@@ -62,7 +70,9 @@ fn talk(child: &mut Child, timeout: Duration) -> Result<Value, String> {
     let mut send = |v: Value| writeln!(stdin, "{v}").map_err(|e| format!("server closed: {e}"));
     let wait_for = |id: u64| -> Result<Value, String> {
         loop {
-            let left = deadline.checked_duration_since(Instant::now()).ok_or("timed out")?;
+            let left = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or("timed out")?;
             let v = rx.recv_timeout(left).map_err(|e| match e {
                 mpsc::RecvTimeoutError::Timeout => "timed out".to_string(),
                 mpsc::RecvTimeoutError::Disconnected => "server exited".to_string(),
@@ -75,9 +85,11 @@ fn talk(child: &mut Child, timeout: Duration) -> Result<Value, String> {
             }
         }
     };
-    send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "agent-gc", "version": env!("CARGO_PKG_VERSION")}
-    }}))?;
+    send(
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "agent-gc", "version": env!("CARGO_PKG_VERSION")}
+        }}),
+    )?;
     wait_for(1)?;
     send(serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
     send(serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))?;
@@ -94,7 +106,10 @@ fn kill_group(child: &mut Child) {
 }
 
 pub(crate) fn cache_key(config: &Value) -> String {
-    format!("mcp-probe:{}", serde_json::json!([config["command"], config["args"], config["env"]]))
+    format!(
+        "mcp-probe:{}",
+        serde_json::json!([config["command"], config["args"], config["env"]])
+    )
 }
 
 /// Probe many servers at once: cached results first, the rest in parallel.
@@ -106,7 +121,9 @@ pub fn probe_many(configs: &[Value], store: &Store) -> Vec<Probe> {
             if kind != "stdio" || c["command"].as_str().is_none() {
                 return Some(Probe::Remote);
             }
-            store.cache_get(&cache_key(c)).and_then(|v| serde_json::from_value(v).ok())
+            store
+                .cache_get(&cache_key(c))
+                .and_then(|v| serde_json::from_value(v).ok())
         })
         .collect();
     let fresh: Vec<(usize, Probe)> = std::thread::scope(|scope| {
@@ -127,12 +144,22 @@ pub fn probe_many(configs: &[Value], store: &Store) -> Vec<Probe> {
         }
         results[i] = Some(probe);
     }
-    results.into_iter().map(|r| r.unwrap_or(Probe::Failed("not probed".into()))).collect()
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or(Probe::Failed("not probed".into())))
+        .collect()
 }
 
 fn probe_uncached(config: &Value) -> Probe {
-    let Some(command) = config["command"].as_str() else { return Probe::Remote };
-    let args: Vec<String> = config["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+    let Some(command) = config["command"].as_str() else {
+        return Probe::Remote;
+    };
+    let args: Vec<String> = config["args"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.as_str().map(String::from))
+        .collect();
     let env: HashMap<String, String> = config["env"]
         .as_object()
         .into_iter()
@@ -146,9 +173,14 @@ fn probe_uncached(config: &Value) -> Probe {
 /// `{"type": "http"|"sse", "url"}`), cached for 24 h.
 pub fn probe_config(config: &Value, store: &Store) -> Probe {
     let kind = config["type"].as_str().unwrap_or("stdio");
-    let Some(command) = config["command"].as_str().filter(|_| kind == "stdio") else { return Probe::Remote };
+    let Some(command) = config["command"].as_str().filter(|_| kind == "stdio") else {
+        return Probe::Remote;
+    };
     let key = cache_key(config);
-    if let Some(p) = store.cache_get(&key).and_then(|v| serde_json::from_value(v).ok()) {
+    if let Some(p) = store
+        .cache_get(&key)
+        .and_then(|v| serde_json::from_value(v).ok())
+    {
         return p;
     }
     let _ = command;
@@ -165,13 +197,25 @@ mod tests {
     use std::path::PathBuf;
 
     fn fixture(name: &str) -> String {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name).display().to_string()
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+            .display()
+            .to_string()
     }
 
     #[test]
     fn fake_server_reports_two_tools() {
-        match probe_stdio(&fixture("fake_mcp.sh"), &[], &HashMap::new(), Duration::from_secs(5)) {
-            Probe::Tools { count, schema_chars } => {
+        match probe_stdio(
+            &fixture("fake_mcp.sh"),
+            &[],
+            &HashMap::new(),
+            Duration::from_secs(5),
+        ) {
+            Probe::Tools {
+                count,
+                schema_chars,
+            } => {
                 assert_eq!(count, 2);
                 assert!(schema_chars > 50, "{schema_chars}");
             }
@@ -182,11 +226,21 @@ mod tests {
     #[test]
     fn dead_server_is_failed() {
         assert!(matches!(
-            probe_stdio(&fixture("dead_mcp.sh"), &[], &HashMap::new(), Duration::from_secs(5)),
+            probe_stdio(
+                &fixture("dead_mcp.sh"),
+                &[],
+                &HashMap::new(),
+                Duration::from_secs(5)
+            ),
             Probe::Failed(_)
         ));
         assert!(matches!(
-            probe_stdio("/nonexistent/mcp-server", &[], &HashMap::new(), Duration::from_secs(5)),
+            probe_stdio(
+                "/nonexistent/mcp-server",
+                &[],
+                &HashMap::new(),
+                Duration::from_secs(5)
+            ),
             Probe::Failed(_)
         ));
     }
@@ -200,16 +254,36 @@ mod tests {
         assert!(matches!(probe, Probe::Failed(_)), "{probe:?}");
         assert!(started.elapsed() < Duration::from_secs(4));
         std::thread::sleep(Duration::from_millis(300));
-        let ps = std::process::Command::new("pgrep").arg("-f").arg(&marker).output().unwrap();
-        assert!(ps.stdout.is_empty(), "still running: {}", String::from_utf8_lossy(&ps.stdout));
+        let ps = std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg(&marker)
+            .output()
+            .unwrap();
+        assert!(
+            ps.stdout.is_empty(),
+            "still running: {}",
+            String::from_utf8_lossy(&ps.stdout)
+        );
     }
 
     #[test]
     fn http_server_is_remote() {
         let d = tempfile::tempdir().unwrap();
         let store = Store::open(d.path().to_path_buf()).unwrap();
-        assert_eq!(probe_config(&serde_json::json!({"type": "http", "url": "https://example.com/mcp"}), &store), Probe::Remote);
-        assert_eq!(probe_config(&serde_json::json!({"type": "sse", "url": "https://example.com/sse"}), &store), Probe::Remote);
+        assert_eq!(
+            probe_config(
+                &serde_json::json!({"type": "http", "url": "https://example.com/mcp"}),
+                &store
+            ),
+            Probe::Remote
+        );
+        assert_eq!(
+            probe_config(
+                &serde_json::json!({"type": "sse", "url": "https://example.com/sse"}),
+                &store
+            ),
+            Probe::Remote
+        );
     }
 
     #[test]
@@ -217,7 +291,13 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let store = Store::open(d.path().to_path_buf()).unwrap();
         let slow = serde_json::json!({"command": "bash", "args": ["-c", "sleep 3"]});
-        let configs: Vec<Value> = (0..3).map(|i| { let mut c = slow.clone(); c["args"][1] = format!("sleep 3; echo {i}").into(); c }).collect();
+        let configs: Vec<Value> = (0..3)
+            .map(|i| {
+                let mut c = slow.clone();
+                c["args"][1] = format!("sleep 3; echo {i}").into();
+                c
+            })
+            .collect();
         let start = std::time::Instant::now();
         let mut all = configs.clone();
         all.push(serde_json::json!({"type": "http", "url": "https://example.com"}));
@@ -225,7 +305,11 @@ mod tests {
         let out = probe_many(&all, &store);
         assert_eq!(out.len(), 4);
         assert_eq!(out[3], Probe::Remote);
-        assert!(start.elapsed() < Duration::from_secs(8), "took {:?}", start.elapsed());
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "took {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]

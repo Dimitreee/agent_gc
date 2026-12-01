@@ -4,7 +4,13 @@ use std::path::{Path, PathBuf};
 
 use crate::model::{AgentKind, Installation};
 
-const RC_FILES: [&str; 5] = [".zshrc", ".bashrc", ".bash_profile", ".zprofile", ".profile"];
+const RC_FILES: [&str; 5] = [
+    ".zshrc",
+    ".bashrc",
+    ".bash_profile",
+    ".zprofile",
+    ".profile",
+];
 
 pub fn discover(home: &Path, env: &HashMap<String, String>) -> Vec<Installation> {
     let mut candidates = vec![home.join(".claude")];
@@ -34,17 +40,25 @@ pub fn discover(home: &Path, env: &HashMap<String, String>) -> Vec<Installation>
         // Found by the `~/.claude-*` prefix: must hold transcripts, since
         // plugins keep their own data in such dirs too (`~/.claude-mem`).
         let explicit = i < explicit_count;
-        let marked = dir.join("projects").is_dir() || (explicit && dir.join("settings.json").is_file());
+        let marked =
+            dir.join("projects").is_dir() || (explicit && dir.join("settings.json").is_file());
         if !marked {
             continue;
         }
-        let Ok(canonical) = fs::canonicalize(&dir) else { continue };
+        let Ok(canonical) = fs::canonicalize(&dir) else {
+            continue;
+        };
         if seen.contains(&canonical) {
             continue;
         }
         seen.push(canonical);
         let label = tilde(&dir, home);
-        found.push(Installation { agent: AgentKind::Claude, id: format!("claude:{label}"), config_dir: dir, label });
+        found.push(Installation {
+            agent: AgentKind::Claude,
+            id: format!("claude:{label}"),
+            config_dir: dir,
+            label,
+        });
     }
     found
 }
@@ -122,8 +136,14 @@ mod tests {
         )
         .unwrap();
         let found = labels(h.path(), &HashMap::new());
-        assert!(found.contains(&"~/.claude-personal".to_string()), "{found:?}");
-        assert!(found.contains(&"~/work/claude-cfg".to_string()), "{found:?}");
+        assert!(
+            found.contains(&"~/.claude-personal".to_string()),
+            "{found:?}"
+        );
+        assert!(
+            found.contains(&"~/work/claude-cfg".to_string()),
+            "{found:?}"
+        );
     }
 
     #[test]
@@ -147,8 +167,15 @@ mod tests {
     #[test]
     fn dedups_symlinked_dirs() {
         let h = home();
-        std::os::unix::fs::symlink(h.path().join(".claude-personal"), h.path().join(".claude-link")).unwrap();
-        let env = HashMap::from([("CLAUDE_CONFIG_DIR".to_string(), h.path().join(".claude-link").display().to_string())]);
+        std::os::unix::fs::symlink(
+            h.path().join(".claude-personal"),
+            h.path().join(".claude-link"),
+        )
+        .unwrap();
+        let env = HashMap::from([(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            h.path().join(".claude-link").display().to_string(),
+        )]);
         assert_eq!(labels(h.path(), &env).len(), 2);
     }
 }

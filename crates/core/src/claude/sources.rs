@@ -27,19 +27,31 @@ pub fn claude_json(config_dir: &Path) -> PathBuf {
 }
 
 pub fn read_json(path: &Path) -> Value {
-    fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
+    fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null)
 }
 
 pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
     let cfg = &inst.config_dir;
     let settings = read_json(&cfg.join("settings.json"));
-    let enabled_map = settings["enabledPlugins"].as_object().cloned().unwrap_or_default();
-    let overrides = settings["skillOverrides"].as_object().cloned().unwrap_or_default();
+    let enabled_map = settings["enabledPlugins"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let overrides = settings["skillOverrides"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     let plugins = installed_plugins(cfg, &enabled_map);
     let recent = recent_sessions(cfg);
     let used = used_names(cfg, store);
     let n_sessions = recent.len().max(1) as u32;
-    let all_runs: HashSet<String> = recent.iter().flat_map(|s| s.commands.iter().cloned()).collect();
+    let all_runs: HashSet<String> = recent
+        .iter()
+        .flat_map(|s| s.commands.iter().cloned())
+        .collect();
 
     // Hook output: by command when known, else by skill names mentioned.
     let settings_hooks = settings_hook_groups(&settings);
@@ -48,7 +60,10 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
     for out in recent.iter().flat_map(|s| s.outputs.iter()) {
         let chars = out.text.chars().count();
         if let Some(cmd) = &out.command {
-            if let Some((id, _)) = settings_hooks.iter().find(|(_, g)| g.commands.contains(cmd)) {
+            if let Some((id, _)) = settings_hooks
+                .iter()
+                .find(|(_, g)| g.commands.contains(cmd))
+            {
                 *hook_chars.entry(id.clone()).or_default() += chars;
                 continue;
             }
@@ -59,7 +74,15 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         }
         let best = plugins
             .iter()
-            .map(|p| (p.skills.iter().filter(|s| out.text.contains(s.name.as_str())).count(), p))
+            .map(|p| {
+                (
+                    p.skills
+                        .iter()
+                        .filter(|s| out.text.contains(s.name.as_str()))
+                        .count(),
+                    p,
+                )
+            })
             .filter(|(n, _)| *n >= 2)
             .max_by_key(|(n, _)| *n);
         if let Some((_, p)) = best {
@@ -70,15 +93,26 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
     let loaded_while_disabled: HashSet<String> = plugins
         .iter()
         .filter(|p| !p.enabled)
-        .filter(|p| plugin_chars.get(&p.key).is_some_and(|c| *c > 0) || p.hook_commands.iter().any(|c| all_runs.contains(c)))
+        .filter(|p| {
+            plugin_chars.get(&p.key).is_some_and(|c| *c > 0)
+                || p.hook_commands.iter().any(|c| all_runs.contains(c))
+        })
         .map(|p| p.key.clone())
         .collect();
     let loaded = |p: &Plugin| p.enabled || loaded_while_disabled.contains(&p.key);
 
     // Probe every MCP server up front, in parallel; later lookups hit the cache.
     let user_json = read_json(&claude_json(cfg));
-    let mut all_mcp: Vec<Value> = plugins.iter().filter(|p| p.enabled).flat_map(|p| p.mcp.iter().cloned()).collect();
-    all_mcp.extend(mcp_scopes(&user_json).into_iter().flat_map(|(_, servers)| servers.into_iter().map(|(_, c)| c)));
+    let mut all_mcp: Vec<Value> = plugins
+        .iter()
+        .filter(|p| p.enabled)
+        .flat_map(|p| p.mcp.iter().cloned())
+        .collect();
+    all_mcp.extend(
+        mcp_scopes(&user_json)
+            .into_iter()
+            .flat_map(|(_, servers)| servers.into_iter().map(|(_, c)| c)),
+    );
     crate::mcp_probe::probe_many(&all_mcp, store);
 
     let mut list = Vec::new();
@@ -87,10 +121,15 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         if loaded_while_disabled.contains(&p.key) {
             flags.push(Flag::LoadedWhileDisabled);
         }
-        if loaded(p) && plugins.iter().any(|o| o.key != p.key && loaded(o) && overlap(p, o)) {
+        if loaded(p)
+            && plugins
+                .iter()
+                .any(|o| o.key != p.key && loaded(o) && overlap(p, o))
+        {
             flags.push(Flag::Duplicate);
         }
-        let mut tokens = estimate_tokens_n(plugin_chars.get(&p.key).copied().unwrap_or(0)) / n_sessions;
+        let mut tokens =
+            estimate_tokens_n(plugin_chars.get(&p.key).copied().unwrap_or(0)) / n_sessions;
         if p.enabled {
             for server in &p.mcp {
                 if let Probe::Tools { schema_chars, .. } = probe_config(server, store) {
@@ -98,20 +137,40 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
                 }
             }
         }
-        list.push(source(format!("plugin:{}", p.key), SourceKind::Plugin, p.key.clone(), tokens, p.enabled, true, flags));
+        list.push(source(
+            format!("plugin:{}", p.key),
+            SourceKind::Plugin,
+            p.key.clone(),
+            tokens,
+            p.enabled,
+            true,
+            flags,
+        ));
         if p.enabled {
             for s in &p.skills {
                 let key = format!("{}:{}", p.short, s.name);
                 let on = overrides.get(&key).and_then(|v| v.as_str()) != Some("off");
                 let unused = !used.contains(&key) && !used.contains(&s.name);
-                list.push(skill_source(format!("skill:{key}"), key, s.chars, on, unused));
+                list.push(skill_source(
+                    format!("skill:{key}"),
+                    key,
+                    s.chars,
+                    on,
+                    unused,
+                ));
             }
         }
     }
     for s in user_skills(cfg) {
         let on = overrides.get(&s.name).and_then(|v| v.as_str()) != Some("off");
         let unused = !used.contains(&s.name);
-        list.push(skill_source(format!("skill:{}", s.name), s.name.clone(), s.chars, on, unused));
+        list.push(skill_source(
+            format!("skill:{}", s.name),
+            s.name.clone(),
+            s.chars,
+            on,
+            unused,
+        ));
     }
 
     for (scope, servers) in mcp_scopes(&user_json) {
@@ -131,30 +190,72 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
             if !used.contains(&format!("mcp__{name}")) {
                 flags.push(Flag::Unused { days: UNUSED_DAYS });
             }
-            list.push(source(format!("mcp:{scope}:{name}"), SourceKind::McpServer, mcp_label(&scope, &name), tokens, true, true, flags));
+            list.push(source(
+                format!("mcp:{scope}:{name}"),
+                SourceKind::McpServer,
+                mcp_label(&scope, &name),
+                tokens,
+                true,
+                true,
+                flags,
+            ));
         }
     }
     let prefix = format!("{}|mcp|", inst.id);
     for key in store.stash_keys(&prefix) {
         let rest = &key[prefix.len()..];
-        let Some((scope, name)) = rest.rsplit_once('|') else { continue };
-        list.push(source(format!("mcp:{scope}:{name}"), SourceKind::McpServer, mcp_label(scope, name), 0, false, true, vec![]));
+        let Some((scope, name)) = rest.rsplit_once('|') else {
+            continue;
+        };
+        list.push(source(
+            format!("mcp:{scope}:{name}"),
+            SourceKind::McpServer,
+            mcp_label(scope, name),
+            0,
+            false,
+            true,
+            vec![],
+        ));
     }
 
     for (id, group) in &settings_hooks {
         let tokens = estimate_tokens_n(hook_chars.get(id).copied().unwrap_or(0)) / n_sessions;
-        list.push(source(id.clone(), SourceKind::Hook, group.label.clone(), tokens, true, true, vec![]));
+        list.push(source(
+            id.clone(),
+            SourceKind::Hook,
+            group.label.clone(),
+            tokens,
+            true,
+            true,
+            vec![],
+        ));
     }
     let prefix = format!("{}|hook|", inst.id);
     for key in store.stash_keys(&prefix) {
         let rest = &key[prefix.len()..];
         let label = store_peek_label(store, &key).unwrap_or_else(|| rest.to_string());
-        list.push(source(format!("hook-off:{rest}"), SourceKind::Hook, label, 0, false, true, vec![]));
+        list.push(source(
+            format!("hook-off:{rest}"),
+            SourceKind::Hook,
+            label,
+            0,
+            false,
+            true,
+            vec![],
+        ));
     }
 
     let instructions = instructions_chars(&cfg.join("CLAUDE.md"), 0, &mut HashSet::new());
     if instructions > 0 {
-        list.push(source("instructions:CLAUDE.md".into(), SourceKind::Instructions, "CLAUDE.md".into(), estimate_tokens_n(instructions), true, false, vec![]));
+        list.push(source(
+            "instructions:CLAUDE.md".into(),
+            SourceKind::Instructions,
+            "CLAUDE.md".into(),
+            estimate_tokens_n(instructions),
+            true,
+            false,
+            vec![],
+        ));
     }
 
     calibrate(&mut list, headline_for(inst));
@@ -167,7 +268,13 @@ fn mcp_label(scope: &str, name: &str) -> String {
     if scope == "global" {
         name.to_string()
     } else {
-        format!("{name} · {}", Path::new(scope).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| scope.to_string()))
+        format!(
+            "{name} · {}",
+            Path::new(scope)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| scope.to_string())
+        )
     }
 }
 
@@ -179,31 +286,76 @@ fn headline_for(inst: &Installation) -> Option<u32> {
 /// unexplained remainder as "other".
 fn calibrate(list: &mut Vec<Source>, headline: Option<u32>) {
     let counts = |s: &Source| s.enabled || s.flags.contains(&Flag::LoadedWhileDisabled);
-    let sum: u64 = list.iter().filter(|s| counts(s)).map(|s| s.tokens as u64).sum();
+    let sum: u64 = list
+        .iter()
+        .filter(|s| counts(s))
+        .map(|s| s.tokens as u64)
+        .sum();
     let Some(total) = headline else { return };
     let other = if sum > total as u64 {
         for s in list.iter_mut().filter(|s| counts(s)) {
             s.tokens = (s.tokens as u64 * total as u64 / sum) as u32;
         }
-        let scaled: u64 = list.iter().filter(|s| counts(s)).map(|s| s.tokens as u64).sum();
+        let scaled: u64 = list
+            .iter()
+            .filter(|s| counts(s))
+            .map(|s| s.tokens as u64)
+            .sum();
         total as u64 - scaled
     } else {
         total as u64 - sum
     };
-    list.push(source("other".into(), SourceKind::Other, "system & other".into(), other as u32, true, false, vec![]));
+    list.push(source(
+        "other".into(),
+        SourceKind::Other,
+        "system & other".into(),
+        other as u32,
+        true,
+        false,
+        vec![],
+    ));
 }
 
 fn estimate_tokens_n(chars: usize) -> u32 {
     chars.div_ceil(4) as u32
 }
 
-fn source(id: String, kind: SourceKind, name: String, tokens: u32, enabled: bool, toggleable: bool, flags: Vec<Flag>) -> Source {
-    Source { id, kind, name, tokens, approx: true, enabled, toggleable, flags }
+fn source(
+    id: String,
+    kind: SourceKind,
+    name: String,
+    tokens: u32,
+    enabled: bool,
+    toggleable: bool,
+    flags: Vec<Flag>,
+) -> Source {
+    Source {
+        id,
+        kind,
+        name,
+        tokens,
+        approx: true,
+        enabled,
+        toggleable,
+        flags,
+    }
 }
 
 fn skill_source(id: String, name: String, chars: usize, on: bool, unused: bool) -> Source {
-    let flags = if unused { vec![Flag::Unused { days: UNUSED_DAYS }] } else { vec![] };
-    source(id, SourceKind::Skill, name, if on { estimate_tokens_n(chars) } else { 0 }, on, true, flags)
+    let flags = if unused {
+        vec![Flag::Unused { days: UNUSED_DAYS }]
+    } else {
+        vec![]
+    };
+    source(
+        id,
+        SourceKind::Skill,
+        name,
+        if on { estimate_tokens_n(chars) } else { 0 },
+        on,
+        true,
+        flags,
+    )
 }
 
 fn overlap(a: &Plugin, b: &Plugin) -> bool {
@@ -228,9 +380,15 @@ pub(crate) struct Plugin {
     pub mcp: Vec<Value>,
 }
 
-pub(crate) fn installed_plugins(cfg: &Path, enabled: &serde_json::Map<String, Value>) -> Vec<Plugin> {
+pub(crate) fn installed_plugins(
+    cfg: &Path,
+    enabled: &serde_json::Map<String, Value>,
+) -> Vec<Plugin> {
     let installed = read_json(&cfg.join("plugins/installed_plugins.json"));
-    let mut keys: Vec<String> = installed["plugins"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let mut keys: Vec<String> = installed["plugins"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     for k in enabled.keys() {
         if !keys.contains(k) {
             keys.push(k.clone());
@@ -251,7 +409,10 @@ pub(crate) fn installed_plugins(cfg: &Path, enabled: &serde_json::Map<String, Va
                 .into_iter()
                 .flatten()
                 .filter(|(_, v)| v.is_object())
-                .filter_map(|(_, v)| serde_json::from_str(&v.to_string().replace("${CLAUDE_PLUGIN_ROOT}", &root_str)).ok())
+                .filter_map(|(_, v)| {
+                    serde_json::from_str(&v.to_string().replace("${CLAUDE_PLUGIN_ROOT}", &root_str))
+                        .ok()
+                })
                 .collect();
             Some(Plugin {
                 enabled: enabled.get(&key).and_then(|v| v.as_bool()).unwrap_or(false),
@@ -285,14 +446,25 @@ fn user_skills(cfg: &Path) -> Vec<SkillInfo> {
 /// Skills (`<name>/SKILL.md`) under `dir`, searching `depth` levels down.
 fn skills_in(dir: &Path, depth: usize) -> Vec<SkillInfo> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else { return out };
-    let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
     paths.sort();
     for p in paths {
         let md = p.join("SKILL.md");
         if let Ok(text) = fs::read_to_string(&md) {
             let (name, description) = frontmatter(&text);
-            let name = name.unwrap_or_else(|| p.file_name().unwrap_or_default().to_string_lossy().to_string());
+            let name = name.unwrap_or_else(|| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string()
+            });
             let chars = name.chars().count() + description.chars().count();
             out.push(SkillInfo { name, chars });
         } else if depth > 1 {
@@ -319,7 +491,12 @@ fn frontmatter(text: &str) -> (Option<String>, String) {
             name = Some(v.trim().trim_matches(['"', '\'']).to_string());
             in_description = false;
         } else if let Some(v) = line.strip_prefix("description:") {
-            description = v.trim().trim_start_matches(['>', '|']).trim().trim_matches(['"', '\'']).to_string();
+            description = v
+                .trim()
+                .trim_start_matches(['>', '|'])
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_string();
             in_description = true;
         } else if in_description && line.starts_with([' ', '\t']) {
             description.push(' ');
@@ -346,20 +523,37 @@ pub(crate) fn settings_hook_groups(settings: &Value) -> Vec<(String, HookGroup)>
             let mut sorted: Vec<&String> = commands.iter().collect();
             sorted.sort();
             let first = sorted.first().map(|c| c.as_str()).unwrap_or("");
-            let short = Path::new(first.split_whitespace().next().unwrap_or("")).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            out.push((format!("hook:{event}:{i}"), HookGroup { commands, label: format!("{event} · {short}") }));
+            let short = Path::new(first.split_whitespace().next().unwrap_or(""))
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            out.push((
+                format!("hook:{event}:{i}"),
+                HookGroup {
+                    commands,
+                    label: format!("{event} · {short}"),
+                },
+            ));
         }
     }
     out
 }
 
 fn store_peek_label(store: &Store, key: &str) -> Option<String> {
-    store.stash_peek(key).and_then(|v| v["label"].as_str().map(String::from))
+    store
+        .stash_peek(key)
+        .and_then(|v| v["label"].as_str().map(String::from))
 }
 
 /// `(scope, servers)` for the global `mcpServers` and each project's.
 pub(crate) fn mcp_scopes(user_json: &Value) -> Vec<(String, Vec<(String, Value)>)> {
-    let pairs = |v: &Value| -> Vec<(String, Value)> { v.as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.clone())).collect() };
+    let pairs = |v: &Value| -> Vec<(String, Value)> {
+        v.as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    };
     let mut out = vec![("global".to_string(), pairs(&user_json["mcpServers"]))];
     for (path, project) in user_json["projects"].as_object().into_iter().flatten() {
         let servers = pairs(&project["mcpServers"]);
@@ -374,7 +568,9 @@ fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>) ->
     if depth > 5 || !seen.insert(path.to_path_buf()) {
         return 0;
     }
-    let Ok(text) = fs::read_to_string(path) else { return 0 };
+    let Ok(text) = fs::read_to_string(path) else {
+        return 0;
+    };
     let base = path.parent().unwrap_or(Path::new("."));
     let mut total = text.chars().count();
     for word in text.split_whitespace().filter_map(|w| w.strip_prefix('@')) {
@@ -382,7 +578,10 @@ fn instructions_chars(path: &Path, depth: usize, seen: &mut HashSet<PathBuf>) ->
             continue;
         }
         let target = match word.strip_prefix("~/") {
-            Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+            Some(rest) => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(rest),
             None => base.join(word),
         };
         if target.is_file() {
@@ -408,7 +607,10 @@ fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
         .take(RECENT_SESSIONS)
         .filter_map(|(_, p)| {
             let open = || fs::File::open(&p).ok().map(BufReader::new);
-            Some(RecentSession { outputs: measure::hook_outputs(open()?), commands: measure::hook_commands(open()?) })
+            Some(RecentSession {
+                outputs: measure::hook_outputs(open()?),
+                commands: measure::hook_commands(open()?),
+            })
         })
         .collect()
 }
@@ -418,25 +620,47 @@ fn recent_sessions(cfg: &Path) -> Vec<RecentSession> {
 fn used_names(cfg: &Path, store: &Store) -> HashSet<String> {
     let cutoff = SystemTime::now() - Duration::from_secs(UNUSED_DAYS as u64 * 86400);
     let cache_key = format!("usage-index:{}", cfg.display());
-    let old: BTreeMap<String, Value> = store.cache_get(&cache_key).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    let old: BTreeMap<String, Value> = store
+        .cache_get(&cache_key)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
     let mut index = BTreeMap::new();
     let mut used = HashSet::new();
     for path in measure::transcripts(cfg) {
-        let Ok(meta) = fs::metadata(&path) else { continue };
-        let Ok(modified) = meta.modified() else { continue };
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
         if modified < cutoff {
             continue;
         }
-        let stamp = format!("{}:{}", meta.len(), modified.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
+        let stamp = format!(
+            "{}:{}",
+            meta.len(),
+            modified
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
         let key = path.display().to_string();
         let names: Vec<String> = match old.get(&key) {
-            Some(v) if v["stamp"] == stamp.as_str() => serde_json::from_value(v["names"].clone()).unwrap_or_default(),
-            _ => fs::File::open(&path).map(|f| names_in(BufReader::new(f))).unwrap_or_default(),
+            Some(v) if v["stamp"] == stamp.as_str() => {
+                serde_json::from_value(v["names"].clone()).unwrap_or_default()
+            }
+            _ => fs::File::open(&path)
+                .map(|f| names_in(BufReader::new(f)))
+                .unwrap_or_default(),
         };
         used.extend(names.iter().cloned());
         index.insert(key, serde_json::json!({"stamp": stamp, "names": names}));
     }
-    let _ = store.cache_put(&cache_key, serde_json::to_value(index).unwrap_or_default(), Duration::from_secs((UNUSED_DAYS as u64 + 1) * 86400));
+    let _ = store.cache_put(
+        &cache_key,
+        serde_json::to_value(index).unwrap_or_default(),
+        Duration::from_secs((UNUSED_DAYS as u64 + 1) * 86400),
+    );
     used
 }
 
@@ -444,7 +668,9 @@ fn names_in(lines: impl BufRead) -> Vec<String> {
     let mut out = HashSet::new();
     for line in lines.lines().map_while(|l| l.ok()) {
         if line.contains("\"tool_use\"") {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
             for item in v["message"]["content"].as_array().into_iter().flatten() {
                 if item["type"] != "tool_use" {
                     continue;
@@ -484,11 +710,21 @@ pub(crate) mod fixture {
 
     fn skill(dir: &Path, name: &str, description: &str) {
         fs::create_dir_all(dir.join(name)).unwrap();
-        fs::write(dir.join(name).join("SKILL.md"), format!("---\nname: {name}\ndescription: {description}\n---\n\nBody that is not loaded.\n")).unwrap();
+        fs::write(
+            dir.join(name).join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: {description}\n---\n\nBody that is not loaded.\n"
+            ),
+        )
+        .unwrap();
     }
 
     pub fn fixture_path(name: &str) -> String {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name).display().to_string()
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+            .display()
+            .to_string()
     }
 
     /// A custom-dir installation with three plugins (two overlapping, one of
@@ -504,7 +740,11 @@ pub(crate) mod fixture {
             skill(&cache.join("m2/ccg/2.0/skills"), s, &long);
         }
         skill(&cache.join("m2/ccg/2.0/skills"), "extra", "extra skill");
-        skill(&cache.join("m/tiny/0.1/skills"), "tiny-skill", "rarely used");
+        skill(
+            &cache.join("m/tiny/0.1/skills"),
+            "tiny-skill",
+            "rarely used",
+        );
         fs::create_dir_all(cache.join("m2/ccg/2.0/hooks")).unwrap();
         fs::write(
             cache.join("m2/ccg/2.0/hooks/hooks.json"),
@@ -541,11 +781,18 @@ pub(crate) mod fixture {
             .unwrap(),
         )
         .unwrap();
-        fs::write(cfg.join("CLAUDE.md"), format!("{}\n@extra.md\n", "x".repeat(400))).unwrap();
+        fs::write(
+            cfg.join("CLAUDE.md"),
+            format!("{}\n@extra.md\n", "x".repeat(400)),
+        )
+        .unwrap();
         fs::write(cfg.join("extra.md"), "y".repeat(400)).unwrap();
 
         let now = Utc::now().to_rfc3339();
-        let context = format!("Skills: brainstorming, writing-plans, tdd, extra. {}", "c".repeat(4000));
+        let context = format!(
+            "Skills: brainstorming, writing-plans, tdd, extra. {}",
+            "c".repeat(4000)
+        );
         let lines = [
             serde_json::json!({"type": "attachment", "attachment": {"type": "hook_additional_context", "hookEvent": "SessionStart", "hookName": "SessionStart", "content": context}}),
             serde_json::json!({"type": "attachment", "attachment": {"type": "hook_success", "hookEvent": "SessionStart", "hookName": "SessionStart:startup", "command": "ccg-start", "content": ""}}),
@@ -553,12 +800,28 @@ pub(crate) mod fixture {
             serde_json::json!({"type": "assistant", "isSidechain": false, "sessionId": "s1", "timestamp": now, "message": {"usage": {"input_tokens": 100000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}, "content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "mine"}}]}}),
         ];
         fs::create_dir_all(cfg.join("projects/-work-app")).unwrap();
-        fs::write(cfg.join("projects/-work-app/s1.jsonl"), lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+        fs::write(
+            cfg.join("projects/-work-app/s1.jsonl"),
+            lines
+                .iter()
+                .map(|l| l.to_string() + "\n")
+                .collect::<String>(),
+        )
+        .unwrap();
 
         let label = "~/.claude-x".to_string();
-        let inst = Installation { agent: crate::model::AgentKind::Claude, id: format!("claude:{label}"), config_dir: cfg, label };
+        let inst = Installation {
+            agent: crate::model::AgentKind::Claude,
+            id: format!("claude:{label}"),
+            config_dir: cfg,
+            label,
+        };
         let store = Store::open(home.path().join("gc-data")).unwrap();
-        Fixture { _home: home, inst, store }
+        Fixture {
+            _home: home,
+            inst,
+            store,
+        }
     }
 }
 
@@ -568,21 +831,40 @@ mod tests {
     use super::*;
 
     fn by_id<'a>(list: &'a [Source], id: &str) -> &'a Source {
-        list.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id} in {:?}", list.iter().map(|s| &s.id).collect::<Vec<_>>()))
+        list.iter().find(|s| s.id == id).unwrap_or_else(|| {
+            panic!(
+                "no {id} in {:?}",
+                list.iter().map(|s| &s.id).collect::<Vec<_>>()
+            )
+        })
     }
 
     #[test]
     fn lists_plugins_skills_mcp_hooks_sorted_by_tokens_desc() {
         let f = build();
         let list = sources(&f.inst, &f.store);
-        for kind in [SourceKind::Plugin, SourceKind::Skill, SourceKind::McpServer, SourceKind::Hook, SourceKind::Instructions, SourceKind::Other] {
+        for kind in [
+            SourceKind::Plugin,
+            SourceKind::Skill,
+            SourceKind::McpServer,
+            SourceKind::Hook,
+            SourceKind::Instructions,
+            SourceKind::Other,
+        ] {
             assert!(list.iter().any(|s| s.kind == kind), "missing {kind:?}");
         }
-        assert!(list.windows(2).all(|w| w[0].tokens >= w[1].tokens), "not sorted");
+        assert!(
+            list.windows(2).all(|w| w[0].tokens >= w[1].tokens),
+            "not sorted"
+        );
         assert!(list.iter().all(|s| s.approx));
         let claude_md = by_id(&list, "instructions:CLAUDE.md");
         assert!(!claude_md.toggleable);
-        assert!(claude_md.tokens >= 200, "import not followed: {}", claude_md.tokens);
+        assert!(
+            claude_md.tokens >= 200,
+            "import not followed: {}",
+            claude_md.tokens
+        );
         assert!(by_id(&list, "hook:SessionStart:0").tokens >= 200);
         assert!(by_id(&list, "skill:mine").enabled);
     }
@@ -592,7 +874,9 @@ mod tests {
         let f = build();
         let list = sources(&f.inst, &f.store);
         assert!(by_id(&list, "plugin:sp@m").flags.contains(&Flag::Duplicate));
-        assert!(!by_id(&list, "plugin:tiny@m").flags.contains(&Flag::Duplicate));
+        assert!(!by_id(&list, "plugin:tiny@m")
+            .flags
+            .contains(&Flag::Duplicate));
     }
 
     #[test]
@@ -602,16 +886,26 @@ mod tests {
         let ccg = by_id(&list, "plugin:ccg@m2");
         assert!(!ccg.enabled);
         assert!(ccg.flags.contains(&Flag::LoadedWhileDisabled));
-        assert!(ccg.tokens > 500, "hook context not attributed: {}", ccg.tokens);
-        assert!(!by_id(&list, "plugin:sp@m").flags.contains(&Flag::LoadedWhileDisabled));
+        assert!(
+            ccg.tokens > 500,
+            "hook context not attributed: {}",
+            ccg.tokens
+        );
+        assert!(!by_id(&list, "plugin:sp@m")
+            .flags
+            .contains(&Flag::LoadedWhileDisabled));
     }
 
     #[test]
     fn flags_not_connecting_mcp() {
         let f = build();
         let list = sources(&f.inst, &f.store);
-        assert!(by_id(&list, "mcp:global:dead").flags.contains(&Flag::NotConnecting));
-        assert!(by_id(&list, "mcp:global:remote").flags.contains(&Flag::Remote));
+        assert!(by_id(&list, "mcp:global:dead")
+            .flags
+            .contains(&Flag::NotConnecting));
+        assert!(by_id(&list, "mcp:global:remote")
+            .flags
+            .contains(&Flag::Remote));
         assert!(by_id(&list, "mcp:global:fake").tokens > 10);
     }
 
@@ -627,8 +921,13 @@ mod tests {
     fn flags_unused_skills() {
         let f = build();
         let list = sources(&f.inst, &f.store);
-        assert!(by_id(&list, "skill:tiny:tiny-skill").flags.contains(&Flag::Unused { days: UNUSED_DAYS }));
-        assert!(!by_id(&list, "skill:mine").flags.iter().any(|fl| matches!(fl, Flag::Unused { .. })));
+        assert!(by_id(&list, "skill:tiny:tiny-skill")
+            .flags
+            .contains(&Flag::Unused { days: UNUSED_DAYS }));
+        assert!(!by_id(&list, "skill:mine")
+            .flags
+            .iter()
+            .any(|fl| matches!(fl, Flag::Unused { .. })));
     }
 
     #[test]
@@ -637,8 +936,16 @@ mod tests {
         let list = sources(&f.inst, &f.store);
         let other = by_id(&list, "other");
         assert!(!other.toggleable);
-        let loaded: u32 = list.iter().filter(|s| s.id != "other" && s.enabled).map(|s| s.tokens).sum();
-        let loaded_while_disabled: u32 = list.iter().filter(|s| !s.enabled && s.flags.contains(&Flag::LoadedWhileDisabled)).map(|s| s.tokens).sum();
+        let loaded: u32 = list
+            .iter()
+            .filter(|s| s.id != "other" && s.enabled)
+            .map(|s| s.tokens)
+            .sum();
+        let loaded_while_disabled: u32 = list
+            .iter()
+            .filter(|s| !s.enabled && s.flags.contains(&Flag::LoadedWhileDisabled))
+            .map(|s| s.tokens)
+            .sum();
         assert_eq!(other.tokens + loaded + loaded_while_disabled, 100000);
     }
 }

@@ -13,9 +13,18 @@ use crate::model::{GarbageItem, GarbageKind, Installation};
 use crate::store::{JournalEntry, Store};
 
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").output()?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
     if !out.status.success() {
-        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
@@ -34,16 +43,28 @@ pub fn repos_from_installs(installs: &[Installation]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for inst in installs {
         let user_json = read_json(&claude_json(&inst.config_dir));
-        for project in user_json["projects"].as_object().into_iter().flatten().map(|(k, _)| PathBuf::from(k)) {
+        for project in user_json["projects"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, _)| PathBuf::from(k))
+        {
             if !project.is_dir() {
                 continue;
             }
-            let Ok(common) = git(&project, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { continue };
+            let Ok(common) = git(
+                &project,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            ) else {
+                continue;
+            };
             let common = PathBuf::from(common);
             if common.file_name().is_none_or(|n| n != ".git") {
                 continue;
             }
-            let Some(main) = common.parent().and_then(|m| std::fs::canonicalize(m).ok()) else { continue };
+            let Some(main) = common.parent().and_then(|m| std::fs::canonicalize(m).ok()) else {
+                continue;
+            };
             if seen.insert(main.clone()) {
                 out.push(main);
             }
@@ -54,7 +75,9 @@ pub fn repos_from_installs(installs: &[Installation]) -> Vec<PathBuf> {
 }
 
 pub fn list(repo: &Path) -> Vec<Worktree> {
-    let Ok(text) = git(repo, &["worktree", "list", "--porcelain"]) else { return vec![] };
+    let Ok(text) = git(repo, &["worktree", "list", "--porcelain"]) else {
+        return vec![];
+    };
     text.split("\n\n")
         .filter_map(|block| {
             let path = block.lines().find_map(|l| l.strip_prefix("worktree "))?;
@@ -86,8 +109,13 @@ pub fn worktree_garbage(repo: &Path) -> Vec<GarbageItem> {
             auto: true,
         });
     }
-    let Some(default) = default_ref(repo) else { return out };
-    for w in worktrees.iter().filter(|w| !w.main && !w.prunable && !w.locked) {
+    let Some(default) = default_ref(repo) else {
+        return out;
+    };
+    for w in worktrees
+        .iter()
+        .filter(|w| !w.main && !w.prunable && !w.locked)
+    {
         if is_disposable(&w.path, &default) {
             out.push(GarbageItem {
                 kind: GarbageKind::Worktree,
@@ -106,12 +134,19 @@ fn default_ref(repo: &Path) -> Option<String> {
     if let Ok(r) = git(repo, &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]) {
         return Some(r);
     }
-    ["refs/heads/main", "refs/heads/master"].into_iter().find(|r| git(repo, &["rev-parse", "--verify", "-q", r]).is_ok()).map(String::from)
+    ["refs/heads/main", "refs/heads/master"]
+        .into_iter()
+        .find(|r| git(repo, &["rev-parse", "--verify", "-q", r]).is_ok())
+        .map(String::from)
 }
 
 /// Clean (no changes, no untracked files) and fully contained in `default`.
 fn is_disposable(worktree: &Path, default: &str) -> bool {
-    let clean = git(worktree, &["status", "--porcelain", "--untracked-files=all"]).is_ok_and(|s| s.is_empty());
+    let clean = git(
+        worktree,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .is_ok_and(|s| s.is_empty());
     clean
         && Command::new("git")
             .arg("-C")
@@ -128,7 +163,11 @@ pub fn protected_paths(repos: &[PathBuf]) -> Vec<PathBuf> {
     for repo in repos {
         let default = default_ref(repo);
         for w in list(repo).into_iter().filter(|w| !w.main && !w.prunable) {
-            if w.locked || default.as_deref().is_none_or(|d| !is_disposable(&w.path, d)) {
+            if w.locked
+                || default
+                    .as_deref()
+                    .is_none_or(|d| !is_disposable(&w.path, d))
+            {
                 out.push(w.path);
             }
         }
@@ -140,7 +179,10 @@ pub fn protected_paths(repos: &[PathBuf]) -> Vec<PathBuf> {
 pub fn prune_worktrees_under(path: &Path, repos: &[PathBuf]) -> Result<()> {
     let base = canonical_lenient(path);
     for repo in repos {
-        if list(repo).iter().any(|w| !w.main && w.path.starts_with(&base)) {
+        if list(repo)
+            .iter()
+            .any(|w| !w.main && w.path.starts_with(&base))
+        {
             git(repo, &["worktree", "prune"])?;
         }
     }
@@ -166,7 +208,11 @@ fn canonical_lenient(path: &Path) -> PathBuf {
     }
 }
 
-pub fn apply(item: &GarbageItem, store: &Store, trasher: &dyn crate::cleanup::Trasher) -> Result<u64> {
+pub fn apply(
+    item: &GarbageItem,
+    store: &Store,
+    trasher: &dyn crate::cleanup::Trasher,
+) -> Result<u64> {
     let path = Path::new(&item.id);
     let bytes = match item.kind {
         GarbageKind::WorktreePrune => {
@@ -175,8 +221,14 @@ pub fn apply(item: &GarbageItem, store: &Store, trasher: &dyn crate::cleanup::Tr
         }
         GarbageKind::Worktree => {
             // Re-check right before acting: work may have appeared since the scan.
-            let common = PathBuf::from(git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
-            let repo = common.parent().context("worktree without a repository")?.to_path_buf();
+            let common = PathBuf::from(git(
+                path,
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?);
+            let repo = common
+                .parent()
+                .context("worktree without a repository")?
+                .to_path_buf();
             let default = default_ref(&repo).context("no default branch")?;
             if !is_disposable(path, &default) {
                 bail!("{} has work that is not in {default}; kept", path.display());
@@ -190,7 +242,12 @@ pub fn apply(item: &GarbageItem, store: &Store, trasher: &dyn crate::cleanup::Tr
         }
         other => bail!("{other:?} is not a worktree item"),
     };
-    store.journal(&JournalEntry { at: Utc::now(), action: "worktree".into(), target: item.id.clone(), bytes })?;
+    store.journal(&JournalEntry {
+        at: Utc::now(),
+        action: "worktree".into(),
+        target: item.id.clone(),
+        bytes,
+    })?;
     Ok(bytes)
 }
 
@@ -204,7 +261,10 @@ mod tests {
     impl crate::cleanup::Trasher for MoveTrash {
         fn trash(&self, path: &Path) -> Result<()> {
             fs::create_dir_all(&self.0)?;
-            fs::rename(path, self.0.join(format!("{}", fs::read_dir(&self.0)?.count())))?;
+            fs::rename(
+                path,
+                self.0.join(format!("{}", fs::read_dir(&self.0)?.count())),
+            )?;
             Ok(())
         }
     }
@@ -213,11 +273,22 @@ mod tests {
         let ok = Command::new("git")
             .arg("-C")
             .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"])
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "init.defaultBranch=main",
+            ])
             .args(args)
             .output()
             .unwrap();
-        assert!(ok.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ok.stderr));
+        assert!(
+            ok.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
     }
 
     /// A repo on main with one commit and a worktree on branch `wt` at `<tmp>/wt`.
@@ -230,12 +301,19 @@ mod tests {
         run(&repo, &["add", "."]);
         run(&repo, &["commit", "-qm", "a"]);
         let wt = d.path().join("wt");
-        run(&repo, &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()]);
+        run(
+            &repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        );
         (d, repo, wt)
     }
 
     fn ids(items: &[GarbageItem], kind: GarbageKind) -> Vec<String> {
-        items.iter().filter(|i| i.kind == kind).map(|i| i.id.clone()).collect()
+        items
+            .iter()
+            .filter(|i| i.kind == kind)
+            .map(|i| i.id.clone())
+            .collect()
     }
 
     fn canon(p: &Path) -> String {
@@ -255,7 +333,13 @@ mod tests {
         let (_d, repo, wt) = repo();
         fs::write(wt.join("new.txt"), "work").unwrap();
         assert!(ids(&worktree_garbage(&repo), GarbageKind::Worktree).is_empty());
-        assert_eq!(protected_paths(&[repo]).iter().map(|p| p.display().to_string()).collect::<Vec<_>>(), [canon(&wt)]);
+        assert_eq!(
+            protected_paths(&[repo])
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>(),
+            [canon(&wt)]
+        );
     }
 
     #[test]
@@ -289,7 +373,10 @@ mod tests {
     fn apply_removes_worktree_without_force() {
         let (d, repo, wt) = repo();
         let store = Store::open(d.path().join("gc")).unwrap();
-        let item = worktree_garbage(&repo).into_iter().find(|i| i.kind == GarbageKind::Worktree).unwrap();
+        let item = worktree_garbage(&repo)
+            .into_iter()
+            .find(|i| i.kind == GarbageKind::Worktree)
+            .unwrap();
         // Work appears between scan and apply: git refuses, nothing is lost.
         fs::write(wt.join("late.txt"), "late").unwrap();
         let trash = MoveTrash(d.path().join(".trash"));
@@ -319,8 +406,16 @@ mod tests {
             serde_json::json!({"projects": {repo.display().to_string(): {}, wt.display().to_string(): {}, "/nonexistent/x": {}}}).to_string(),
         )
         .unwrap();
-        let inst = Installation { agent: crate::model::AgentKind::Claude, id: "claude:cfg".into(), config_dir: cfg, label: "cfg".into() };
-        let repos: Vec<String> = repos_from_installs(&[inst]).iter().map(|p| p.display().to_string()).collect();
+        let inst = Installation {
+            agent: crate::model::AgentKind::Claude,
+            id: "claude:cfg".into(),
+            config_dir: cfg,
+            label: "cfg".into(),
+        };
+        let repos: Vec<String> = repos_from_installs(&[inst])
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
         assert_eq!(repos, [canon(&repo)]);
     }
 }

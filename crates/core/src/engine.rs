@@ -62,7 +62,9 @@ impl Engine {
         let env: HashMap<String, String> = std::env::vars().collect();
         let data = match env.get("AGENT_GC_DATA_DIR") {
             Some(d) => PathBuf::from(d),
-            None => dirs::data_dir().context("no data directory")?.join("agent-gc"),
+            None => dirs::data_dir()
+                .context("no data directory")?
+                .join("agent-gc"),
         };
         Ok(Engine {
             home,
@@ -75,7 +77,15 @@ impl Engine {
     }
 
     pub fn installs(&self) -> Vec<(usize, Installation)> {
-        self.agents.iter().enumerate().flat_map(|(i, a)| a.discover(&self.home, &self.env).into_iter().map(move |inst| (i, inst))).collect()
+        self.agents
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| {
+                a.discover(&self.home, &self.env)
+                    .into_iter()
+                    .map(move |inst| (i, inst))
+            })
+            .collect()
     }
 
     pub fn scan(&self) -> Report {
@@ -96,7 +106,11 @@ impl Engine {
                 }
             })
             .collect();
-        installs.sort_by(|a, b| b.headline.cmp(&a.headline).then(a.install.label.cmp(&b.install.label)));
+        installs.sort_by(|a, b| {
+            b.headline
+                .cmp(&a.headline)
+                .then(a.install.label.cmp(&b.install.label))
+        });
         Report {
             installs,
             garbage: self.garbage(),
@@ -143,7 +157,11 @@ impl Engine {
             out.extend(self.agents[i].garbage(&inst, &ctx));
         }
         out.extend(procs::orphans(&table, &registry, &mcp_commands(&installs)));
-        out.extend(procs::idle_sessions(&table, |p| last_write(&installs, p.cwd.as_deref()?), SystemTime::now()));
+        out.extend(procs::idle_sessions(
+            &table,
+            |p| last_write(&installs, p.cwd.as_deref()?),
+            SystemTime::now(),
+        ));
         for repo in &repos {
             out.extend(worktrees::worktree_garbage(repo));
         }
@@ -159,18 +177,24 @@ impl Engine {
         let repos = worktrees::repos_from_installs(&installs);
         for item in self.garbage().into_iter().filter(|g| g.auto) {
             let result = match item.kind {
-                GarbageKind::TmpDir => cleanup::apply(&item, &self.store, self.trasher.as_ref()).map(|b| {
-                    let _ = worktrees::prune_worktrees_under(Path::new(&item.id), &repos);
-                    summary.bytes += b;
-                }),
+                GarbageKind::TmpDir => cleanup::apply(&item, &self.store, self.trasher.as_ref())
+                    .map(|b| {
+                        let _ = worktrees::prune_worktrees_under(Path::new(&item.id), &repos);
+                        summary.bytes += b;
+                    }),
                 GarbageKind::PluginTemp | GarbageKind::PluginVersion | GarbageKind::Transcript => {
-                    cleanup::apply(&item, &self.store, self.trasher.as_ref()).map(|b| summary.bytes += b)
+                    cleanup::apply(&item, &self.store, self.trasher.as_ref())
+                        .map(|b| summary.bytes += b)
                 }
-                GarbageKind::Worktree | GarbageKind::WorktreePrune => worktrees::apply(&item, &self.store, self.trasher.as_ref()).map(|b| {
-                    summary.bytes += b;
-                    summary.worktrees += 1;
-                }),
-                GarbageKind::OrphanProcess => self.kill(&item.id, "kill").map(|_| summary.processes += 1),
+                GarbageKind::Worktree | GarbageKind::WorktreePrune => {
+                    worktrees::apply(&item, &self.store, self.trasher.as_ref()).map(|b| {
+                        summary.bytes += b;
+                        summary.worktrees += 1;
+                    })
+                }
+                GarbageKind::OrphanProcess => {
+                    self.kill(&item.id, "kill").map(|_| summary.processes += 1)
+                }
                 GarbageKind::IdleSession => continue,
             };
             if let Err(e) = result {
@@ -188,7 +212,11 @@ impl Engine {
     }
 
     pub fn set_enabled(&self, install_id: &str, source_id: &str, on: bool) -> Result<()> {
-        let (i, inst) = self.installs().into_iter().find(|(_, inst)| inst.id == install_id).with_context(|| format!("no installation {install_id}"))?;
+        let (i, inst) = self
+            .installs()
+            .into_iter()
+            .find(|(_, inst)| inst.id == install_id)
+            .with_context(|| format!("no installation {install_id}"))?;
         self.agents[i].set_enabled(&inst, &self.store, source_id, on)
     }
 
@@ -199,11 +227,21 @@ impl Engine {
     fn kill(&self, id: &str, action: &str) -> Result<()> {
         let (pid, start) = id.split_once(':').context("bad process id")?;
         procs::terminate(self.procs.as_ref(), pid.parse()?, start.parse()?)?;
-        self.store.journal(&JournalEntry { at: Utc::now(), action: action.into(), target: id.into(), bytes: 0 })
+        self.store.journal(&JournalEntry {
+            at: Utc::now(),
+            action: action.into(),
+            target: id.into(),
+            bytes: 0,
+        })
     }
 
     fn cleaned_today(&self) -> CleanedSummary {
-        let today = Local::now().date_naive().and_hms_opt(0, 0, 0).and_then(|t| Local.from_local_datetime(&t).single()).map(|t| t.with_timezone(&Utc)).unwrap_or_else(Utc::now);
+        let today = Local::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .and_then(|t| Local.from_local_datetime(&t).single())
+            .map(|t| t.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
         let mut s = CleanedSummary::default();
         for e in self.store.journal_since(today) {
             match e.action.as_str() {
@@ -228,8 +266,18 @@ fn mcp_commands(installs: &[Installation]) -> Vec<String> {
         .flat_map(|(_, servers)| servers)
         .filter_map(|(_, cfg)| {
             let cmd = cfg["command"].as_str()?;
-            let args: Vec<&str> = cfg["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
-            Some(std::iter::once(cmd).chain(args).collect::<Vec<_>>().join(" "))
+            let args: Vec<&str> = cfg["args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str())
+                .collect();
+            Some(
+                std::iter::once(cmd)
+                    .chain(args)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
         })
         .collect()
 }
@@ -238,7 +286,12 @@ fn mcp_commands(installs: &[Installation]) -> Vec<String> {
 /// Claude Code names project dirs after the path with every non-alphanumeric
 /// character replaced by '-'.
 fn last_write(installs: &[Installation], cwd: &Path) -> Option<SystemTime> {
-    let name: String = cwd.display().to_string().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let name: String = cwd
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     installs
         .iter()
         .filter_map(|i| fs::read_dir(i.config_dir.join("projects").join(&name)).ok())
@@ -272,7 +325,10 @@ mod tests {
     }
 
     fn engine(home: &Path) -> Engine {
-        let env = HashMap::from([("CLAUDE_CODE_TMPDIR".to_string(), home.join("tmp").display().to_string())]);
+        let env = HashMap::from([(
+            "CLAUDE_CODE_TMPDIR".to_string(),
+            home.join("tmp").display().to_string(),
+        )]);
         Engine {
             home: home.to_path_buf(),
             env,
@@ -342,7 +398,14 @@ mod tests {
             assert!(Command::new("git")
                 .arg("-C")
                 .arg(dir)
-                .args(["-c", "user.name=t", "-c", "user.email=t@e.com", "-c", "init.defaultBranch=main"])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e.com",
+                    "-c",
+                    "init.defaultBranch=main"
+                ])
                 .args(args)
                 .status()
                 .unwrap()
@@ -352,21 +415,41 @@ mod tests {
         git(&repo, &["commit", "-q", "--allow-empty", "-m", "a"]);
         let s = old_session(home, "s1");
         let wt = s.join("scratchpad/wt");
-        git(&repo, &["worktree", "add", "-q", "-b", "feature", wt.to_str().unwrap()]);
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feature",
+                wt.to_str().unwrap(),
+            ],
+        );
         fs::write(wt.join("work.txt"), "unsaved").unwrap();
         // Make the session look old again after the worktree was created.
         let t = SystemTime::now() - std::time::Duration::from_secs(5 * 86400);
-        for p in [wt.join("work.txt"), wt.join(".git"), wt.clone(), s.join("scratchpad"), s.clone()] {
+        for p in [
+            wt.join("work.txt"),
+            wt.join(".git"),
+            wt.clone(),
+            s.join("scratchpad"),
+            s.clone(),
+        ] {
             set_mtime(&p, t);
         }
         // Register the repo as a Claude project.
         let cj = f.inst.config_dir.join(".claude.json");
-        let mut v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cj).unwrap()).unwrap();
         v["projects"][repo.display().to_string()] = serde_json::json!({});
         fs::write(&cj, v.to_string()).unwrap();
 
         let e = engine(home);
         e.confirm_auto_clean().unwrap();
-        assert!(wt.join("work.txt").exists(), "unsaved work in a worktree was deleted");
+        assert!(
+            wt.join("work.txt").exists(),
+            "unsaved work in a worktree was deleted"
+        );
     }
 }

@@ -110,15 +110,23 @@ impl Store {
         self.stash().get(key).cloned()
     }
     pub fn stash_keys(&self, prefix: &str) -> Vec<String> {
-        self.stash().into_keys().filter(|k| k.starts_with(prefix)).collect()
+        self.stash()
+            .into_keys()
+            .filter(|k| k.starts_with(prefix))
+            .collect()
     }
     pub fn journal(&self, e: &JournalEntry) -> Result<()> {
-        let mut f = fs::OpenOptions::new().create(true).append(true).open(self.root.join("journal.jsonl"))?;
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join("journal.jsonl"))?;
         writeln!(f, "{}", serde_json::to_string(e)?)?;
         Ok(())
     }
     pub fn journal_since(&self, t: DateTime<Utc>) -> Vec<JournalEntry> {
-        let Ok(f) = fs::File::open(self.root.join("journal.jsonl")) else { return vec![] };
+        let Ok(f) = fs::File::open(self.root.join("journal.jsonl")) else {
+            return vec![];
+        };
         BufReader::new(f)
             .lines()
             .map_while(|l| l.ok())
@@ -134,7 +142,9 @@ impl Store {
     }
     pub fn cache_get(&self, key: &str) -> Option<Value> {
         let all: BTreeMap<String, CacheEntry> = self.read("cache.json");
-        all.get(key).filter(|e| e.expires > Utc::now()).map(|e| e.value.clone())
+        all.get(key)
+            .filter(|e| e.expires > Utc::now())
+            .map(|e| e.value.clone())
     }
     pub fn cache_put(&self, key: &str, value: Value, ttl: Duration) -> Result<()> {
         let mut all: BTreeMap<String, CacheEntry> = self.read("cache.json");
@@ -160,30 +170,57 @@ mod tests {
     #[test]
     fn stash_round_trip() {
         let (_d, s) = store();
-        s.stash_put("claude:~/.claude|mcp|global|meshy", json!({"command": "npx", "args": ["meshy"]})).unwrap();
-        assert_eq!(s.stash_keys("claude:~/.claude|mcp"), ["claude:~/.claude|mcp|global|meshy"]);
+        s.stash_put(
+            "claude:~/.claude|mcp|global|meshy",
+            json!({"command": "npx", "args": ["meshy"]}),
+        )
+        .unwrap();
+        assert_eq!(
+            s.stash_keys("claude:~/.claude|mcp"),
+            ["claude:~/.claude|mcp|global|meshy"]
+        );
         assert_eq!(
             s.stash_take("claude:~/.claude|mcp|global|meshy").unwrap(),
             Some(json!({"command": "npx", "args": ["meshy"]}))
         );
-        assert_eq!(s.stash_take("claude:~/.claude|mcp|global|meshy").unwrap(), None);
+        assert_eq!(
+            s.stash_take("claude:~/.claude|mcp|global|meshy").unwrap(),
+            None
+        );
     }
 
     #[test]
     fn journal_since_filters_by_time() {
         let (_d, s) = store();
-        let old = JournalEntry { at: Utc::now() - chrono::Duration::days(2), action: "trash".into(), target: "a".into(), bytes: 1 };
-        let new = JournalEntry { at: Utc::now(), action: "trash".into(), target: "b".into(), bytes: 2 };
+        let old = JournalEntry {
+            at: Utc::now() - chrono::Duration::days(2),
+            action: "trash".into(),
+            target: "a".into(),
+            bytes: 1,
+        };
+        let new = JournalEntry {
+            at: Utc::now(),
+            action: "trash".into(),
+            target: "b".into(),
+            bytes: 2,
+        };
         s.journal(&old).unwrap();
         s.journal(&new).unwrap();
-        assert_eq!(s.journal_since(Utc::now() - chrono::Duration::days(1)), vec![new]);
+        assert_eq!(
+            s.journal_since(Utc::now() - chrono::Duration::days(1)),
+            vec![new]
+        );
     }
 
     #[test]
     fn settings_default_auto_clean_is_false() {
         let (_d, s) = store();
         assert!(!s.settings().auto_clean_confirmed);
-        s.save_settings(&Settings { auto_clean_confirmed: true, ..Settings::default() }).unwrap();
+        s.save_settings(&Settings {
+            auto_clean_confirmed: true,
+            ..Settings::default()
+        })
+        .unwrap();
         assert!(s.settings().auto_clean_confirmed);
     }
 

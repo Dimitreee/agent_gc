@@ -19,11 +19,7 @@ pub enum EditError {
 }
 
 /// Apply `f` to the JSON in `path`. A missing file is treated as `{}`.
-pub fn edit_json(
-    path: &Path,
-    backups: &Path,
-    f: impl Fn(&mut Value) -> Result<()>,
-) -> Result<()> {
+pub fn edit_json(path: &Path, backups: &Path, f: impl Fn(&mut Value) -> Result<()>) -> Result<()> {
     for _ in 0..MAX_ATTEMPTS {
         let before = match fs::read(path) {
             Ok(b) => Some(b),
@@ -31,11 +27,15 @@ pub fn edit_json(
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let mut value: Value = match &before {
-            Some(b) => serde_json::from_slice(b).map_err(|_| EditError::Malformed(path.to_path_buf()))?,
+            Some(b) => {
+                serde_json::from_slice(b).map_err(|_| EditError::Malformed(path.to_path_buf()))?
+            }
             None => Value::Object(Default::default()),
         };
         f(&mut value)?;
-        let text = before.as_deref().map(|b| String::from_utf8_lossy(b).into_owned());
+        let text = before
+            .as_deref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
         let out = render(&value, text.as_deref())?;
 
         let now = fs::read(path).ok();
@@ -72,7 +72,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 /// keeping a trailing newline if it had one.
 fn render(value: &Value, original: Option<&str>) -> Result<String> {
     let pretty = original.is_none_or(|t| t.trim_end().contains('\n'));
-    let mut out = if pretty { serde_json::to_string_pretty(value)? } else { serde_json::to_string(value)? };
+    let mut out = if pretty {
+        serde_json::to_string_pretty(value)?
+    } else {
+        serde_json::to_string(value)?
+    };
     if original.map_or(pretty, |t| t.ends_with('\n')) {
         out.push('\n');
     }
@@ -81,7 +85,10 @@ fn render(value: &Value, original: Option<&str>) -> Result<String> {
 
 fn backup(path: &Path, backups: &Path, bytes: &[u8]) -> Result<PathBuf> {
     fs::create_dir_all(backups)?;
-    let name = path.file_name().context("config path has no file name")?.to_string_lossy();
+    let name = path
+        .file_name()
+        .context("config path has no file name")?
+        .to_string_lossy();
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
     let mut target = backups.join(format!("{name}.{stamp}.bak"));
     let mut n = 1;
@@ -108,7 +115,8 @@ mod tests {
 
     #[test]
     fn preserves_unknown_fields_and_order() {
-        let (_d, file, backups) = setup(r#"{"zeta":1,"alpha":{"x":[1,2]},"enabledPlugins":{"a":true}}"#);
+        let (_d, file, backups) =
+            setup(r#"{"zeta":1,"alpha":{"x":[1,2]},"enabledPlugins":{"a":true}}"#);
         edit_json(&file, &backups, |v| {
             v["enabledPlugins"]["a"] = Value::Bool(false);
             Ok(())
@@ -130,10 +138,20 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let entries: Vec<_> = fs::read_dir(&backups).unwrap().map(|e| e.unwrap().path()).collect();
+        let entries: Vec<_> = fs::read_dir(&backups)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
         assert_eq!(entries.len(), 1);
-        let name = entries[0].file_name().unwrap().to_string_lossy().to_string();
-        assert!(name.starts_with("settings.json.") && name.ends_with(".bak"), "{name}");
+        let name = entries[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            name.starts_with("settings.json.") && name.ends_with(".bak"),
+            "{name}"
+        );
         assert_eq!(fs::read_to_string(&entries[0]).unwrap(), original);
     }
 
@@ -181,7 +199,10 @@ mod tests {
             Ok(())
         })
         .unwrap_err();
-        assert!(matches!(err.downcast_ref::<EditError>(), Some(EditError::ConfigBusy(_))));
+        assert!(matches!(
+            err.downcast_ref::<EditError>(),
+            Some(EditError::ConfigBusy(_))
+        ));
         assert_eq!(calls.get(), 5);
         let out: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
         assert!(out.get("ours").is_none());

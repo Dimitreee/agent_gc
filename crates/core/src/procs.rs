@@ -35,7 +35,10 @@ impl ProcessTable for SystemProcesses {
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_cwd(UpdateKind::Always).with_memory(),
+            ProcessRefreshKind::nothing()
+                .with_cmd(UpdateKind::Always)
+                .with_cwd(UpdateKind::Always)
+                .with_memory(),
         );
         sys.processes()
             .values()
@@ -43,7 +46,12 @@ impl ProcessTable for SystemProcesses {
                 pid: p.pid().as_u32(),
                 ppid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
                 name: p.name().to_string_lossy().to_string(),
-                cmdline: p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" "),
+                cmdline: p
+                    .cmd()
+                    .iter()
+                    .map(|a| a.to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join(" "),
                 start_time: p.start_time(),
                 cwd: p.cwd().map(Path::to_path_buf),
                 rss: p.memory(),
@@ -55,18 +63,26 @@ impl ProcessTable for SystemProcesses {
 /// A coding agent process (Claude Code CLI).
 pub fn is_agent(p: &Proc) -> bool {
     let argv0 = p.cmdline.split_whitespace().next().unwrap_or("");
-    let base = Path::new(argv0).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let base = Path::new(argv0)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
     base == "claude" || p.name == "claude" || p.cmdline.contains("@anthropic-ai/claude-code")
 }
 
 /// Remember every descendant of a live agent; forget records whose process is gone.
 pub fn update_registry(t: &[Proc], reg: &mut ProcessRegistry) {
-    reg.children.retain(|pid, rec| t.iter().any(|p| p.pid == *pid && p.start_time == rec.start_time));
+    reg.children.retain(|pid, rec| {
+        t.iter()
+            .any(|p| p.pid == *pid && p.start_time == rec.start_time)
+    });
     for p in t.iter().filter(|p| !is_agent(p)) {
         if let Some(agent) = agent_ancestor(t, p) {
-            reg.children
-                .entry(p.pid)
-                .or_insert_with(|| ProcessRecord { cmdline: p.cmdline.clone(), start_time: p.start_time, parent_agent_pid: agent });
+            reg.children.entry(p.pid).or_insert_with(|| ProcessRecord {
+                cmdline: p.cmdline.clone(),
+                start_time: p.start_time,
+                parent_agent_pid: agent,
+            });
         }
     }
 }
@@ -102,7 +118,10 @@ pub fn orphans(t: &[Proc], reg: &ProcessRegistry, mcp_commands: &[String]) -> Ve
     t.iter()
         .filter(|p| !is_agent(p) && is_orphaned(t, p))
         .filter(|p| {
-            reg.children.get(&p.pid).is_some_and(|r| r.start_time == p.start_time) || mcp_commands.iter().any(|c| c.trim() == p.cmdline.trim())
+            reg.children
+                .get(&p.pid)
+                .is_some_and(|r| r.start_time == p.start_time)
+                || mcp_commands.iter().any(|c| c.trim() == p.cmdline.trim())
         })
         .map(|p| GarbageItem {
             kind: GarbageKind::OrphanProcess,
@@ -123,13 +142,21 @@ fn shorten(s: &str) -> String {
 }
 
 /// Agent sessions whose transcript has not been written for `IDLE_AFTER`.
-pub fn idle_sessions(t: &[Proc], last_write: impl Fn(&Proc) -> Option<SystemTime>, now: SystemTime) -> Vec<GarbageItem> {
+pub fn idle_sessions(
+    t: &[Proc],
+    last_write: impl Fn(&Proc) -> Option<SystemTime>,
+    now: SystemTime,
+) -> Vec<GarbageItem> {
     t.iter()
         .filter(|p| is_agent(p) && !p.cmdline.contains("--output-format"))
         .filter_map(|p| {
             let idle = now.duration_since(last_write(p)?).ok()?;
             (idle >= IDLE_AFTER).then(|| {
-                let place = p.cwd.as_ref().map(|c| c.display().to_string()).unwrap_or_else(|| "?".into());
+                let place = p
+                    .cwd
+                    .as_ref()
+                    .map(|c| c.display().to_string())
+                    .unwrap_or_else(|| "?".into());
                 GarbageItem {
                     kind: GarbageKind::IdleSession,
                     id: format!("{}:{}", p.pid, p.start_time),
@@ -166,18 +193,43 @@ mod tests {
     use super::*;
 
     fn p(pid: u32, ppid: u32, cmd: &str, start: u64) -> Proc {
-        let name = cmd.split_whitespace().next().map(|a| Path::new(a).file_name().unwrap().to_string_lossy().to_string()).unwrap_or_default();
-        Proc { pid, ppid, name, cmdline: cmd.into(), start_time: start, cwd: None, rss: 1000 }
+        let name = cmd
+            .split_whitespace()
+            .next()
+            .map(|a| {
+                Path::new(a)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        Proc {
+            pid,
+            ppid,
+            name,
+            cmdline: cmd.into(),
+            start_time: start,
+            cwd: None,
+            rss: 1000,
+        }
     }
 
     #[test]
     fn child_of_dead_agent_is_orphan() {
         let mut reg = ProcessRegistry::default();
-        let alive = [p(100, 50, "/opt/homebrew/bin/claude", 1), p(101, 100, "node /x/serena-mcp", 2), p(102, 101, "python serena", 3)];
+        let alive = [
+            p(100, 50, "/opt/homebrew/bin/claude", 1),
+            p(101, 100, "node /x/serena-mcp", 2),
+            p(102, 101, "python serena", 3),
+        ];
         update_registry(&alive, &mut reg);
         assert_eq!(reg.children.len(), 2);
         // The agent exits; its helpers are re-parented to launchd.
-        let after = [p(101, 1, "node /x/serena-mcp", 2), p(102, 101, "python serena", 3)];
+        let after = [
+            p(101, 1, "node /x/serena-mcp", 2),
+            p(102, 101, "python serena", 3),
+        ];
         update_registry(&after, &mut reg);
         let items = orphans(&after, &reg, &[]);
         assert_eq!(items.len(), 1);
@@ -189,20 +241,39 @@ mod tests {
     #[test]
     fn configured_mcp_command_orphan_is_found_without_registry() {
         let t = [p(200, 1, "npx -y @bitbonsai/mcpvault /vault", 9)];
-        let items = orphans(&t, &ProcessRegistry::default(), &["npx -y @bitbonsai/mcpvault /vault".to_string()]);
+        let items = orphans(
+            &t,
+            &ProcessRegistry::default(),
+            &["npx -y @bitbonsai/mcpvault /vault".to_string()],
+        );
         assert_eq!(items.len(), 1);
     }
 
     #[test]
     fn unrelated_orphan_is_ignored() {
-        let t = [p(300, 1, "node /Users/me/my-own-server.js", 5), p(301, 1, "python -m http.server", 6)];
-        assert!(orphans(&t, &ProcessRegistry::default(), &["npx -y something".to_string()]).is_empty());
+        let t = [
+            p(300, 1, "node /Users/me/my-own-server.js", 5),
+            p(301, 1, "python -m http.server", 6),
+        ];
+        assert!(orphans(
+            &t,
+            &ProcessRegistry::default(),
+            &["npx -y something".to_string()]
+        )
+        .is_empty());
     }
 
     #[test]
     fn pid_reuse_is_ignored() {
         let mut reg = ProcessRegistry::default();
-        reg.children.insert(400, ProcessRecord { cmdline: "node mcp".into(), start_time: 10, parent_agent_pid: 99 });
+        reg.children.insert(
+            400,
+            ProcessRecord {
+                cmdline: "node mcp".into(),
+                start_time: 10,
+                parent_agent_pid: 99,
+            },
+        );
         let t = [p(400, 1, "node mcp", 11)];
         assert!(orphans(&t, &reg, &[]).is_empty());
     }
@@ -210,8 +281,23 @@ mod tests {
     #[test]
     fn agent_process_is_never_orphan() {
         let mut reg = ProcessRegistry::default();
-        reg.children.insert(500, ProcessRecord { cmdline: "claude".into(), start_time: 1, parent_agent_pid: 99 });
-        let t = [p(500, 1, "claude", 1), p(501, 1, "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js", 1)];
+        reg.children.insert(
+            500,
+            ProcessRecord {
+                cmdline: "claude".into(),
+                start_time: 1,
+                parent_agent_pid: 99,
+            },
+        );
+        let t = [
+            p(500, 1, "claude", 1),
+            p(
+                501,
+                1,
+                "node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                1,
+            ),
+        ];
         assert!(is_agent(&t[0]) && is_agent(&t[1]));
         assert!(orphans(&t, &reg, &["claude".to_string()]).is_empty());
     }
@@ -226,7 +312,13 @@ mod tests {
         let t = [idle, busy, p(602, 10, "node other", 3)];
         let items = idle_sessions(
             &t,
-            |p| Some(if p.pid == 600 { now - Duration::from_secs(30 * 3600) } else { now - Duration::from_secs(60) }),
+            |p| {
+                Some(if p.pid == 600 {
+                    now - Duration::from_secs(30 * 3600)
+                } else {
+                    now - Duration::from_secs(60)
+                })
+            },
             now,
         );
         assert_eq!(items.len(), 1);
@@ -238,11 +330,21 @@ mod tests {
 
     #[test]
     fn terminate_refuses_pid_reuse() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         let pid = child.id();
-        let real = SystemProcesses.list().into_iter().find(|p| p.pid == pid).unwrap();
+        let real = SystemProcesses
+            .list()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .unwrap();
         assert!(terminate(&SystemProcesses, pid, real.start_time + 1000).is_err());
-        assert!(child.try_wait().unwrap().is_none(), "killed the wrong process");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "killed the wrong process"
+        );
         terminate(&SystemProcesses, pid, real.start_time).unwrap();
         assert!(child.wait().is_ok());
     }

@@ -11,6 +11,12 @@ pub trait Agent: Send + Sync {
     fn discover(&self, home: &Path, env: &HashMap<String, String>) -> Vec<Installation>;
     fn measured(&self, inst: &Installation) -> Vec<Measurement>;
     fn sources(&self, inst: &Installation, store: &Store) -> Vec<Source>;
-    fn set_enabled(&self, inst: &Installation, store: &Store, source_id: &str, on: bool) -> Result<()>;
+    fn set_enabled(
+        &self,
+        inst: &Installation,
+        store: &Store,
+        source_id: &str,
+        on: bool,
+    ) -> Result<()>;
     fn garbage(&self, inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem>;
 }

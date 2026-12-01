@@ -43,20 +43,46 @@ fn rescan(app: AppHandle, state: State<AppState>) -> Report {
 }
 
 #[tauri::command(async)]
-fn set_enabled(app: AppHandle, state: State<AppState>, install_id: String, source_id: String, on: bool) -> CmdResult<Report> {
-    state.engine.lock().unwrap().set_enabled(&install_id, &source_id, on).map_err(|e| format!("{e:#}"))?;
+fn set_enabled(
+    app: AppHandle,
+    state: State<AppState>,
+    install_id: String,
+    source_id: String,
+    on: bool,
+) -> CmdResult<Report> {
+    state
+        .engine
+        .lock()
+        .unwrap()
+        .set_enabled(&install_id, &source_id, on)
+        .map_err(|e| format!("{e:#}"))?;
     Ok(state.rescan(&app))
 }
 
 #[tauri::command(async)]
 fn confirm_auto_clean(app: AppHandle, state: State<AppState>) -> CmdResult<Report> {
-    state.engine.lock().unwrap().confirm_auto_clean().map_err(|e| format!("{e:#}"))?;
+    state
+        .engine
+        .lock()
+        .unwrap()
+        .confirm_auto_clean()
+        .map_err(|e| format!("{e:#}"))?;
     Ok(state.rescan(&app))
 }
 
 #[tauri::command(async)]
-fn terminate_session(app: AppHandle, state: State<AppState>, pid: u32, start_time: u64) -> CmdResult<Report> {
-    state.engine.lock().unwrap().terminate_session(pid, start_time).map_err(|e| format!("{e:#}"))?;
+fn terminate_session(
+    app: AppHandle,
+    state: State<AppState>,
+    pid: u32,
+    start_time: u64,
+) -> CmdResult<Report> {
+    state
+        .engine
+        .lock()
+        .unwrap()
+        .terminate_session(pid, start_time)
+        .map_err(|e| format!("{e:#}"))?;
     Ok(state.rescan(&app))
 }
 
@@ -104,7 +130,9 @@ fn extract_marked(output: &str) -> Option<String> {
 }
 
 fn toggle_window(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return };
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
     if window.is_visible().unwrap_or(false) {
         let _ = window.hide();
     } else {
@@ -121,9 +149,22 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_positioner::init())
-        .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
-        .manage(AppState { engine: Mutex::new(engine), report: Mutex::new(None) })
-        .invoke_handler(tauri::generate_handler![get_report, rescan, set_enabled, confirm_auto_clean, terminate_session, journal_today])
+        .plugin(tauri_plugin_autostart::init(
+            MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .manage(AppState {
+            engine: Mutex::new(engine),
+            report: Mutex::new(None),
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_report,
+            rescan,
+            set_enabled,
+            confirm_auto_clean,
+            terminate_session,
+            journal_today
+        ])
         .on_window_event(|window, event| {
             if let WindowEvent::Focused(false) = event {
                 let _ = window.hide();
@@ -148,13 +189,31 @@ pub fn run() {
 
             let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
             let rescan = MenuItem::with_id(app, "rescan", "Rescan", true, None::<&str>)?;
-            let login = CheckMenuItem::with_id(app, "login", "Launch at login", true, app.autolaunch().is_enabled().unwrap_or(false), None::<&str>)?;
+            let login = CheckMenuItem::with_id(
+                app,
+                "login",
+                "Launch at login",
+                true,
+                app.autolaunch().is_enabled().unwrap_or(false),
+                None::<&str>,
+            )?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &rescan, &login, &PredefinedMenuItem::separator(app)?, &quit])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open,
+                    &rescan,
+                    &login,
+                    &PredefinedMenuItem::separator(app)?,
+                    &quit,
+                ],
+            )?;
             let login_item = login.clone();
 
             TrayIconBuilder::with_id("main")
-                .icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray-template.png"))?)
+                .icon_templated(tauri::image::Image::from_bytes(include_bytes!(
+                    "../icons/tray-template.png"
+                ))?)
                 .tooltip("Agent GC")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
@@ -177,7 +236,12 @@ pub fn run() {
                 })
                 .on_tray_icon_event(|tray, event| {
                     tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
                         toggle_window(tray.app_handle());
                     }
                 })
@@ -212,7 +276,10 @@ mod tests {
     #[test]
     fn login_path_is_taken_between_markers() {
         let noisy = "zsh: some rc noise\n__AGENTGC__/opt/homebrew/bin:/usr/bin__END__";
-        assert_eq!(extract_marked(noisy).as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(
+            extract_marked(noisy).as_deref(),
+            Some("/opt/homebrew/bin:/usr/bin")
+        );
         assert_eq!(extract_marked("no markers"), None);
         assert_eq!(extract_marked("__AGENTGC____END__"), None);
     }

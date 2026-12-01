@@ -28,7 +28,9 @@ pub fn set_enabled(inst: &Installation, store: &Store, source_id: &str, on: bool
                 if let Some(map) = v.get_mut("skillOverrides").and_then(|o| o.as_object_mut()) {
                     map.remove(key);
                     if map.is_empty() {
-                        v.as_object_mut().context("settings.json is not an object")?.remove("skillOverrides");
+                        v.as_object_mut()
+                            .context("settings.json is not an object")?
+                            .remove("skillOverrides");
                     }
                 }
             } else {
@@ -70,8 +72,15 @@ fn ensure_object<'a>(v: &'a mut Value, key: &str) -> &'a mut Value {
 }
 
 /// The server map for a scope: global `mcpServers` or `projects[scope].mcpServers`.
-fn servers_mut<'a>(v: &'a mut Value, scope: &str) -> Option<&'a mut serde_json::Map<String, Value>> {
-    let servers = if scope == "global" { v.get_mut("mcpServers") } else { v.get_mut("projects")?.get_mut(scope)?.get_mut("mcpServers") };
+fn servers_mut<'a>(
+    v: &'a mut Value,
+    scope: &str,
+) -> Option<&'a mut serde_json::Map<String, Value>> {
+    let servers = if scope == "global" {
+        v.get_mut("mcpServers")
+    } else {
+        v.get_mut("projects")?.get_mut(scope)?.get_mut("mcpServers")
+    };
     servers?.as_object_mut()
 }
 
@@ -79,19 +88,30 @@ fn toggle_mcp(inst: &Installation, store: &Store, scope: &str, name: &str, on: b
     let path = claude_json(&inst.config_dir);
     let key = format!("{}|mcp|{scope}|{name}", inst.id);
     if on {
-        let stashed = store.stash_peek(&key).with_context(|| format!("{name} is not switched off by Agent GC"))?;
+        let stashed = store
+            .stash_peek(&key)
+            .with_context(|| format!("{name} is not switched off by Agent GC"))?;
         let index = stashed["index"].as_u64().unwrap_or(u64::MAX) as usize;
         edit_json(&path, &store.backups_dir(), |v| {
-            let map = servers_mut(v, scope).with_context(|| format!("no MCP server list for {scope}"))?;
-            map.shift_insert(index.min(map.len()), name.to_string(), stashed["value"].clone());
+            let map =
+                servers_mut(v, scope).with_context(|| format!("no MCP server list for {scope}"))?;
+            map.shift_insert(
+                index.min(map.len()),
+                name.to_string(),
+                stashed["value"].clone(),
+            );
             Ok(())
         })?;
         store.stash_take(&key)?;
     } else {
         let removed = RefCell::new(None);
         edit_json(&path, &store.backups_dir(), |v| {
-            let map = servers_mut(v, scope).with_context(|| format!("no MCP server list for {scope}"))?;
-            let index = map.keys().position(|k| k == name).with_context(|| format!("no MCP server {name}"))?;
+            let map =
+                servers_mut(v, scope).with_context(|| format!("no MCP server list for {scope}"))?;
+            let index = map
+                .keys()
+                .position(|k| k == name)
+                .with_context(|| format!("no MCP server {name}"))?;
             let value = map.shift_remove(name).unwrap_or_default();
             *removed.borrow_mut() = Some(json!({"value": value, "index": index}));
             Ok(())
@@ -116,7 +136,9 @@ fn disable_hook(inst: &Installation, store: &Store, event: &str, index: usize) -
         .with_context(|| format!("no hook {event}:{index}"))?;
     let removed = RefCell::new(None);
     edit_json(&path, &store.backups_dir(), |v| {
-        let groups = v["hooks"][event].as_array_mut().with_context(|| format!("no {event} hooks"))?;
+        let groups = v["hooks"][event]
+            .as_array_mut()
+            .with_context(|| format!("no {event} hooks"))?;
         if index >= groups.len() {
             bail!("no hook {event}:{index}");
         }
@@ -125,23 +147,34 @@ fn disable_hook(inst: &Installation, store: &Store, event: &str, index: usize) -
     })?;
     let value = removed.into_inner().context("nothing removed")?;
     let key = format!("{}|hook|{event}|{}", inst.id, hash_of(&value));
-    store.stash_put(&key, json!({"value": value, "index": index, "label": label}))
+    store.stash_put(
+        &key,
+        json!({"value": value, "index": index, "label": label}),
+    )
 }
 
 fn enable_hook(inst: &Installation, store: &Store, rest: &str) -> Result<()> {
     let (event, _) = rest.split_once('|').context("bad hook id")?;
     let key = format!("{}|hook|{rest}", inst.id);
-    let stashed = store.stash_peek(&key).context("hook is not switched off by Agent GC")?;
+    let stashed = store
+        .stash_peek(&key)
+        .context("hook is not switched off by Agent GC")?;
     let index = stashed["index"].as_u64().unwrap_or(u64::MAX) as usize;
-    edit_json(&inst.config_dir.join("settings.json"), &store.backups_dir(), |v| {
-        let hooks = ensure_object(v, "hooks");
-        if !hooks[event].is_array() {
-            hooks[event] = json!([]);
-        }
-        let groups = hooks[event].as_array_mut().context("hooks event is not a list")?;
-        groups.insert(index.min(groups.len()), stashed["value"].clone());
-        Ok(())
-    })?;
+    edit_json(
+        &inst.config_dir.join("settings.json"),
+        &store.backups_dir(),
+        |v| {
+            let hooks = ensure_object(v, "hooks");
+            if !hooks[event].is_array() {
+                hooks[event] = json!([]);
+            }
+            let groups = hooks[event]
+                .as_array_mut()
+                .context("hooks event is not a list")?;
+            groups.insert(index.min(groups.len()), stashed["value"].clone());
+            Ok(())
+        },
+    )?;
     store.stash_take(&key)?;
     Ok(())
 }
@@ -153,7 +186,10 @@ mod tests {
     use std::fs;
 
     fn find(f: &crate::claude::sources::fixture::Fixture, id: &str) -> crate::model::Source {
-        sources(&f.inst, &f.store).into_iter().find(|s| s.id == id).unwrap_or_else(|| panic!("no {id}"))
+        sources(&f.inst, &f.store)
+            .into_iter()
+            .find(|s| s.id == id)
+            .unwrap_or_else(|| panic!("no {id}"))
     }
 
     #[test]
@@ -204,7 +240,10 @@ mod tests {
         set_enabled(&f.inst, &f.store, "hook:SessionStart:0", false).unwrap();
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["hooks"]["SessionStart"], json!([]));
-        let off = sources(&f.inst, &f.store).into_iter().find(|s| s.id.starts_with("hook-off:SessionStart|")).unwrap();
+        let off = sources(&f.inst, &f.store)
+            .into_iter()
+            .find(|s| s.id.starts_with("hook-off:SessionStart|"))
+            .unwrap();
         assert_eq!(off.name, "SessionStart · status");
         set_enabled(&f.inst, &f.store, &off.id, true).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -215,7 +254,9 @@ mod tests {
         let f = build();
         set_enabled(&f.inst, &f.store, "plugin:tiny@m", false).unwrap();
         assert_eq!(fs::read_dir(f.store.backups_dir()).unwrap().count(), 1);
-        let j = f.store.journal_since(Utc::now() - chrono::Duration::minutes(1));
+        let j = f
+            .store
+            .journal_since(Utc::now() - chrono::Duration::minutes(1));
         assert_eq!(j.len(), 1);
         assert_eq!(j[0].action, "disable");
         assert_eq!(j[0].target, "claude:~/.claude-x plugin:tiny@m");

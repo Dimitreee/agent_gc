@@ -28,12 +28,21 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 return Ok(());
             }
             for inst in &report.installs {
-                let cost = inst.headline.map_or("no sessions in the last 7 days".to_string(), |t| format!("{} tokens at session start", tokens(t)));
+                let cost = inst
+                    .headline
+                    .map_or("no sessions in the last 7 days".to_string(), |t| {
+                        format!("{} tokens at session start", tokens(t))
+                    });
                 println!("{} — {cost}", inst.install.label);
                 for s in inst.sources.iter().take(10) {
                     let state = if s.enabled { "on " } else { "off" };
                     let flags: Vec<String> = s.flags.iter().map(|f| format!("{f:?}")).collect();
-                    println!("  [{state}] ≈{:>6}  {}  {}", tokens(s.tokens), s.name, flags.join(" "));
+                    println!(
+                        "  [{state}] ≈{:>6}  {}  {}",
+                        tokens(s.tokens),
+                        s.name,
+                        flags.join(" ")
+                    );
                 }
                 println!();
             }
@@ -42,7 +51,13 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
         Some("clean") => {
             if has("--dry-run") {
-                print_garbage(&engine.garbage().into_iter().filter(|g| g.auto).collect::<Vec<_>>());
+                print_garbage(
+                    &engine
+                        .garbage()
+                        .into_iter()
+                        .filter(|g| g.auto)
+                        .collect::<Vec<_>>(),
+                );
                 return Ok(());
             }
             let summary = if engine.store.settings().auto_clean_confirmed {
@@ -52,14 +67,21 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             } else {
                 anyhow::bail!("automatic cleaning is not confirmed yet; review `agent-gc clean --dry-run`, then run `agent-gc clean --yes`");
             };
-            println!("cleaned {}, {} processes, {} worktrees", bytes(summary.bytes), summary.processes, summary.worktrees);
+            println!(
+                "cleaned {}, {} processes, {} worktrees",
+                bytes(summary.bytes),
+                summary.processes,
+                summary.worktrees
+            );
             for e in &summary.errors {
                 eprintln!("  skipped: {e}");
             }
             Ok(())
         }
         Some("toggle") => {
-            let [_, install, source, state] = args.as_slice() else { anyhow::bail!(USAGE) };
+            let [_, install, source, state] = args.as_slice() else {
+                anyhow::bail!(USAGE)
+            };
             let on = match state.as_str() {
                 "on" => true,
                 "off" => false,
@@ -77,7 +99,12 @@ fn print_garbage(items: &[GarbageItem]) {
     let total: u64 = items.iter().map(|g| g.bytes).sum();
     println!("{} items to clean, {}", items.len(), bytes(total));
     for g in items {
-        println!("  {}{}  {}", if g.auto { "" } else { "(ask) " }, bytes(g.bytes), g.label);
+        println!(
+            "  {}{}  {}",
+            if g.auto { "" } else { "(ask) " },
+            bytes(g.bytes),
+            g.label
+        );
     }
 }
 

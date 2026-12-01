@@ -28,7 +28,13 @@ impl Agent for ClaudeAgent {
     fn sources(&self, inst: &Installation, store: &Store) -> Vec<Source> {
         sources::sources(inst, store)
     }
-    fn set_enabled(&self, inst: &Installation, store: &Store, source_id: &str, on: bool) -> Result<()> {
+    fn set_enabled(
+        &self,
+        inst: &Installation,
+        store: &Store,
+        source_id: &str,
+        on: bool,
+    ) -> Result<()> {
         toggle::set_enabled(inst, store, source_id, on)
     }
     fn garbage(&self, inst: &Installation, ctx: &GarbageCtx) -> Vec<GarbageItem> {

@@ -25,7 +25,9 @@ pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
         if !line.contains("\"assistant\"") {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         if v["type"] != "assistant" || v["isSidechain"] == true {
             continue;
         }
@@ -36,7 +38,9 @@ pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
         }
         let usage = &v["message"]["usage"];
         let field = |k: &str| usage[k].as_u64().unwrap_or(0);
-        let tokens = field("input_tokens") + field("cache_creation_input_tokens") + field("cache_read_input_tokens");
+        let tokens = field("input_tokens")
+            + field("cache_creation_input_tokens")
+            + field("cache_read_input_tokens");
         let at = v["timestamp"].as_str()?.parse::<DateTime<Utc>>().ok()?;
         let session = v["sessionId"].as_str()?.to_string();
         return Some((session, at, tokens.min(u32::MAX as u64) as u32));
@@ -58,7 +62,10 @@ pub fn hook_outputs(lines: impl BufRead) -> Vec<HookOutput> {
             if kind != "hook_additional_context" && kind != "hook_success" {
                 return None;
             }
-            let text = a["content"].as_str().filter(|t| !t.is_empty()).or_else(|| a["stdout"].as_str())?;
+            let text = a["content"]
+                .as_str()
+                .filter(|t| !t.is_empty())
+                .or_else(|| a["stdout"].as_str())?;
             if text.is_empty() {
                 return None;
             }
@@ -85,7 +92,12 @@ pub fn hook_commands(lines: impl BufRead) -> HashSet<String> {
 
 /// Median start cost over the 7 days before `now`.
 pub fn headline(ms: &[Measurement], now: DateTime<Utc>) -> Option<u32> {
-    median(ms.iter().filter(|m| m.at > now - Duration::days(7) && m.at <= now).map(|m| m.start_tokens).collect())
+    median(
+        ms.iter()
+            .filter(|m| m.at > now - Duration::days(7) && m.at <= now)
+            .map(|m| m.start_tokens)
+            .collect(),
+    )
 }
 
 /// Median start cost per week, oldest first; `None` for weeks without sessions.
@@ -95,7 +107,12 @@ pub fn weekly_trend(ms: &[Measurement], now: DateTime<Utc>, weeks: usize) -> Vec
         .map(|w| {
             let end = now - Duration::days(7 * w as i64);
             let start = end - Duration::days(7);
-            median(ms.iter().filter(|m| m.at > start && m.at <= end).map(|m| m.start_tokens).collect())
+            median(
+                ms.iter()
+                    .filter(|m| m.at > start && m.at <= end)
+                    .map(|m| m.start_tokens)
+                    .collect(),
+            )
         })
         .collect()
 }
@@ -103,9 +120,13 @@ pub fn weekly_trend(ms: &[Measurement], now: DateTime<Utc>, weeks: usize) -> Vec
 /// Every top-level session transcript under `<config>/projects`.
 pub fn transcripts(config_dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else { return out };
+    let Ok(projects) = fs::read_dir(config_dir.join("projects")) else {
+        return out;
+    };
     for project in projects.filter_map(|e| e.ok()) {
-        let Ok(files) = fs::read_dir(project.path()) else { continue };
+        let Ok(files) = fs::read_dir(project.path()) else {
+            continue;
+        };
         out.extend(
             files
                 .filter_map(|e| e.ok())
@@ -121,7 +142,11 @@ pub fn measure_dir(config_dir: &Path) -> Vec<Measurement> {
         .into_iter()
         .filter_map(|p| fs::File::open(p).ok())
         .filter_map(|f| start_cost(BufReader::new(f)))
-        .map(|(session_id, at, start_tokens)| Measurement { session_id, at, start_tokens })
+        .map(|(session_id, at, start_tokens)| Measurement {
+            session_id,
+            at,
+            start_tokens,
+        })
         .collect()
 }
 
@@ -131,7 +156,11 @@ fn median(mut v: Vec<u32>) -> Option<u32> {
     }
     v.sort_unstable();
     let n = v.len();
-    Some(if n % 2 == 1 { v[n / 2] } else { ((v[n / 2 - 1] as u64 + v[n / 2] as u64) / 2) as u32 })
+    Some(if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        ((v[n / 2 - 1] as u64 + v[n / 2] as u64) / 2) as u32
+    })
 }
 
 #[cfg(test)]
@@ -142,12 +171,21 @@ mod tests {
     const ASSISTANT: &str = r#"{"type":"assistant","isSidechain":false,"sessionId":"s1","timestamp":"2026-11-30T10:34:10.781Z","message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":29952,"cache_read_input_tokens":24768,"output_tokens":5}}}"#;
 
     fn m(days_ago: i64, tokens: u32, now: DateTime<Utc>) -> Measurement {
-        Measurement { session_id: format!("s{days_ago}-{tokens}"), at: now - Duration::days(days_ago), start_tokens: tokens }
+        Measurement {
+            session_id: format!("s{days_ago}-{tokens}"),
+            at: now - Duration::days(days_ago),
+            start_tokens: tokens,
+        }
     }
 
     #[test]
     fn start_cost_sums_three_fields() {
-        let text = format!("{}\n{}\n{}\n", r#"{"type":"user","sessionId":"s1"}"#, ASSISTANT, ASSISTANT.replace("29952", "1"));
+        let text = format!(
+            "{}\n{}\n{}\n",
+            r#"{"type":"user","sessionId":"s1"}"#,
+            ASSISTANT,
+            ASSISTANT.replace("29952", "1")
+        );
         let (sid, at, tokens) = start_cost(Cursor::new(text)).unwrap();
         assert_eq!(sid, "s1");
         assert_eq!(at.to_rfc3339(), "2026-11-30T10:34:10.781+00:00");
@@ -164,9 +202,15 @@ mod tests {
 
     #[test]
     fn skips_headless_sdk_sessions() {
-        let headless = ASSISTANT.replace(r#""isSidechain":false"#, r#""isSidechain":false,"entrypoint":"sdk-cli""#);
+        let headless = ASSISTANT.replace(
+            r#""isSidechain":false"#,
+            r#""isSidechain":false,"entrypoint":"sdk-cli""#,
+        );
         assert_eq!(start_cost(Cursor::new(headless)), None);
-        let interactive = ASSISTANT.replace(r#""isSidechain":false"#, r#""isSidechain":false,"entrypoint":"cli""#);
+        let interactive = ASSISTANT.replace(
+            r#""isSidechain":false"#,
+            r#""isSidechain":false,"entrypoint":"cli""#,
+        );
         assert_eq!(start_cost(Cursor::new(interactive)).unwrap().2, 54722);
     }
 

@@ -38,7 +38,12 @@ mod tests {
     impl Cycle for Fake {
         fn scan(&self) -> Report {
             self.0.borrow_mut().push("scan");
-            Report { installs: vec![], garbage: vec![], cleaned_today: CleanedSummary::default(), auto_clean_confirmed: true }
+            Report {
+                installs: vec![],
+                garbage: vec![],
+                cleaned_today: CleanedSummary::default(),
+                auto_clean_confirmed: true,
+            }
         }
         fn clean_auto(&self) -> anyhow::Result<CleanedSummary> {
             self.0.borrow_mut().push("clean");
@@ -59,7 +64,12 @@ mod tests {
         struct Failing;
         impl Cycle for Failing {
             fn scan(&self) -> Report {
-                Report { installs: vec![], garbage: vec![], cleaned_today: CleanedSummary::default(), auto_clean_confirmed: false }
+                Report {
+                    installs: vec![],
+                    garbage: vec![],
+                    cleaned_today: CleanedSummary::default(),
+                    auto_clean_confirmed: false,
+                }
             }
             fn clean_auto(&self) -> anyhow::Result<CleanedSummary> {
                 anyhow::bail!("disk on fire")
