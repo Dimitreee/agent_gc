@@ -7,21 +7,25 @@ mod tail;
 
 pub use render::draw;
 use render::tilde;
+use screen::key_of;
 pub use screen::{TopAction, TopScreen};
 use tail::read_tail;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration as StdDuration, Instant};
 
 use agent_gc_core::chrono::Utc;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::procs::{ProcessTable, SystemProcesses};
 use agent_gc_core::top::cc_settings::{stash_key, vim_mode};
-use agent_gc_core::top::send::{send, SendError, SendOutcome, Waits};
+use agent_gc_core::top::send::{send, Live, SendError, SendOutcome, Waits};
 use agent_gc_core::top::sessions::read_sessions;
 use agent_gc_core::top::snapshot::{SessionRow, Thresholds, Top};
-use agent_gc_core::top::terminal::{Key, SystemTerminals, TermError, TerminalBackend, Where};
+use agent_gc_core::top::terminal::{
+    ps_stat, Key, SystemTerminals, TermError, TerminalBackend, Where,
+};
 use agent_gc_core::{AgentKind, Installation};
 
 const AUTOMATION_OFF: &str =
@@ -88,19 +92,53 @@ pub fn json(engine: &Engine) -> anyhow::Result<()> {
 /// How often a running send re-lists processes to see the session is alive.
 const PROCS_EVERY: StdDuration = StdDuration::from_secs(5);
 
-/// Runs one send on its own thread (it can wait up to 10 minutes for the
-/// session to go idle again) and reports the status line text on `tx`.
-/// What a send thread reports to the screen.
+/// What a send thread reports to the screen, tagged with the session key.
 enum SendEvent {
     /// The message is typed and submitted (the first `term.send` returned).
-    Submitted,
-    Done(String),
+    Submitted(String),
+    Done(String, String),
+}
+
+fn apply(screen: &mut TopScreen, ev: SendEvent) {
+    match ev {
+        SendEvent::Submitted(key) => screen.send_submitted(&key),
+        SendEvent::Done(key, msg) => screen.send_done(&key, msg),
+    }
+}
+
+/// Runs `f` on its own thread and always reports exactly one message on
+/// `tx`: what `f` returns, or `fallback` if `f` panics, so the screen never
+/// waits forever on a thread that died.
+fn spawn_reporting<T: Send + 'static>(
+    tx: Sender<T>,
+    fallback: T,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> JoinHandle<()> {
+    struct Report<T> {
+        tx: Sender<T>,
+        msg: Option<T>,
+    }
+    impl<T> Drop for Report<T> {
+        fn drop(&mut self) {
+            if let Some(m) = self.msg.take() {
+                let _ = self.tx.send(m);
+            }
+        }
+    }
+    std::thread::spawn(move || {
+        let mut report = Report {
+            tx,
+            msg: Some(fallback),
+        };
+        report.msg = Some(f());
+    })
 }
 
 /// Real terminals; reports `Submitted` once the first `send` (stash, text,
 /// Enter) has returned without error.
 struct Reporting {
     tx: Sender<SendEvent>,
+    key: String,
     told: std::cell::Cell<bool>,
 }
 
@@ -114,19 +152,29 @@ impl TerminalBackend for Reporting {
     fn send(&self, w: &Where, keys: &[Key]) -> Result<(), TermError> {
         let r = SystemTerminals.send(w, keys);
         if r.is_ok() && !self.told.replace(true) {
-            let _ = self.tx.send(SendEvent::Submitted);
+            let _ = self.tx.send(SendEvent::Submitted(self.key.clone()));
         }
         r
     }
 }
 
+/// Runs one send on its own thread (a `/compact` can wait up to 10 minutes
+/// for the session to go idle again) and reports on `tx`.
 fn spawn_send(tx: Sender<SendEvent>, row: SessionRow, dir: PathBuf, home: PathBuf, text: String) {
-    std::thread::spawn(move || {
+    let key = key_of(&row);
+    let fallback = SendEvent::Done(
+        key.clone(),
+        format!(
+            "send to {} failed unexpectedly; its draft may end with \".\" or be in Claude Code's stash (ctrl+s on an empty prompt restores it)",
+            row.name
+        ),
+    );
+    spawn_reporting(tx.clone(), fallback, move || {
         let vim = vim_mode(&dir, &home);
         let stash = stash_key(&dir);
         let mut procs = Vec::new();
         let mut listed: Option<Instant> = None;
-        let mut recheck = || {
+        let mut status = || {
             if listed.is_none_or(|t| t.elapsed() >= PROCS_EVERY) {
                 procs = SystemProcesses.list();
                 listed = Some(Instant::now());
@@ -136,21 +184,28 @@ fn spawn_send(tx: Sender<SendEvent>, row: SessionRow, dir: PathBuf, home: PathBu
                 .find(|s| Some(s.pid) == row.pid)
                 .map(|s| s.status)
         };
+        let mut stat = ps_stat;
+        let mut sleep = std::thread::sleep;
+        let mut live = Live {
+            status: &mut status,
+            stat: &mut stat,
+            sleep: &mut sleep,
+        };
         let term = Reporting {
-            tx: tx.clone(),
+            tx,
+            key: key.clone(),
             told: std::cell::Cell::new(false),
         };
         let r = send(
             &term,
             &row,
-            &mut recheck,
+            &mut live,
             &text,
             vim,
             &stash,
             &Waits::default(),
-            &mut std::thread::sleep,
         );
-        let _ = tx.send(SendEvent::Done(outcome_message(&row.name, &r)));
+        SendEvent::Done(key, outcome_message(&row.name, &r))
     });
 }
 
@@ -184,7 +239,15 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let hook = std::panic::take_hook();
+    let main_thread = std::thread::current().id();
     std::panic::set_hook(Box::new(move |info| {
+        // A send or focus thread: its guard reports the failure on the
+        // status line. Restoring the terminal here (ratatui's hook) would
+        // drop raw mode and bracketed paste under a screen that keeps running,
+        // and a paste could then arrive as `c` / `s` keys.
+        if std::thread::current().id() != main_thread {
+            return;
+        }
         let _ = execute!(std::io::stdout(), DisableBracketedPaste);
         hook(info);
     }));
@@ -206,16 +269,17 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                                 // osascript may sit behind the macOS Automation prompt.
                                 let (row, home) =
                                     (screen.sessions[i].row.clone(), engine.home.clone());
-                                let tx = focus_tx.clone();
-                                std::thread::spawn(move || {
-                                    let _ = tx.send(focus_message(&SystemTerminals, &row, &home));
-                                });
+                                spawn_reporting(
+                                    focus_tx.clone(),
+                                    "could not switch to the session".into(),
+                                    move || focus_message(&SystemTerminals, &row, &home),
+                                );
                             }
                             TopAction::Send { row, text } => {
-                                start(&screen, &installs, row, text, &tx, &engine.home)
+                                start(&mut screen, &installs, row, text, &tx, &engine.home)
                             }
                             TopAction::Compact(row) => start(
-                                &screen,
+                                &mut screen,
                                 &installs,
                                 row,
                                 "/compact".into(),
@@ -238,10 +302,7 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                 }
             }
             while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    SendEvent::Submitted => screen.send_submitted(),
-                    SendEvent::Done(msg) => screen.send_done(msg),
-                }
+                apply(&mut screen, ev);
             }
             if let Ok(msg) = focus_rx.try_recv() {
                 screen.focus_done(msg);
@@ -258,7 +319,8 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     })();
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
-    if let Some(name) = &screen.sending {
+    if !screen.sending.is_empty() {
+        let name = screen.sending_names();
         eprintln!(
             "agent-gc: left while sending to {name} — its draft may end with \".\" or still be in Claude Code's stash (ctrl+s on an empty prompt restores it)"
         );
@@ -266,8 +328,16 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     result
 }
 
+/// Config folder of the install a row belongs to.
+fn config_dir_for(installs: &[Installation], row: &SessionRow) -> Option<PathBuf> {
+    installs
+        .iter()
+        .find(|i| i.id == row.install_id)
+        .map(|i| i.config_dir.clone())
+}
+
 fn start(
-    screen: &TopScreen,
+    screen: &mut TopScreen,
     installs: &[Installation],
     row: usize,
     text: String,
@@ -275,12 +345,13 @@ fn start(
     home: &Path,
 ) {
     let row = screen.sessions[row].row.clone();
-    let dir = installs
-        .iter()
-        .find(|i| i.id == row.install_id)
-        .map(|i| i.config_dir.clone())
-        .unwrap_or_default();
-    spawn_send(tx.clone(), row, dir, home.to_path_buf(), text);
+    match config_dir_for(installs, &row) {
+        Some(dir) => spawn_send(tx.clone(), row, dir, home.to_path_buf(), text),
+        None => screen.send_done(
+            &key_of(&row),
+            "Claude Code install of this session not found; not sent".into(),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -404,6 +475,7 @@ mod tests {
     use crate::top::fixtures::*;
     use agent_gc_core::top::send::{Refusal, Stage};
     use agent_gc_core::top::terminal::{Key, TermError, Where};
+    use ratatui::crossterm::event::KeyCode;
 
     struct FakeTerm(Where, Option<TermError>);
 
@@ -462,16 +534,68 @@ mod tests {
             "sent to emcd-18; a \".\" was left in its draft"
         );
         assert_eq!(
-            outcome_message("emcd-18", &Err(SendError::Refused(Refusal::Busy))),
-            "session is busy"
+            outcome_message(
+                "emcd-18",
+                &Err(SendError::Refused(Refusal::Busy("waiting".into())))
+            ),
+            "session is waiting"
         );
         let e = SendError::Term {
             err: TermError::NotFound,
-            stage: Stage::AfterSubmit,
+            stage: Stage::BeforeSubmit,
         };
-        assert_eq!(
-            outcome_message("x", &Err(e)),
-            "terminal error (after submit): session window not found"
+        assert!(outcome_message("x", &Err(e))
+            .starts_with("terminal error (before submit; the draft may be in Claude Code's stash"));
+    }
+
+    #[test]
+    fn panicking_send_thread_still_clears_its_in_flight_state() {
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
+        let k = key_of(&two()[0]);
+        let (tx, rx) = channel();
+        let h = spawn_reporting(tx, SendEvent::Done(k, "send failed".into()), || {
+            panic!("boom in send")
+        });
+        assert!(h.join().is_err(), "the closure panicked");
+        while let Ok(ev) = rx.try_recv() {
+            apply(&mut s, ev);
+        }
+        assert!(s.sending.is_empty());
+        assert_eq!(s.status, "send failed");
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
+    }
+
+    #[test]
+    fn reporting_thread_sends_its_result_once() {
+        let (tx, rx) = channel();
+        spawn_reporting(tx, "fallback".to_string(), || "done".to_string())
+            .join()
+            .unwrap();
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["done"]);
+    }
+
+    #[test]
+    fn unknown_install_is_refused_not_read_from_cwd() {
+        let row = two().remove(0);
+        assert_eq!(config_dir_for(&[], &row), None);
+        let inst = Installation {
+            agent: AgentKind::Claude,
+            id: row.install_id.clone(),
+            config_dir: PathBuf::from("/cfg"),
+            label: "~/.claude".into(),
+        };
+        assert_eq!(config_dir_for(&[inst], &row), Some(PathBuf::from("/cfg")));
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
+        let (tx, rx) = channel();
+        start(&mut s, &[], 0, "/compact".into(), &tx, Path::new("/home/u"));
+        assert!(rx.try_recv().is_err(), "no send thread");
+        assert!(s.sending.is_empty());
+        assert!(
+            s.status.contains("install of this session not found"),
+            "{}",
+            s.status
         );
     }
 }

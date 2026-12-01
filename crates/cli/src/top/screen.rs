@@ -1,7 +1,7 @@
 //! State and keys of the `top` screen: the session tree, selection, folding,
 //! the input line and the guards around sending.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use agent_gc_core::chrono::{DateTime, Duration, Utc};
@@ -9,7 +9,7 @@ use agent_gc_core::top::snapshot::{AgentRow, SessionRow};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 const KEEP_GONE: i64 = 60;
-const IN_PROGRESS: &str = "a send is already in progress";
+const IN_PROGRESS: &str = "a send to this session is already in progress";
 const ENDED: &str = "session has ended";
 
 #[derive(Debug, PartialEq)]
@@ -99,13 +99,17 @@ fn push_nodes<'a>(
     }
 }
 
+/// Identity of a session line: install + pid. Not the session id, which
+/// changes on `/clear` while the process (and its terminal) stays the same.
 pub(super) fn key_of(r: &SessionRow) -> String {
-    format!(
-        "{}#{}#{}",
-        r.install_id,
-        r.pid.unwrap_or(0),
-        r.session_id.as_deref().unwrap_or("")
-    )
+    match r.pid {
+        Some(pid) => format!("{}#{pid}", r.install_id),
+        None => format!(
+            "{}#sid:{}",
+            r.install_id,
+            r.session_id.as_deref().unwrap_or("")
+        ),
+    }
 }
 
 fn find_agent<'a>(agents: &'a [AgentRow], id: &str) -> Option<&'a AgentRow> {
@@ -123,16 +127,21 @@ pub(super) fn running(agents: &[AgentRow]) -> usize {
         .sum()
 }
 
+/// A send running for one session.
+pub struct InFlight {
+    pub name: String,
+    /// The message has been typed and submitted.
+    pub submitted: bool,
+}
+
 pub struct TopScreen {
     pub sessions: Vec<Shown>,
     pub now: DateTime<Utc>,
     pub home: PathBuf,
     pub status: String,
     pub input: Option<Input>,
-    /// Name of the session a send is running for.
-    pub sending: Option<String>,
-    /// The running send has typed and submitted its message.
-    pub submitted: bool,
+    /// Sends in flight, by session key; other sessions stay controllable.
+    pub sending: HashMap<String, InFlight>,
     /// A jump to a session's terminal is running.
     pub focusing: bool,
     /// (title, lines) of an open transcript tail.
@@ -141,7 +150,8 @@ pub struct TopScreen {
     pub(super) folded: HashSet<String>,
     open_done: HashSet<String>,
     sel: Option<Sel>,
-    quit_armed: bool,
+    /// Consecutive quit presses while a send was in flight.
+    quit_presses: u8,
 }
 
 impl TopScreen {
@@ -152,15 +162,14 @@ impl TopScreen {
             home: PathBuf::new(),
             status: String::new(),
             input: None,
-            sending: None,
-            submitted: false,
+            sending: HashMap::new(),
             focusing: false,
             tail: None,
             show_service: false,
             folded: HashSet::new(),
             open_done: HashSet::new(),
             sel: None,
-            quit_armed: false,
+            quit_presses: 0,
         }
         .with(rows, now)
     }
@@ -195,8 +204,10 @@ impl TopScreen {
             .collect();
     }
 
-    pub fn send_submitted(&mut self) {
-        self.submitted = self.sending.is_some();
+    pub fn send_submitted(&mut self, key: &str) {
+        if let Some(f) = self.sending.get_mut(key) {
+            f.submitted = true;
+        }
     }
 
     pub fn focus_done(&mut self, msg: String) {
@@ -214,9 +225,8 @@ impl TopScreen {
         }
     }
 
-    pub fn send_done(&mut self, msg: String) {
-        self.sending = None;
-        self.submitted = false;
+    pub fn send_done(&mut self, key: &str, msg: String) {
+        self.sending.remove(key);
         self.status = msg;
     }
 
@@ -267,7 +277,7 @@ impl TopScreen {
     pub fn on_key(&mut self, key: KeyEvent) -> TopAction {
         // Raw mode delivers ctrl+c as a key: it quits (or cancels input); other
         // ctrl and alt (Option as Meta) combinations must never reach s / c.
-        let armed = std::mem::take(&mut self.quit_armed);
+        let presses = std::mem::take(&mut self.quit_presses).saturating_add(1);
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
@@ -277,7 +287,7 @@ impl TopScreen {
             if !ctrl_c || self.input.take().is_some() || self.tail.take().is_some() {
                 return TopAction::None;
             }
-            return self.quit(armed);
+            return self.quit(presses);
         }
         if self.tail.is_some() {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
@@ -306,7 +316,7 @@ impl TopScreen {
             return TopAction::None;
         }
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.quit(armed),
+            KeyCode::Char('q') | KeyCode::Esc => self.quit(presses),
             KeyCode::Char('h') => {
                 self.show_service = !self.show_service;
                 TopAction::ToggleService
@@ -318,23 +328,41 @@ impl TopScreen {
         }
     }
 
-    /// Quit, unless a send is running: refused while it types, then asks once.
-    fn quit(&mut self, armed: bool) -> TopAction {
-        match &self.sending {
-            None => TopAction::Quit,
-            Some(name) if !self.submitted => {
-                self.status = format!("wait: the message is being typed into {name}");
-                TopAction::None
-            }
-            Some(_) if armed => TopAction::Quit,
-            Some(name) => {
-                self.quit_armed = true;
-                self.status = format!(
-                    "a send to {name} is in progress; press q again to quit (its draft may keep a \".\")"
-                );
-                TopAction::None
-            }
+    /// Quit, unless a send is running. While a message is being typed the
+    /// third press in a row quits anyway; once all are submitted, the second.
+    /// `presses` counts consecutive quit presses, this one included.
+    fn quit(&mut self, presses: u8) -> TopAction {
+        if self.sending.is_empty() {
+            return TopAction::Quit;
         }
+        let typing = self
+            .sending
+            .values()
+            .find(|f| !f.submitted)
+            .map(|f| f.name.clone());
+        let needed = if typing.is_some() { 3 } else { 2 };
+        if presses >= needed {
+            return TopAction::Quit;
+        }
+        self.quit_presses = presses;
+        self.status = match typing {
+            Some(name) if presses + 1 == needed => format!(
+                "wait: the message is being typed into {name}; press q once more to quit anyway"
+            ),
+            Some(name) => format!("wait: the message is being typed into {name}"),
+            None => format!(
+                "a send to {} is in progress; press q again to quit (its draft may keep a \".\")",
+                self.sending_names()
+            ),
+        };
+        TopAction::None
+    }
+
+    /// Names of the sessions with a send in flight, sorted, comma-separated.
+    pub fn sending_names(&self) -> String {
+        let mut v: Vec<&str> = self.sending.values().map(|f| f.name.as_str()).collect();
+        v.sort_unstable();
+        v.join(", ")
     }
 
     fn on_row_key(&mut self, key: KeyEvent, si: usize, sel: Sel) -> TopAction {
@@ -374,7 +402,7 @@ impl TopScreen {
                 self.status = "switching…".into();
                 TopAction::Focus(si)
             }
-            (KeyCode::Char('s'), _) if self.sending.is_some() => {
+            (KeyCode::Char('s'), _) if self.sending.contains_key(&k) => {
                 self.status = IN_PROGRESS.into();
                 TopAction::None
             }
@@ -386,7 +414,7 @@ impl TopScreen {
                 self.input = Some(Input { buf, key: k });
                 TopAction::StartInput(si)
             }
-            (KeyCode::Char('c'), Sel::Session(_)) if self.sending.is_some() => {
+            (KeyCode::Char('c'), Sel::Session(_)) if self.sending.contains_key(&k) => {
                 self.status = IN_PROGRESS.into();
                 TopAction::None
             }
@@ -399,10 +427,16 @@ impl TopScreen {
     }
 
     fn start_sending(&mut self, si: usize) {
-        let name = self.sessions[si].row.name.clone();
+        let row = &self.sessions[si].row;
+        let (key, name) = (key_of(row), row.name.clone());
         self.status = format!("sending to {name}…");
-        self.sending = Some(name);
-        self.submitted = false;
+        self.sending.insert(
+            key,
+            InFlight {
+                name,
+                submitted: false,
+            },
+        );
     }
 
     fn on_input_key(&mut self, key: KeyEvent) -> TopAction {
@@ -425,7 +459,7 @@ impl TopScreen {
                     .position(|s| s.gone_since.is_none() && key_of(&s.row) == key);
                 match row {
                     None => self.status = ENDED.into(),
-                    Some(_) if self.sending.is_some() => self.status = IN_PROGRESS.into(),
+                    Some(_) if self.sending.contains_key(&key) => self.status = IN_PROGRESS.into(),
                     Some(row) => {
                         self.start_sending(row);
                         return TopAction::Send { row, text: buf };
@@ -444,6 +478,11 @@ mod tests {
     use crate::top::fixtures::*;
     use agent_gc_core::chrono::Duration;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    /// Key of `two()[0]` (emcd-18).
+    fn k0() -> String {
+        key_of(&two()[0])
+    }
 
     #[test]
     fn service_sessions_hidden_until_h() {
@@ -502,7 +541,7 @@ mod tests {
             }
         );
         assert!(s.input.is_none());
-        assert_eq!(s.sending.as_deref(), Some("emcd-18"));
+        assert_eq!(s.sending_names(), "emcd-18");
         assert!(text(&s).contains("sending to emcd-18…"), "{}", text(&s));
     }
 
@@ -514,7 +553,7 @@ mod tests {
         s.on_key(key(KeyCode::Char('x')));
         assert_eq!(s.on_key(key(KeyCode::Esc)), TopAction::None);
         assert!(s.input.is_none());
-        assert!(s.sending.is_none());
+        assert!(s.sending.is_empty());
     }
 
     #[test]
@@ -522,33 +561,100 @@ mod tests {
         let mut s = TopScreen::new(two(), t0());
         s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::None);
-        assert!(s.sending.is_none());
+        assert!(s.sending.is_empty());
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
-        assert_eq!(s.sending.as_deref(), Some("emcd-18"));
+        assert_eq!(s.sending_names(), "emcd-18");
     }
 
     #[test]
-    fn second_send_while_in_flight_is_refused() {
+    fn second_send_to_the_same_session_is_refused() {
         let mut s = TopScreen::new(two(), t0());
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
-        s.on_key(key(KeyCode::Down));
-        s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::None);
-        assert_eq!(s.status, "a send is already in progress");
+        assert_eq!(s.status, "a send to this session is already in progress");
+        // s on its subagent targets the same session
+        s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::None);
         assert!(s.input.is_none());
-        s.send_done("sent to emcd-18".into());
-        assert!(s.sending.is_none());
+        s.send_done(&k0(), "sent to emcd-18".into());
+        assert!(s.sending.is_empty());
         assert_eq!(s.status, "sent to emcd-18");
+        s.on_key(key(KeyCode::Up));
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
+    }
+
+    #[test]
+    fn other_sessions_stay_controllable_while_one_sends() {
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
+        s.on_key(key(KeyCode::End));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(1));
+        assert_eq!(s.sending_names(), "emcd-18, personal-46");
+        // A's result does not end B's send
+        s.send_done(&k0(), "sent to emcd-18".into());
+        assert_eq!(s.sending_names(), "personal-46");
+        assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::None);
+        s.on_key(key(KeyCode::Home));
+        assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::StartInput(0));
+        s.on_key(key(KeyCode::Char('x')));
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            TopAction::Send {
+                row: 0,
+                text: "x".into()
+            }
+        );
+    }
+
+    #[test]
+    fn quit_guard_applies_while_any_send_is_typing() {
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('c')));
+        s.on_key(key(KeyCode::End));
+        s.on_key(key(KeyCode::Char('c')));
+        s.send_submitted(&k0());
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
+        assert!(
+            s.status.contains("being typed into personal-46"),
+            "{}",
+            s.status
+        );
+        let k1 = key_of(&two()[1]);
+        s.send_submitted(&k1);
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
+    }
+
+    #[test]
+    fn key_survives_clear_in_the_target() {
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('s')));
+        s.on_key(key(KeyCode::Char('h')));
+        // /clear in emcd-18: same process, new session id
+        let mut rows = two();
+        rows[0].session_id = Some("sid-after-clear".into());
+        s.update(rows.clone(), t0() + Duration::seconds(2));
+        assert!(!text(&s).contains("gone"), "{}", text(&s));
+        assert_eq!(
+            s.on_key(key(KeyCode::Enter)),
+            TopAction::Send {
+                row: 0,
+                text: "h".into()
+            }
+        );
+        // the selection stays on the same line too
+        s.send_done(&k0(), String::new());
+        s.on_key(key(KeyCode::End));
+        rows[1].session_id = Some("other".into());
+        s.update(rows, t0() + Duration::seconds(4));
+        assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(1));
     }
 
     #[test]
     fn q_while_sending_asks_twice() {
         let mut s = TopScreen::new(two(), t0());
         s.on_key(key(KeyCode::Char('c')));
-        s.send_submitted();
+        s.send_submitted(&k0());
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
         assert!(s.status.contains("q again"), "{}", s.status);
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
@@ -563,7 +669,7 @@ mod tests {
         assert_eq!(s.on_key(ctrl('s')), TopAction::None);
         assert!(s.input.is_none());
         assert_eq!(s.on_key(ctrl('c')), TopAction::Quit);
-        assert!(s.sending.is_none());
+        assert!(s.sending.is_empty());
         s.on_key(key(KeyCode::Char('s')));
         assert_eq!(s.on_key(ctrl('c')), TopAction::None);
         assert!(s.input.is_none(), "ctrl+c cancels the input");
@@ -574,33 +680,42 @@ mod tests {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         let mut s = TopScreen::new(two(), t0());
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
-        s.send_submitted();
+        s.send_submitted(&k0());
         assert_eq!(s.on_key(ctrl_c), TopAction::None);
         assert!(s.status.contains("again"), "{}", s.status);
         assert_eq!(s.on_key(ctrl_c), TopAction::Quit);
     }
 
     #[test]
-    fn quit_refused_before_submitted() {
+    fn quit_refused_before_submitted_until_the_third_press() {
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for third in [key(KeyCode::Char('q')), ctrl_c] {
+            let mut s = TopScreen::new(two(), t0());
+            s.on_key(key(KeyCode::Char('c')));
+            assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
+            assert_eq!(s.status, "wait: the message is being typed into emcd-18");
+            assert_eq!(s.on_key(ctrl_c), TopAction::None);
+            assert!(
+                s.status.contains("once more to quit anyway"),
+                "{}",
+                s.status
+            );
+            assert_eq!(s.on_key(third), TopAction::Quit);
+            assert_eq!(s.sending_names(), "emcd-18", "run() prints the notice");
+        }
+        // another key in between starts the count again
         let mut s = TopScreen::new(two(), t0());
         s.on_key(key(KeyCode::Char('c')));
-        let wait = "wait: the message is being typed into emcd-18";
-        for k in [
-            key(KeyCode::Char('q')),
-            key(KeyCode::Char('q')),
-            ctrl_c,
-            ctrl_c,
-        ] {
-            assert_eq!(s.on_key(k), TopAction::None);
-            assert_eq!(s.status, wait);
-        }
-        s.send_submitted();
+        s.on_key(key(KeyCode::Char('q')));
+        s.on_key(key(KeyCode::Char('q')));
+        s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
+        // after submit the second press quits
+        s.send_submitted(&k0());
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
         let mut s = TopScreen::new(two(), t0());
         s.on_key(key(KeyCode::Char('c')));
-        s.send_done("session is busy".into());
+        s.send_done(&k0(), "session is busy".into());
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
     }
 
@@ -625,7 +740,7 @@ mod tests {
         s.on_key(key(KeyCode::Char('>')));
         s.on_paste("line one\nline two\r\n\tc");
         assert_eq!(s.input.as_ref().unwrap().buf, ">line one line two   c");
-        assert!(s.sending.is_none());
+        assert!(s.sending.is_empty());
         assert_eq!(
             s.on_key(key(KeyCode::Enter)),
             TopAction::Send {
@@ -640,7 +755,7 @@ mod tests {
         let mut s = TopScreen::new(two(), t0());
         s.on_paste("c\nq\n");
         assert!(s.input.is_none());
-        assert!(s.sending.is_none());
+        assert!(s.sending.is_empty());
         assert_eq!(s.status, "");
     }
 
@@ -651,7 +766,7 @@ mod tests {
         assert_eq!(s.on_key(alt('c')), TopAction::None);
         assert_eq!(s.on_key(alt('s')), TopAction::None);
         assert_eq!(s.on_key(alt('q')), TopAction::None);
-        assert!(s.sending.is_none() && s.input.is_none());
+        assert!(s.sending.is_empty() && s.input.is_none());
         s.on_key(key(KeyCode::Char('s')));
         s.on_key(alt('x'));
         assert_eq!(s.input.as_ref().unwrap().buf, "");
