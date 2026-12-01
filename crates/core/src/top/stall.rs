@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::snapshot::{AgentRow, SessionRow};
-use crate::procs::{runs_hook, same_command, ProcInfo};
+use crate::procs::{is_agent_gc_statusline, runs_hook, same_command, ProcInfo};
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub enum Stall {
@@ -210,11 +210,30 @@ pub fn diagnose_with(
         }
     }
 
+    // agent-gc's own status line runs (and whatever they wrap) are Claude
+    // Code's periodic bookkeeping, never a cause of the stall.
+    let in_tree = |p: &ProcInfo, hit: &dyn Fn(&ProcInfo) -> bool| {
+        let mut cur = Some(p);
+        let mut hops = 0;
+        while let Some(q) = cur {
+            if hit(q) {
+                return true;
+            }
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            cur = children.iter().find(|x| x.proc.pid == q.proc.ppid).copied();
+        }
+        false
+    };
+    let in_statusline = |p: &ProcInfo| in_tree(p, &|q| is_agent_gc_statusline(&q.proc.cmdline));
+
     if let Some(t) = pending {
         let started = t.at.timestamp().max(0) as u64;
         let child = children
             .iter()
-            .filter(|p| p.proc.start_time >= started)
+            .filter(|p| p.proc.start_time >= started && !in_statusline(p))
             .max_by(|a, b| {
                 let key = |p: &&&ProcInfo| p.cpu.unwrap_or(-1.0);
                 key(a)
@@ -238,27 +257,16 @@ pub fn diagnose_with(
     // their launchers' children excluded) is local activity: never claim
     // "no local activity" while it runs.
     let in_mcp_tree = |p: &ProcInfo| {
-        let mut cur = Some(p);
-        let mut hops = 0;
-        while let Some(q) = cur {
-            if mcp_cmds
+        in_tree(p, &|q| {
+            mcp_cmds
                 .iter()
                 .any(|(_, c)| same_command(c, &q.proc.cmdline))
-            {
-                return true;
-            }
-            hops += 1;
-            if hops > 64 {
-                break;
-            }
-            cur = children.iter().find(|x| x.proc.pid == q.proc.ppid).copied();
-        }
-        false
+        })
     };
     let since = last.timestamp().max(0) as u64;
     let local = children
         .iter()
-        .filter(|p| p.proc.start_time >= since && !in_mcp_tree(p))
+        .filter(|p| p.proc.start_time >= since && !in_mcp_tree(p) && !in_statusline(p))
         .max_by(|a, b| {
             let key = |p: &&&ProcInfo| p.cpu.unwrap_or(-1.0);
             key(a)
@@ -634,6 +642,30 @@ mod tests {
             diag(&r, &kids[..1]),
             Some(Stall::NoLocalActivity { secs: 300 })
         );
+    }
+
+    #[test]
+    fn statusline_child_is_not_a_local_cause() {
+        let r = row("busy", 300, None);
+        let mut wrapped = child(11, "node", "node /u/wrapped-statusline.js", 20, Some(5.0));
+        wrapped.proc.ppid = 10;
+        let kids = [
+            child(
+                10,
+                "sh",
+                "sh -c '/usr/local/bin/agent-gc statusline --install abc'",
+                20,
+                Some(0.0),
+            ),
+            wrapped,
+        ];
+        assert_eq!(diag(&r, &kids), Some(Stall::NoLocalActivity { secs: 300 }));
+        // A pending tool's busiest child ignores it too.
+        let r = row("busy", 300, Some(tool("Bash", "sleep 9", 250)));
+        match diag(&r, &kids) {
+            Some(Stall::Tool { child, .. }) => assert_eq!(child, None),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

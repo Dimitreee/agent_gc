@@ -248,6 +248,66 @@ pub fn runs_hook(config: &str, process: &str, home: &Path) -> bool {
         .any(|f| same_command(f, process) || shell_arg.as_deref().is_some_and(|a| a == norm(f)))
 }
 
+/// Splits a command line on whitespace, honouring single and double quotes.
+fn shell_words(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut any = false;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => cur.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                any = true;
+            }
+            None if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    any = false;
+                }
+            }
+            None => cur.push(c),
+        }
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// A process command line is one of agent-gc's own status line runs:
+/// `<dir>/agent-gc statusline --install <id> [--data-dir …]`, directly or as
+/// the argument of `sh|bash|zsh|dash -c`. Claude Code runs these itself every
+/// 30 s when `limits` is on.
+pub fn is_agent_gc_statusline(cmdline: &str) -> bool {
+    let is_exe = |t: &str| Path::new(t).file_name().is_some_and(|n| n == "agent-gc");
+    let check = |tok: &[String]| {
+        tok.first().is_some_and(|t| is_exe(t))
+            && tok.iter().any(|t| t == "statusline")
+            && tok.iter().any(|t| t == "--install")
+    };
+    let tok = shell_words(cmdline);
+    if check(&tok) {
+        return true;
+    }
+    match tok.as_slice() {
+        [sh, flag, rest @ ..]
+            if flag == "-c"
+                && !rest.is_empty()
+                && Path::new(sh).file_name().is_some_and(|n| {
+                    matches!(n.to_str(), Some("sh" | "bash" | "zsh" | "dash"))
+                }) =>
+        {
+            // The command string is one argument when the line kept its
+            // quoting, or several when the process list joined them.
+            check(&shell_words(&rest.join(" ")))
+        }
+        _ => false,
+    }
+}
+
 /// `family:package args` for a command run through a package launcher.
 fn launched(cmd: &str) -> Option<String> {
     let mut tok: Vec<&str> = cmd.split_whitespace().collect();
@@ -329,6 +389,30 @@ pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_gc_statusline_runs_are_recognised() {
+        for c in [
+            "/usr/local/bin/agent-gc statusline --install abc",
+            "'/Users/me/My Tools/agent-gc' statusline --install abc",
+            "sh -c '/opt/bin/agent-gc statusline --install abc'",
+            "sh -c /opt/bin/agent-gc statusline --install abc",
+            "/bin/zsh -c \"'/a b/agent-gc' statusline --install abc --data-dir /d\"",
+            "sh -c '/opt/bin/agent-gc statusline --install abc --data-dir /tmp/x y'",
+        ] {
+            assert!(is_agent_gc_statusline(c), "{c}");
+        }
+        for c in [
+            "cargo test",
+            "sh -c 'cargo test statusline --install'",
+            "/opt/bin/agent-gc top",
+            "/opt/bin/agent-gc statusline",
+            "sh -c ~/bin/hook.sh",
+            "",
+        ] {
+            assert!(!is_agent_gc_statusline(c), "{c}");
+        }
+    }
 
     #[test]
     fn launchers_are_normalised() {
