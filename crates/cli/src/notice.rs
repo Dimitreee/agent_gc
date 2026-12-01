@@ -55,7 +55,9 @@ pub fn hook_json(engine: &Engine) -> anyhow::Result<Option<String>> {
 pub fn run_hook() {
     let out = Engine::system().and_then(|e| hook_json(&e));
     if let Ok(Some(json)) = out {
-        println!("{json}");
+        // Not println!: it panics (exit 101) when stdout is closed.
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{json}");
     }
 }
 
