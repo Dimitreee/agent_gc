@@ -1,6 +1,7 @@
 //! `agent-gc scan [--json]`, `agent-gc clean [--dry-run] [--yes]`,
 //! `agent-gc restore [id]` and `agent-gc toggle`.
 
+mod notice;
 mod service;
 mod tui;
 
@@ -9,7 +10,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc notify on|off";
 
 use anyhow::Context as _;
 
@@ -37,6 +38,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Some("--help" | "-h" | "help")
     ) {
         println!("{USAGE}");
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("notice") && has("--hook") {
+        notice::run_hook();
         return Ok(());
     }
     let engine = Engine::system()?;
@@ -107,6 +112,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             Ok(())
         }
         Some("auto") => auto(&engine, args.get(1).map(String::as_str)),
+        Some("notify") => notice::notify(&engine, args.get(1).map(String::as_str)),
         Some("daemon") => daemon(&engine),
         Some("restore") => {
             match args.get(1) {

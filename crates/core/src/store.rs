@@ -28,6 +28,10 @@ pub struct Settings {
     /// switched off, heaviest first, only until the start cost fits.
     #[serde(default)]
     pub max_start_tokens: BTreeMap<String, u32>,
+    /// When the user was last told about automatic switch-offs (the
+    /// session-start notice).
+    #[serde(default)]
+    pub notice_seen: Option<DateTime<Utc>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -121,6 +125,15 @@ impl Store {
     }
     pub fn settings(&self) -> Settings {
         self.read("settings.json")
+    }
+    /// The settings for a read-modify-write: a missing file is the defaults,
+    /// an unreadable one is an error, never defaults that would overwrite it.
+    pub fn settings_strict(&self) -> Result<Settings> {
+        match fs::read(self.root.join("settings.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("settings.json is not readable"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+            Err(e) => Err(e.into()),
+        }
     }
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         self.write("settings.json", s)
