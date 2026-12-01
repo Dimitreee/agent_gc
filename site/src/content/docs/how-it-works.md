@@ -1,9 +1,7 @@
 ---
 title: "How it works"
-description: "The collector's model, the restorable quarantine, live mode, and how it is tested."
+description: "Design, safety argument and evaluation: the collector's model, the restorable quarantine, live mode, and how it is tested."
 ---
-
-*How it works: design, safety argument and evaluation · December 2026*
 
 ## Abstract
 
@@ -50,26 +48,14 @@ The two problems need different treatment:
 ## 3. Architecture
 
 ```mermaid
-flowchart LR
-    subgraph Roots["Snapshot (roots)"]
-        P[processes and their cwd]
-        A[agent start times]
-        R[config references<br/>installed plugins, MCP commands]
-        G[git repositories<br/>default branches]
-    end
-    subgraph Heaps
-        H1[tmp]
-        H2[transcripts]
-        H3[plugin temp / versions<br/>edit history]
-        H4[worktrees / worktree records]
-        H5[orphaned helpers]
-        H6[idle sessions]
-    end
+flowchart TB
+    Roots["<b>Snapshot (roots)</b><br/>processes and their cwd<br/>agent start times<br/>config references: installed plugins, MCP commands<br/>git repositories, default branches"]
+    Heaps["<b>Heaps</b><br/>tmp · transcripts<br/>plugin temp / versions · edit history<br/>worktrees / worktree records<br/>orphaned helpers · idle sessions"]
     Roots --> M{mark}
-    Heaps -- "enumerate: objects + facts" --> M
-    M -- dead --> PL[plan<br/>budget, order]
-    PL --> B{barrier<br/>refresh + mark again}
-    B -- still dead --> Q[(graveyard<br/>quarantine)]
+    Heaps -- "objects + facts" --> M
+    M -- dead --> PL[plan: budget, order]
+    PL --> B{{"barrier: refresh + mark again"}}
+    B -- still dead --> Q[("graveyard<br/>(quarantine)")]
     Q -- TTL --> X[reclaim]
     Q -- user --> U[restore]
 ```
@@ -123,18 +109,31 @@ flowchart TD
 
 The heaps and their policies:
 
-| Heap | Generation | min_idle | tenure | epoch | automatic | Notes |
-|---|---|---|---|---|---|---|
-| tmp | young | 3 d | – | yes | yes | only `<tmp_root>/-<project>/<session>`; `Live` if it holds git work |
-| orphaned helper | young | – | – | – | yes | no agent among its ancestors any more **and** either recorded while its agent lived (a direct child, or anywhere in the subtree of a configured MCP server) or itself or an ancestor runs a configured MCP command and was re-parented to init/launchd/systemd; launchers are compared by package (`npx -y X` ≡ `npm exec X`, `uvx X` ≡ `uv tool run X`); never pid 0/1 or an unreadable command line |
-| idle session | young | 24 h | – | – | **no** | shown with an *End* button, never ended automatically |
-| context source | old | 30 d | – | no | yes | plugins, skills and MCP servers (never hooks) of one installation, switched off by `set_enabled(false)` with a backup; `last_touch` is the later of the newest transcript that used it and the first time Agent GC saw it enabled, so a source installed yesterday is not "unused for 30 days"; sources that cost 0 tokens are skipped; `Live` while any agent runs or after the user brought it back (*spared*); `Unknown` if `settings.json` or the transcripts cannot be read or `cleanupPeriodDays` < 30; only after automatic mode is confirmed; the entry in the graveyard (kept 30 days, nothing on disk) is how it comes back |
-| plugin temp | old | 1 d | – | – | yes | interrupted installs (`temp_*`) |
-| plugin version | old | 7 d | 7 d | yes | yes | anchored by `installPath` in every installation's `installed_plugins.json` |
-| transcript | old | `cleanupPeriodDays` (≥ 1 d) | – | yes | yes | the agent's own retention setting |
-| edit history | old | 1 d | – | yes | yes | `file-history/<session>`: `Garbage` only once the session's transcript is gone, so `/resume` and `/rewind` keep working |
-| worktree | old | 3 d (HEAD, reflog) | – | – | yes | `Garbage` only if clean **and** HEAD is an ancestor of the default branch |
-| worktree records | old | – | – | – | yes | `git worktree prune` for records whose directory is gone |
+| Heap | Generation | min_idle | tenure | epoch | automatic |
+|---|---|---|---|---|---|
+| tmp | young | 3 d | – | yes | yes |
+| orphaned helper | young | – | – | – | yes |
+| idle session | young | 24 h | – | – | **no** |
+| context source | old | 30 d | – | no | yes |
+| plugin temp | old | 1 d | – | – | yes |
+| plugin version | old | 7 d | 7 d | yes | yes |
+| transcript | old | `cleanupPeriodDays` (≥ 1 d) | – | yes | yes |
+| edit history | old | 1 d | – | yes | yes |
+| worktree | old | 3 d (HEAD, reflog) | – | – | yes |
+| worktree records | old | – | – | – | yes |
+
+What each heap collects, and when it counts as garbage:
+
+- **tmp**: only `<tmp_root>/-<project>/<session>`; `Live` if it holds git work
+- **orphaned helper**: no agent among its ancestors any more **and** either recorded while its agent lived (a direct child, or anywhere in the subtree of a configured MCP server) or itself or an ancestor runs a configured MCP command and was re-parented to init/launchd/systemd; launchers are compared by package (`npx -y X` ≡ `npm exec X`, `uvx X` ≡ `uv tool run X`); never pid 0/1 or an unreadable command line
+- **idle session**: shown with an *End* button, never ended automatically
+- **context source**: plugins, skills and MCP servers (never hooks) of one installation, switched off by `set_enabled(false)` with a backup; `last_touch` is the later of the newest transcript that used it and the first time Agent GC saw it enabled, so a source installed yesterday is not "unused for 30 days"; sources that cost 0 tokens are skipped; `Live` while any agent runs or after the user brought it back (*spared*); `Unknown` if `settings.json` or the transcripts cannot be read or `cleanupPeriodDays` < 30; only after automatic mode is confirmed; the entry in the graveyard (kept 30 days, nothing on disk) is how it comes back
+- **plugin temp**: interrupted installs (`temp_*`)
+- **plugin version**: anchored by `installPath` in every installation's `installed_plugins.json`
+- **transcript**: the agent's own retention setting
+- **edit history**: `file-history/<session>`: `Garbage` only once the session's transcript is gone, so `/resume` and `/rewind` keep working
+- **worktree**: `Garbage` only if clean **and** HEAD is an ancestor of the default branch
+- **worktree records**: `git worktree prune` for records whose directory is gone
 
 ## 5. The barrier
 

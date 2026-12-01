@@ -72,6 +72,32 @@ const rules = [
 		},
 	},
 	{
+		name: 'diagrams-render',
+		test(files) {
+			// Mermaid fences must become diagrams, not code blocks.
+			for (const [path, html] of files) {
+				if (html.includes('data-language="mermaid"')) return `${path}: mermaid shown as a code block`;
+			}
+			const html = files.get('how-it-works/index.html') ?? '';
+			const n = (html.match(/<pre class="mermaid"/g) ?? []).length;
+			if (n !== 4) return `how-it-works: expected 4 diagrams, found ${n}`;
+			return null;
+		},
+	},
+	{
+		name: 'narrow-tables',
+		test(files) {
+			// The content column is ~640px; tables wider than 6 columns squeeze into tall, unreadable rows.
+			for (const [path, html] of files) {
+				for (const [head] of html.matchAll(/<thead>[\s\S]*?<\/thead>/g)) {
+					const cols = (head.match(/<th[\s>]/g) ?? []).length;
+					if (cols > 6) return `${path}: table with ${cols} columns (max 6) — move long text out of the table`;
+				}
+			}
+			return null;
+		},
+	},
+	{
 		name: 'cli-complete',
 		test(files) {
 			// Every command in USAGE (crates/cli/src/main.rs) must be documented.

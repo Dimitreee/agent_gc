@@ -2,11 +2,14 @@
 import { defineConfig } from 'astro/config';
 import starlight from '@astrojs/starlight';
 import starlightLinksValidator from 'starlight-links-validator';
+import mermaid from 'astro-mermaid';
 
 export default defineConfig({
 	site: 'https://dimitreee.github.io',
 	base: '/agent_gc',
 	integrations: [
+		// Must come before Starlight so ```mermaid fences become diagrams.
+		mermaid({ theme: 'neutral', autoTheme: true }),
 		starlight({
 			title: 'Agent GC',
 			description:
