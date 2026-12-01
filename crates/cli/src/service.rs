@@ -82,13 +82,30 @@ impl Setup {
     }
 }
 
+/// Places a binary only passes through: package runner caches and
+/// project-local installs.
+const TRANSIENT: &[&str] = &[
+    "/_npx/",
+    "/node_modules/.bin",
+    "/.pnpm-store/",
+    "/pnpm/dlx",
+    "/dlx-",
+    "/.bun/install/cache",
+    "/bunx-",
+    "/target/debug",
+    "/target/release",
+];
+
 /// A stable `agent-gc` on PATH: the brew or `npm -g` link, which survives
-/// upgrades. A copy inside npx's cache does not count.
+/// upgrades. A copy in a package runner's cache or a project does not count.
 pub fn find_exe(path_var: Option<&str>) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(path_var?)
         .map(|d| d.join("agent-gc"))
-        .filter(|p| !p.to_string_lossy().contains("/_npx/"))
+        .filter(|p| {
+            let s = p.to_string_lossy();
+            !TRANSIENT.iter().any(|t| s.contains(t))
+        })
         .find(|p| {
             std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
@@ -159,7 +176,10 @@ pub fn unit(exe: &Path, s: &Setup) -> String {
     let env: String = s
         .env
         .iter()
-        .map(|(k, v)| format!("Environment={}\n", quote(&format!("{k}={v}"))))
+        .map(|(k, v)| {
+            let kv = format!("{k}={v}").replace('%', "%%");
+            format!("Environment={}\n", quote(&kv))
+        })
         .collect();
     let log = s.log().display().to_string();
     format!(
@@ -327,6 +347,10 @@ mod tests {
         std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         assert_eq!(find_exe(Some(npx.to_str().unwrap())), None);
+        let local = d.path().join("proj/node_modules/.bin");
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::copy(&bin, local.join("agent-gc")).unwrap();
+        assert_eq!(find_exe(Some(local.to_str().unwrap())), None);
         let stable = d.path().join("bin");
         std::fs::create_dir_all(&stable).unwrap();
         std::fs::copy(&bin, stable.join("agent-gc")).unwrap();

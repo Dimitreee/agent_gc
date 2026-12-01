@@ -7,8 +7,13 @@ use anyhow::Result;
 
 pub struct ExitWatcher {
     imp: imp::Imp,
-    /// Exits found while (re)registering: the pid was already gone.
+    /// Exits noticed outside `wait`: found while (re)registering.
     pending: Vec<u32>,
+    /// Pids registered with the kernel right now.
+    watching: HashSet<u32>,
+    /// Pids already reported as exited; not reported again while they are
+    /// still listed (a zombie nobody reaped).
+    reported: HashSet<u32>,
 }
 
 impl ExitWatcher {
@@ -16,23 +21,39 @@ impl ExitWatcher {
         Ok(ExitWatcher {
             imp: imp::Imp::new()?,
             pending: vec![],
+            watching: HashSet::new(),
+            reported: HashSet::new(),
         })
     }
 
-    /// Watch exactly these pids from now on. A pid that is already gone
-    /// counts as an exit.
+    /// Watch exactly these pids from now on. A pid that is already gone, or
+    /// a watched pid that is no longer listed, counts as an exit (its exit
+    /// event may have been dropped with the registration).
     pub fn set(&mut self, pids: &[u32]) {
-        let want: HashSet<u32> = pids.iter().copied().collect();
+        let listed: HashSet<u32> = pids.iter().copied().collect();
+        self.reported.retain(|p| listed.contains(p));
+        let want: HashSet<u32> = listed.difference(&self.reported).copied().collect();
+        let dropped: Vec<u32> = self.watching.difference(&listed).copied().collect();
+        self.pending.extend(dropped);
         let gone = self.imp.set(&want);
+        self.watching = want.into_iter().filter(|p| !gone.contains(p)).collect();
         self.pending.extend(gone);
     }
 
     /// Wait up to `timeout`; returns the pids that exited.
     pub fn wait(&mut self, timeout: Duration) -> Vec<u32> {
-        if !self.pending.is_empty() {
-            return std::mem::take(&mut self.pending);
+        let mut out = std::mem::take(&mut self.pending);
+        if out.is_empty() {
+            out = self.imp.wait(timeout);
         }
-        self.imp.wait(timeout)
+        out.retain(|p| !self.reported.contains(p));
+        for p in &out {
+            self.watching.remove(p);
+            self.reported.insert(*p);
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -225,6 +246,40 @@ mod tests {
             }
         }
         assert_eq!(seen, [pid]);
+    }
+
+    #[test]
+    fn pid_dropped_from_the_list_counts_as_exit() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut w = ExitWatcher::new().unwrap();
+        w.set(&[pid]);
+        // It exits while a collection runs; the next list no longer has it.
+        child.kill().unwrap();
+        child.wait().unwrap();
+        w.set(&[]);
+        assert_eq!(w.wait(Duration::from_millis(10)), [pid]);
+        assert!(w.wait(Duration::from_millis(10)).is_empty());
+    }
+
+    #[test]
+    fn a_listed_dead_pid_is_reported_once() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let mut w = ExitWatcher::new().unwrap();
+        w.set(&[pid]);
+        assert_eq!(w.wait(Duration::from_millis(10)), [pid]);
+        // Still listed (a zombie nobody reaped): not reported again.
+        w.set(&[pid]);
+        assert!(w.wait(Duration::from_millis(10)).is_empty());
     }
 
     #[test]

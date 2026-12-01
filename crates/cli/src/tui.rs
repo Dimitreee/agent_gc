@@ -43,6 +43,8 @@ pub struct Screen {
     pub status: String,
     /// Auto mode (the background service) is installed.
     pub auto: bool,
+    /// Waiting for y/n before switching auto mode on.
+    pub asking_auto: bool,
 }
 
 impl Screen {
@@ -54,6 +56,7 @@ impl Screen {
             asking: false,
             status: String::new(),
             auto: false,
+            asking_auto: false,
         }
     }
 
@@ -66,6 +69,18 @@ impl Screen {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
+        if self.asking_auto {
+            self.asking_auto = false;
+            return match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    Action::Auto { on: true }
+                }
+                _ => {
+                    self.status = "Auto mode stays off".into();
+                    Action::None
+                }
+            };
+        }
         if self.asking {
             self.asking = false;
             return match key.code {
@@ -121,7 +136,11 @@ impl Screen {
                     _ => Action::None,
                 }
             }
-            KeyCode::Char('a') => Action::Auto { on: !self.auto },
+            KeyCode::Char('a') if self.auto => Action::Auto { on: false },
+            KeyCode::Char('a') => {
+                self.asking_auto = true;
+                Action::None
+            }
             KeyCode::Char('u') => match self.report.restorable.first() {
                 Some(e) => Action::Restore { id: e.id.clone() },
                 None => {
@@ -249,7 +268,12 @@ pub fn draw(f: &mut Frame, s: &Screen) {
     let auto: Vec<_> = s.report.garbage.iter().filter(|g| g.auto).collect();
     let auto_bytes: u64 = auto.iter().map(|g| g.bytes).sum();
     let c = &s.report.cleaned_today;
-    let line1 = if s.asking {
+    let line1 = if s.asking_auto {
+        Line::styled(
+            "Clean in the background from now on, at login too? y/n",
+            Style::new().fg(Color::Yellow),
+        )
+    } else if s.asking {
         Line::styled(
             "Clean automatically from now on? y/n",
             Style::new().fg(Color::Yellow),
@@ -386,7 +410,10 @@ pub fn run(engine: &agent_gc_core::engine::Engine) -> anyhow::Result<()> {
                             .ok_or_else(|| {
                                 anyhow::anyhow!("install agent-gc for good first (brew or npm -g)")
                             })
-                            .and_then(|exe| crate::set_auto(engine, &setup, &exe).map(|_| ()))
+                            .and_then(|exe| {
+                                crate::set_auto(engine, &crate::service::System, &setup, &exe)
+                                    .map(|_| ())
+                            })
                     } else {
                         crate::service::uninstall(&crate::service::System, &setup).map(|_| ())
                     };
@@ -650,8 +677,12 @@ mod tests {
     #[test]
     fn a_toggles_auto() {
         let mut s = Screen::new(report(true));
-        assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::Auto { on: true });
+        assert_eq!(s.on_key(key(KeyCode::Char('a'))), Action::None);
+        assert!(screen_text(&s).contains("at login too? y/n"));
+        assert_eq!(s.on_key(key(KeyCode::Char('n'))), Action::None);
         assert!(screen_text(&s).contains("a auto:off"));
+        s.on_key(key(KeyCode::Char('a')));
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), Action::Auto { on: true });
         s.auto = true;
         assert_eq!(
             s.on_key(key(KeyCode::Char('a'))),

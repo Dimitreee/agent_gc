@@ -17,7 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Result;
 
-use crate::engine::{CleanedSummary, Engine};
+use crate::engine::{CleanedSummary, Due, Engine};
 use crate::gc::Generation;
 use crate::procs;
 
@@ -33,6 +33,13 @@ pub struct Config {
     pub max_sleep: Duration,
     /// How often `stop` and file changes are looked at.
     pub slice: Duration,
+    /// After a deadline pass, the next one waits at least this long, so a
+    /// deadline that cannot be met (an entry that will not delete) never spins.
+    pub min_pass: Duration,
+    /// A collection that stopped at its budget goes on after this long.
+    pub more_wait: Duration,
+    /// While automatic cleaning is not confirmed, look again this often.
+    pub recheck: Duration,
 }
 
 impl Default for Config {
@@ -44,13 +51,17 @@ impl Default for Config {
             disk_every: Duration::from_secs(5 * 60),
             max_sleep: Duration::from_secs(3600),
             slice: Duration::from_secs(2),
+            min_pass: Duration::from_secs(5 * 60),
+            more_wait: Duration::from_secs(5),
+            recheck: Duration::from_secs(60),
         }
     }
 }
 
 /// What the loop needs from the engine.
 pub trait Host {
-    fn next_due(&self) -> SystemTime;
+    /// `None` until automatic cleaning is confirmed.
+    fn next_due(&self) -> Option<Due>;
     fn agent_pids(&self) -> Vec<u32>;
     fn watch_paths(&self) -> Vec<PathBuf>;
     fn collect(&self, generation: Generation) -> Result<CleanedSummary>;
@@ -59,7 +70,7 @@ pub trait Host {
 }
 
 impl Host for Engine {
-    fn next_due(&self) -> SystemTime {
+    fn next_due(&self) -> Option<Due> {
         Engine::next_due(self)
     }
     fn agent_pids(&self) -> Vec<u32> {
@@ -85,7 +96,7 @@ impl Host for Engine {
 
 /// An engine shared with others (the tray app): locked per call.
 impl<H: Host> Host for std::sync::Mutex<H> {
-    fn next_due(&self) -> SystemTime {
+    fn next_due(&self) -> Option<Due> {
         lock(self).next_due()
     }
     fn agent_pids(&self) -> Vec<u32> {
@@ -130,7 +141,9 @@ fn ready(since: Option<Instant>, wait: Duration, now: Instant) -> bool {
     since.is_some_and(|t| now.duration_since(t) >= wait)
 }
 
-/// Run until `stop` is set. `on_collect` hears about every collection.
+/// Run until `stop` is set. `on_collect` hears about every collection that
+/// did something. Nothing is collected before automatic cleaning is
+/// confirmed: the engine refuses, and no deadline is set.
 pub fn run(
     host: &dyn Host,
     cfg: &Config,
@@ -139,14 +152,44 @@ pub fn run(
 ) -> Result<()> {
     let mut exits = exits::ExitWatcher::new()?;
     let fs = watch::FsWatcher::new(&host.watch_paths())?;
-    let collect = |g: Generation| match host.collect(g) {
-        Ok(s) => on_collect(g, &s),
-        Err(e) => eprintln!("agent-gc: {g:?} collection failed: {e:#}"),
+    // Returns whether the collection stopped at its budget.
+    let collect = |g: Generation| -> bool {
+        match host.collect(g) {
+            Ok(s) => {
+                if s.touched() {
+                    on_collect(g, &s);
+                }
+                s.more
+            }
+            Err(e) => {
+                eprintln!("agent-gc: {g:?} collection failed: {e:#}");
+                false
+            }
+        }
     };
-    // Catch up first: whatever is due now.
-    collect(Generation::Old);
-    collect(Generation::Young);
-    let mut due = host.next_due();
+    // Where the next deadline is, and its generation (`None`: just look again).
+    let schedule = |not_before: SystemTime| -> (SystemTime, Option<Generation>) {
+        match host.next_due() {
+            Some(d) => (d.at.max(not_before), Some(d.generation)),
+            None => (SystemTime::now() + cfg.recheck, None),
+        }
+    };
+    // The generation that stopped at its budget, if any.
+    let mut left: Option<Generation> = None;
+    let run_one = |g: Generation, left: &mut Option<Generation>| {
+        if collect(g) {
+            *left = Some(g);
+        }
+    };
+    // Catch up: what the pacer says is due, and young garbage (cheap).
+    if let Some(g) = host.pending() {
+        run_one(g, &mut left);
+    }
+    run_one(Generation::Young, &mut left);
+    let (mut due, mut due_gen) = schedule(SystemTime::now());
+    if let Some(g) = left.take() {
+        (due, due_gen) = (SystemTime::now() + cfg.more_wait, Some(g));
+    }
     exits.set(&host.agent_pids());
     let mut last_recompute = Instant::now();
     let mut agent_exit: Option<Instant> = None;
@@ -172,20 +215,23 @@ pub fn run(
         }
         let now = Instant::now();
         let mut recompute = false;
+        let mut not_before = SystemTime::now();
         if ready(agent_exit, cfg.grace, now) {
             agent_exit = None;
-            collect(Generation::Young);
+            run_one(Generation::Young, &mut left);
             recompute = true;
         }
         if SystemTime::now() >= due {
-            collect(Generation::Old);
-            collect(Generation::Young);
+            if let Some(g) = due_gen {
+                run_one(g, &mut left);
+                not_before = SystemTime::now() + cfg.min_pass;
+            }
             recompute = true;
         }
         if now >= next_disk {
             next_disk = now + cfg.disk_every;
             if let Some(g) = host.pending() {
-                collect(g);
+                run_one(g, &mut left);
                 recompute = true;
             }
         }
@@ -196,9 +242,13 @@ pub fn run(
             recompute = true;
         }
         if recompute {
-            due = host.next_due();
+            (due, due_gen) = schedule(not_before);
             exits.set(&host.agent_pids());
             last_recompute = Instant::now();
+        }
+        if let Some(g) = left.take() {
+            // Dead objects are left over: pick them up soon.
+            (due, due_gen) = (SystemTime::now() + cfg.more_wait, Some(g));
         }
     }
     Ok(())
@@ -216,7 +266,10 @@ mod tests {
             min_recompute: Duration::ZERO,
             disk_every: Duration::from_secs(3600),
             max_sleep: Duration::from_secs(3600),
-            slice: Duration::from_millis(50),
+            slice: Duration::from_millis(20),
+            min_pass: Duration::from_millis(400),
+            more_wait: Duration::from_millis(50),
+            recheck: Duration::from_millis(100),
         }
     }
 
@@ -260,10 +313,28 @@ mod tests {
     struct Fake {
         log: Mutex<Vec<String>>,
         agents: Mutex<Vec<u32>>,
-        due: Mutex<SystemTime>,
+        due: Mutex<Option<Due>>,
+        /// Collections that report `more` before the heap runs dry.
+        more: Mutex<u32>,
+        /// What the engine would do: nothing before confirmation.
+        confirmed: bool,
+    }
+    impl Fake {
+        fn new(due: Option<Due>) -> Arc<Fake> {
+            Arc::new(Fake {
+                log: Mutex::new(vec![]),
+                agents: Mutex::new(vec![]),
+                due: Mutex::new(due),
+                more: Mutex::new(0),
+                confirmed: true,
+            })
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
     }
     impl Host for Fake {
-        fn next_due(&self) -> SystemTime {
+        fn next_due(&self) -> Option<Due> {
             *self.due.lock().unwrap()
         }
         fn agent_pids(&self) -> Vec<u32> {
@@ -273,18 +344,37 @@ mod tests {
             vec![]
         }
         fn collect(&self, g: Generation) -> Result<CleanedSummary> {
+            if !self.confirmed {
+                return Ok(CleanedSummary::default());
+            }
             self.log.lock().unwrap().push(format!("{g:?}"));
-            Ok(CleanedSummary::default())
+            let mut more = self.more.lock().unwrap();
+            let s = CleanedSummary {
+                more: *more > 0,
+                ..Default::default()
+            };
+            *more = more.saturating_sub(1);
+            Ok(s)
         }
         fn pending(&self) -> Option<Generation> {
             None
         }
     }
 
-    fn spawn_loop(host: Arc<Fake>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
-        std::thread::spawn(move || {
-            run(host.as_ref(), &fast(), &stop, &|_, _| {}).unwrap();
+    fn far() -> Option<Due> {
+        Some(Due {
+            at: SystemTime::now() + Duration::from_secs(86400),
+            generation: Generation::Old,
         })
+    }
+
+    fn run_for(host: Arc<Fake>, how_long: Duration) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s) = (host.clone(), stop.clone());
+        let t = std::thread::spawn(move || run(h.as_ref(), &fast(), &s, &|_, _| {}).unwrap());
+        std::thread::sleep(how_long);
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
     }
 
     #[test]
@@ -293,40 +383,78 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        let host = Arc::new(Fake {
-            log: Mutex::new(vec![]),
-            agents: Mutex::new(vec![agent.id()]),
-            due: Mutex::new(SystemTime::now() + Duration::from_secs(86400)),
-        });
+        let host = Fake::new(far());
+        *host.agents.lock().unwrap() = vec![agent.id()];
         let stop = Arc::new(AtomicBool::new(false));
-        let t = spawn_loop(host.clone(), stop.clone());
+        let (h, s) = (host.clone(), stop.clone());
+        let t = std::thread::spawn(move || run(h.as_ref(), &fast(), &s, &|_, _| {}).unwrap());
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(*host.log.lock().unwrap(), ["Old", "Young"], "catch-up only");
+        assert_eq!(host.log(), ["Young"], "catch-up only");
         host.agents.lock().unwrap().clear();
         agent.kill().unwrap();
         agent.wait().unwrap();
         std::thread::sleep(Duration::from_millis(600));
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
-        assert_eq!(*host.log.lock().unwrap(), ["Old", "Young", "Young"]);
+        assert_eq!(host.log(), ["Young", "Young"]);
     }
 
     #[test]
-    fn deadline_triggers_collection() {
-        let host = Arc::new(Fake {
-            log: Mutex::new(vec![]),
-            agents: Mutex::new(vec![]),
-            due: Mutex::new(SystemTime::now() + Duration::from_millis(300)),
+    fn deadline_runs_its_generation_once() {
+        let host = Fake::new(Some(Due {
+            at: SystemTime::now() + Duration::from_millis(200),
+            generation: Generation::Young,
+        }));
+        let h = host.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            *h.due.lock().unwrap() = far();
         });
-        let stop = Arc::new(AtomicBool::new(false));
-        let t = spawn_loop(host.clone(), stop.clone());
-        std::thread::sleep(Duration::from_millis(150));
-        // The deadline is recomputed after the collection; push it away.
-        *host.due.lock().unwrap() = SystemTime::now() + Duration::from_secs(86400);
-        std::thread::sleep(Duration::from_millis(500));
-        stop.store(true, Ordering::Relaxed);
+        run_for(host.clone(), Duration::from_millis(600));
         t.join().unwrap();
-        // Catch-up, then once at the deadline: not a spin.
-        assert_eq!(*host.log.lock().unwrap(), ["Old", "Young", "Old", "Young"]);
+        assert_eq!(host.log(), ["Young", "Young"]);
+    }
+
+    #[test]
+    fn a_deadline_stuck_in_the_past_does_not_spin() {
+        let host = Fake::new(Some(Due {
+            at: SystemTime::now() - Duration::from_secs(60),
+            generation: Generation::Young,
+        }));
+        run_for(host.clone(), Duration::from_millis(1000));
+        // Catch-up, the stuck deadline, then at most one pass per min_pass.
+        let n = host.log().len();
+        assert!((2..=5).contains(&n), "{n} collections in 1 s");
+    }
+
+    #[test]
+    fn unconfirmed_never_collects_or_spins() {
+        let host = Arc::new(Fake {
+            confirmed: false,
+            ..Arc::try_unwrap(Fake::new(None)).ok().unwrap()
+        });
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                run(host.as_ref(), &fast(), &stop, &|_, _| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                })
+                .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            stop.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "nothing to report");
+        assert!(host.log().is_empty());
+    }
+
+    #[test]
+    fn leftover_work_is_picked_up_soon() {
+        let host = Fake::new(far());
+        *host.more.lock().unwrap() = 2;
+        run_for(host.clone(), Duration::from_millis(500));
+        // Catch-up stopped at its budget twice; two more passes finish it.
+        assert_eq!(host.log(), ["Young", "Young", "Young"]);
     }
 }

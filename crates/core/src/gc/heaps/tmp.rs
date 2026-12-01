@@ -181,7 +181,10 @@ mod tests {
             heaps: vec![Box::new(heap(root.path()))],
             store: &store,
         };
-        assert_eq!(c.next_due(&snap(vec![])), Some(touched + TMP_IDLE));
+        assert_eq!(
+            c.next_due(&snap(vec![])),
+            Some((touched + TMP_IDLE, crate::gc::Generation::Young))
+        );
     }
 
     #[test]

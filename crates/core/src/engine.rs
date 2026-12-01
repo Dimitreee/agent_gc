@@ -42,6 +42,25 @@ pub struct CleanedSummary {
     /// Bytes those objects still take; `bytes` counts only freed space.
     #[serde(default)]
     pub held: u64,
+    /// Stopped at the tick budget: more is dead and waiting.
+    #[serde(default)]
+    pub more: bool,
+}
+
+impl CleanedSummary {
+    /// Anything happened at all.
+    pub fn touched(&self) -> bool {
+        self.bytes + self.held > 0
+            || self.processes + self.worktrees + self.quarantined > 0
+            || !self.errors.is_empty()
+    }
+}
+
+/// The next moment something may need collecting, and which generation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Due {
+    pub at: SystemTime,
+    pub generation: Generation,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -207,6 +226,7 @@ impl Engine {
             worktrees: old.worktrees + young.worktrees,
             quarantined: old.quarantined + young.quarantined,
             held: old.held + young.held,
+            more: old.more || young.more,
             errors: [old.errors, young.errors].concat(),
         };
         let _ = self.store.set_last_clean_errors(&summary.errors);
@@ -240,23 +260,34 @@ impl Engine {
     }
 
     /// The next moment something may need collecting: an object outgrowing
-    /// its idle time or tenure, a graveyard entry expiring, the daily old
-    /// collection. Agent exits and disk pressure come as events instead.
-    pub fn next_due(&self) -> SystemTime {
+    /// its idle time or tenure (its heap's generation), a graveyard entry
+    /// expiring (any collection finishes those), the daily old collection.
+    /// Agent exits and disk pressure come as events instead. `None` until
+    /// automatic cleaning is confirmed.
+    pub fn next_due(&self) -> Option<Due> {
+        if !self.store.settings().auto_clean_confirmed {
+            return None;
+        }
         let now = SystemTime::now();
         let pacer: PacerState = self.store.read(PACER);
-        let old = pacer
-            .last_old
-            .map_or(now, |t| SystemTime::from(t) + pacer::OLD_EVERY);
-        [
-            Some(old),
-            self.collector().next_due(&self.snapshot()),
-            self.graveyard().next_expiry().map(SystemTime::from),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-        .unwrap_or(now)
+        let old = Due {
+            at: pacer
+                .last_old
+                .map_or(now, |t| SystemTime::from(t) + pacer::OLD_EVERY),
+            generation: Generation::Old,
+        };
+        let objects = self
+            .collector()
+            .next_due(&self.snapshot())
+            .map(|(at, generation)| Due { at, generation });
+        let graveyard = self.graveyard().next_expiry().map(|t| Due {
+            at: SystemTime::from(t),
+            generation: Generation::Young,
+        });
+        [Some(old), objects, graveyard]
+            .into_iter()
+            .flatten()
+            .min_by_key(|d| d.at)
     }
 
     /// The generation that is due now; nothing before automatic cleaning
@@ -601,10 +632,12 @@ mod tests {
     fn next_due_includes_graveyard_and_daily_old() {
         let f = build();
         let e = engine(f._home.path());
+        assert_eq!(e.next_due(), None, "nothing is due before confirmation");
         e.confirm_auto_clean().unwrap();
         let day = std::time::Duration::from_secs(86400);
-        let due = e.next_due();
-        assert!(due > SystemTime::now() + day - std::time::Duration::from_secs(60));
+        let due = e.next_due().unwrap();
+        assert_eq!(due.generation, Generation::Old);
+        assert!(due.at > SystemTime::now() + day - std::time::Duration::from_secs(60));
         let file = f._home.path().join("x.txt");
         fs::write(&file, "x").unwrap();
         e.graveyard()
@@ -616,7 +649,9 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let due = e.next_due();
+        let due = e.next_due().unwrap();
+        assert_eq!(due.generation, Generation::Young);
+        let due = due.at;
         let in2h = SystemTime::now() + std::time::Duration::from_secs(7200);
         assert!(due <= in2h && due > in2h - std::time::Duration::from_secs(60));
     }

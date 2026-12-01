@@ -67,19 +67,20 @@ impl<'a> Collector<'a> {
 
     /// The next moment an object of an automatic heap stops being kept
     /// alive by time alone (`min_idle` or `tenure`).
-    pub fn next_due(&self, snap: &Snapshot) -> Option<SystemTime> {
+    pub fn next_due(&self, snap: &Snapshot) -> Option<(SystemTime, Generation)> {
         self.marked(snap, None)
             .into_iter()
             .filter(|(i, _, _, _)| self.heaps[*i].policy().auto)
             .filter_map(|(i, o, v, dead_since)| {
                 let p = self.heaps[i].policy();
-                match v {
+                let at = match v {
                     Verdict::Live("recently used") => o.last_touch.map(|t| t + p.min_idle),
                     Verdict::Live("not dead long enough") => dead_since.map(|d| d + p.tenure),
                     _ => None,
-                }
+                };
+                at.map(|t| (t, self.heaps[i].generation()))
             })
-            .min()
+            .min_by_key(|(t, _)| *t)
     }
 
     /// Act on dead objects that may go without the user. `gen: None` runs
@@ -108,8 +109,10 @@ impl<'a> Collector<'a> {
             .collect();
         let started = Instant::now();
         let mut refreshed: Option<Instant> = None;
+        summary.more = cands.len() > MAX_OBJECTS_PER_TICK;
         for (i, obj) in plan(cands, MAX_OBJECTS_PER_TICK) {
             if gen == Some(Generation::Young) && started.elapsed() >= MAX_YOUNG_TICK {
+                summary.more = true;
                 break;
             }
             if refreshed.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {

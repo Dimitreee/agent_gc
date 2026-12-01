@@ -159,7 +159,7 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
                     "auto mode needs agent-gc installed for good (brew install dimitreee/tap/agent-gc, or npm i -g agent-gc-cli); a copy run through npx goes away"
                 )
             })?;
-            let file = set_auto(engine, &setup, &exe)?;
+            let file = set_auto(engine, &service::System, &setup, &exe)?;
             println!(
                 "auto mode is on: agent-gc follows your agents in the background ({})",
                 file.display()
@@ -194,25 +194,36 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
     }
 }
 
-/// Confirm automatic cleaning and install the service.
+/// Confirm automatic cleaning and install the service; if the service
+/// cannot be installed, the confirmation is taken back.
 pub fn set_auto(
     engine: &Engine,
+    runner: &dyn service::Runner,
     setup: &service::Setup,
     exe: &std::path::Path,
 ) -> anyhow::Result<std::path::PathBuf> {
-    let mut settings = engine.store.settings();
+    let before = engine.store.settings();
+    let mut settings = before.clone();
     settings.auto_clean_confirmed = true;
     engine.store.save_settings(&settings)?;
-    service::install(&service::System, setup, exe)
+    service::install(runner, setup, exe).inspect_err(|_| {
+        let _ = engine.store.save_settings(&before);
+        let _ = service::uninstall(runner, setup);
+    })
+}
+
+/// Keep the service log under 1 MB while it runs.
+fn trim_log(log: &std::path::Path) {
+    if std::fs::metadata(log).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::write(log, "");
+    }
 }
 
 /// `agent-gc daemon`: the live collector, while this process is the owner.
 fn daemon(engine: &Engine) -> anyhow::Result<()> {
     use std::sync::atomic::AtomicBool;
     let log = engine.store.root().join("daemon.log");
-    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 1_000_000) {
-        let _ = std::fs::write(&log, "");
-    }
+    trim_log(&log);
     let stop = AtomicBool::new(false);
     let cfg = agent_gc_core::live::Config::default();
     eprintln!("agent-gc {} daemon started", env!("CARGO_PKG_VERSION"));
@@ -221,7 +232,8 @@ fn daemon(engine: &Engine) -> anyhow::Result<()> {
             Some(_owner) => {
                 eprintln!("collecting live");
                 agent_gc_core::live::run(engine, &cfg, &stop, &|g, s| {
-                    if s.bytes + s.held > 0 || s.processes > 0 || !s.errors.is_empty() {
+                    trim_log(&log);
+                    if s.touched() {
                         eprintln!(
                             "{g:?}: freed {}, kept {} restorable, {} processes, {} worktrees, {} errors",
                             bytes(s.bytes),
@@ -265,5 +277,63 @@ fn bytes(b: u64) -> String {
         b if b >= 1_000_000 => format!("{:.1} MB", b as f64 / 1e6),
         b if b >= 1_000 => format!("{:.1} KB", b as f64 / 1e3),
         b => format!("{b} B"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Failing;
+    impl service::Runner for Failing {
+        fn run(&self, prog: &str, args: &[&str]) -> anyhow::Result<String> {
+            if args.first() == Some(&"bootstrap") {
+                anyhow::bail!("{prog}: Bootstrap failed: 5: Input/output error");
+            }
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn failed_install_takes_the_confirmation_back() {
+        let d = tempfile::tempdir().unwrap();
+        let data = d.path().join("data");
+        let engine = Engine {
+            home: d.path().to_path_buf(),
+            env: Default::default(),
+            store: agent_gc_core::store::Store::open(data.clone()).unwrap(),
+            agents: vec![],
+            procs: Box::new(agent_gc_core::procs::SystemProcesses),
+            trasher: Box::new(agent_gc_core::cleanup::SystemTrash),
+        };
+        let setup = service::Setup {
+            os: service::Os::Mac,
+            home: d.path().to_path_buf(),
+            data,
+            xdg_config: None,
+            uid: 501,
+            env: vec![],
+        };
+        let r = set_auto(
+            &engine,
+            &Failing,
+            &setup,
+            std::path::Path::new("/x/agent-gc"),
+        );
+        assert!(r.is_err());
+        assert!(!engine.store.settings().auto_clean_confirmed);
+        assert!(!setup.file().exists());
+    }
+
+    #[test]
+    fn log_is_trimmed_past_a_megabyte() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("daemon.log");
+        std::fs::write(&log, vec![b'x'; 1_000_001]).unwrap();
+        trim_log(&log);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        std::fs::write(&log, "short").unwrap();
+        trim_log(&log);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "short");
     }
 }
