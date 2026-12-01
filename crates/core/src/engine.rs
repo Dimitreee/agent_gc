@@ -151,18 +151,23 @@ pub struct Engine {
     pub trasher: Box<dyn Trasher + Send + Sync>,
 }
 
+/// Where Agent GC keeps its own data: `AGENT_GC_DATA_DIR` or the platform data dir.
+pub fn data_dir(env: &HashMap<String, String>) -> Result<PathBuf> {
+    Ok(match env.get("AGENT_GC_DATA_DIR") {
+        Some(d) => PathBuf::from(d),
+        None => dirs::data_dir()
+            .context("no data directory")?
+            .join("agent-gc"),
+    })
+}
+
 impl Engine {
     /// The real machine: $HOME, process environment, system processes and trash.
     /// `AGENT_GC_DATA_DIR` overrides where Agent GC keeps its own data.
     pub fn system() -> Result<Engine> {
         let home = dirs::home_dir().context("no home directory")?;
         let env: HashMap<String, String> = std::env::vars().collect();
-        let data = match env.get("AGENT_GC_DATA_DIR") {
-            Some(d) => PathBuf::from(d),
-            None => dirs::data_dir()
-                .context("no data directory")?
-                .join("agent-gc"),
-        };
+        let data = data_dir(&env)?;
         Ok(Engine {
             home,
             env,
@@ -546,6 +551,27 @@ impl Engine {
         Ok(summary)
     }
 
+    /// Best effort: drop scheduler journals of sessions that are gone and old.
+    fn prune_sched_journals(&self) {
+        let mut live = std::collections::HashSet::new();
+        for (_, inst) in self.installs() {
+            if inst.agent != AgentKind::Claude {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(inst.config_dir.join("sessions")) else {
+                continue;
+            };
+            for e in rd.flatten() {
+                let v = read_json(&e.path());
+                if let Some(id) = v.get("sessionId").and_then(|x| x.as_str()) {
+                    live.insert(id.to_string());
+                }
+            }
+        }
+        let dir = crate::sched::sched_dir(self.store.root());
+        crate::sched::journal::prune_stale(&dir, &live, Utc::now());
+    }
+
     /// Collect one generation, and finish graveyard entries whose time is up.
     pub fn collect(&self, generation: Generation) -> Result<CleanedSummary> {
         if !self.store.settings().auto_clean_confirmed {
@@ -562,6 +588,7 @@ impl Engine {
         );
         // Every collection: a suspended helper is ended on time, the cap holds.
         summary.errors.extend(self.expire_graveyard());
+        self.prune_sched_journals();
         let mut pacer: PacerState = self.store.read(PACER);
         match generation {
             Generation::Young => pacer.last_young = Some(Utc::now()),

@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use agent_gc_core::chrono::{DateTime, Utc};
+use agent_gc_core::claude::hooks_install::{command_for, is_agent_gc_command, set_hook};
 use agent_gc_core::config_edit::edit_json;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::gc::graveyard::Entry;
@@ -148,28 +149,12 @@ pub fn run_hook() {
     }
 }
 
-/// Is this hook command ours (whatever path the binary had)?
-fn is_ours(command: &str) -> bool {
-    let Some(exe) = command.trim().strip_suffix(" notice --hook") else {
-        return false;
-    };
-    let exe = exe.trim_matches(|c| c == '\'' || c == '"');
-    Path::new(exe).file_name().is_some_and(|n| n == "agent-gc")
-}
-
-fn command_for(exe: &Path) -> String {
-    let p = exe.display().to_string();
-    if p.contains(char::is_whitespace) {
-        format!("'{p}' notice --hook")
-    } else {
-        format!("{p} notice --hook")
-    }
-}
+const HOOK_ARGS: &str = "notice --hook";
 
 /// Add (or remove) our SessionStart hook in every Claude installation.
 /// Returns how many installations were changed.
 pub fn set_notify(engine: &Engine, exe: &Path, on: bool) -> anyhow::Result<usize> {
-    let command = command_for(exe);
+    let command = command_for(exe, HOOK_ARGS);
     let mut changed = 0;
     for (_, inst) in engine.installs() {
         if inst.agent != AgentKind::Claude {
@@ -181,78 +166,15 @@ pub fn set_notify(engine: &Engine, exe: &Path, on: bool) -> anyhow::Result<usize
         }
         let before = std::fs::read(&path).ok();
         edit_json(&path, &engine.store.backups_dir(), |v| {
-            edit_settings(v, &command, on)
+            set_hook(v, "SessionStart", None, &command, on, &|c| {
+                is_agent_gc_command(c, HOOK_ARGS)
+            })
         })?;
         if std::fs::read(&path).ok() != before {
             changed += 1;
         }
     }
     Ok(changed)
-}
-
-fn edit_settings(v: &mut Value, command: &str, on: bool) -> anyhow::Result<()> {
-    let root = v
-        .as_object_mut()
-        .context("settings.json is not an object")?;
-    if on {
-        let already = root
-            .get("hooks")
-            .and_then(|h| h.get("SessionStart"))
-            .and_then(Value::as_array)
-            .is_some_and(|gs| {
-                gs.iter().any(|g| {
-                    g["hooks"]
-                        .as_array()
-                        .is_some_and(|hs| hs.iter().any(|h| h["command"].as_str() == Some(command)))
-                })
-            });
-        if already {
-            return Ok(());
-        }
-        // A copy from a binary that has since moved is replaced, not doubled.
-        remove_ours(root);
-        let hooks = root.entry("hooks").or_insert_with(|| json!({}));
-        let hooks = hooks
-            .as_object_mut()
-            .context("\"hooks\" is not an object")?;
-        let groups = hooks.entry("SessionStart").or_insert_with(|| json!([]));
-        groups
-            .as_array_mut()
-            .context("\"SessionStart\" is not a list")?
-            .push(json!({"hooks": [{"type": "command", "command": command}]}));
-    } else {
-        remove_ours(root);
-    }
-    Ok(())
-}
-
-/// Remove our hook entries; groups and containers left empty by that go too.
-fn remove_ours(root: &mut serde_json::Map<String, Value>) {
-    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return;
-    };
-    let Some(groups) = hooks.get_mut("SessionStart").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let mut touched = false;
-    groups.retain_mut(|g| {
-        let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else {
-            return true;
-        };
-        let n = hs.len();
-        hs.retain(|h| !h["command"].as_str().is_some_and(is_ours));
-        if hs.len() == n {
-            return true;
-        }
-        touched = true;
-        !hs.is_empty()
-    });
-    if touched && groups.is_empty() {
-        hooks.remove("SessionStart");
-        if hooks.is_empty() {
-            root.remove("hooks");
-        }
-    }
 }
 
 /// `agent-gc notify on|off`.

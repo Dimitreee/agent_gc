@@ -413,3 +413,640 @@ fn top_json_lists_a_fixture_session() {
     assert_eq!(v[0]["stats"]["ctx_tokens"], 1234);
     assert_eq!(v[0]["stats"]["compactions"], 0);
 }
+
+fn statusline(data: &std::path::Path, stdin: &str) -> std::process::Output {
+    Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("AGENT_GC_DATA_DIR", data)
+        .args(["sched", "--statusline", "--install", "/cfg"])
+        .write_stdin(stdin.to_string())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn statusline_passes_stdin_to_previous_command() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"cat"}}}}"#,
+    )
+    .unwrap();
+    let input =
+        r#"{"x":1,"rate_limits":{"five_hour":{"used_percentage":64,"resets_at":4102444800}}}"#;
+    let out = statusline(d.path(), input);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), input);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(d.path().join("sched/rate_limits.json")).unwrap())
+            .unwrap();
+    assert_eq!(saved["five_hour_pct"], 64.0);
+}
+
+#[test]
+fn statusline_without_previous_prints_empty_line() {
+    let d = tempfile::tempdir().unwrap();
+    let out = statusline(
+        d.path(),
+        r#"{"rate_limits":{"five_hour":{"used_percentage":5}}}"#,
+    );
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
+}
+
+#[test]
+fn statusline_survives_bad_stdin_and_slow_previous() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"sleep 30"}}}}"#,
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let out = statusline(d.path(), "not json");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
+    assert!(t.elapsed().as_secs() < 7);
+}
+
+#[test]
+fn statusline_does_not_hang_on_background_stdout_holder() {
+    let d = tempfile::tempdir().unwrap();
+    fs::write(
+        d.path().join("settings.json"),
+        r#"{"sched":{"prev_status_line":{"/cfg":{"type":"command","command":"echo hi; (sleep 30 &)"}}}}"#,
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let out = statusline(d.path(), "{}");
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(s == "hi\n" || s == "\n", "{s:?}");
+    assert!(t.elapsed().as_secs() < 7);
+}
+
+fn hook(data: &std::path::Path, kind: &str, stdin: &str) -> std::process::Output {
+    Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("AGENT_GC_DATA_DIR", data)
+        .args(["sched", "--hook", kind])
+        .write_stdin(stdin.to_string())
+        .output()
+        .unwrap()
+}
+
+fn enable_sched(data: &std::path::Path) {
+    fs::write(data.join("settings.json"), r#"{"sched":{"enabled":true}}"#).unwrap();
+}
+
+/// A fixture main transcript; returns its path.
+fn fixture_transcript(dir: &std::path::Path) -> std::path::PathBuf {
+    let t = dir.join("proj/sess-1.jsonl");
+    fs::create_dir_all(t.parent().unwrap()).unwrap();
+    fs::write(
+        &t,
+        "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":1000,\"output_tokens\":5}}}\n",
+    )
+    .unwrap();
+    t
+}
+
+fn hook_input(transcript: &std::path::Path, event: &str, extra: serde_json::Value) -> String {
+    let mut v = serde_json::json!({
+        "session_id": "sess-1",
+        "transcript_path": transcript,
+        "cwd": "/tmp",
+        "hook_event_name": event,
+        "permission_mode": "default",
+    });
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v.to_string()
+}
+
+/// The `PostToolUseFailure` input for a failed Bash call (Claude Code
+/// 2.1.326 shape: `error`, no `tool_response`).
+fn failure_post(transcript: &std::path::Path, command: &str, error: &str) -> String {
+    hook_input(
+        transcript,
+        "PostToolUseFailure",
+        serde_json::json!({"tool_name":"Bash","tool_input":{"command":command},
+            "tool_use_id":"toolu_1","error":error,"is_interrupt":false}),
+    )
+}
+
+const BUILD_ERR: &str = "Exit code 101\nerror[E0425]: cannot find value `x`";
+
+/// Five identical failing `cargo build` calls, each as pre + post; the
+/// stdout of every pre, in order.
+fn failing_cycles(data: &std::path::Path, transcript: &std::path::Path) -> Vec<String> {
+    let call = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"cargo build"}});
+    let mut outs = Vec::new();
+    for _ in 0..5 {
+        let pre = hook(
+            data,
+            "pre",
+            &hook_input(transcript, "PreToolUse", call.clone()),
+        );
+        assert!(pre.status.success());
+        outs.push(String::from_utf8_lossy(&pre.stdout).to_string());
+        let p = hook(
+            data,
+            "post",
+            &failure_post(transcript, "cargo build", BUILD_ERR),
+        );
+        assert!(p.status.success());
+        assert!(p.stdout.is_empty());
+    }
+    outs
+}
+
+#[test]
+fn four_failures_with_same_error_stop_the_next_call() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    for i in 0..4 {
+        let p = hook(
+            d.path(),
+            "post",
+            &failure_post(&t, &format!("make step{i}"), "Exit code 2\nno rule"),
+        );
+        assert!(p.status.success() && p.stdout.is_empty());
+    }
+    let next = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"make other"}});
+    let out = hook(d.path(), "pre", &hook_input(&t, "PreToolUse", next));
+    let s = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(s.trim()).expect(&s);
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(v["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("same error 4 times in a row"));
+}
+
+#[test]
+fn hook_stops_after_repeated_error_and_prompt_resumes() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    let outs = failing_cycles(d.path(), &t);
+    assert_eq!(outs[0], "");
+    assert_eq!(outs[1], "");
+    assert!(
+        outs[2].contains("same command 3 times in a row"),
+        "{outs:?}"
+    );
+    assert!(outs[3].contains("same error 3 times in a row"), "{outs:?}");
+    let deny: serde_json::Value = serde_json::from_str(outs[4].trim()).unwrap();
+    assert_eq!(deny["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(deny["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("same error 4 times in a row"));
+    // Still stopped: a different write is denied too, a read is not.
+    let other = serde_json::json!({"tool_name":"Bash","tool_input":{"command":"ls"}});
+    let out = hook(
+        d.path(),
+        "pre",
+        &hook_input(&t, "PreToolUse", other.clone()),
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("\"deny\""));
+    let read = serde_json::json!({"tool_name":"Read","tool_input":{"file_path":"/a"}});
+    let out = hook(d.path(), "pre", &hook_input(&t, "PreToolUse", read));
+    assert!(out.stdout.is_empty());
+    // A user message lifts the stop.
+    let p = hook(
+        d.path(),
+        "prompt",
+        &hook_input(
+            &t,
+            "UserPromptSubmit",
+            serde_json::json!({"prompt":"try X"}),
+        ),
+    );
+    assert!(p.status.success() && p.stdout.is_empty());
+    let out = hook(d.path(), "pre", &hook_input(&t, "PreToolUse", other));
+    assert!(out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn hook_never_prints_allow() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    let t = fixture_transcript(d.path());
+    let outs = failing_cycles(d.path(), &t);
+    assert!(outs.iter().any(|o| !o.is_empty()));
+    for o in &outs {
+        assert!(!o.contains("allow"), "{o}");
+    }
+}
+
+#[test]
+fn hook_is_silent_on_garbage_stdin() {
+    let d = tempfile::tempdir().unwrap();
+    enable_sched(d.path());
+    for kind in ["pre", "post", "prompt", "bogus"] {
+        let out = hook(d.path(), kind, "not json");
+        assert!(out.status.success(), "{kind}");
+        assert!(out.stdout.is_empty(), "{kind}");
+    }
+}
+
+#[test]
+fn hook_is_silent_when_disabled() {
+    let d = tempfile::tempdir().unwrap();
+    let t = fixture_transcript(d.path());
+    let outs = failing_cycles(d.path(), &t);
+    assert!(outs.iter().all(String::is_empty), "{outs:?}");
+    assert!(!d.path().join("sched/sess-1").exists());
+}
+
+// ---- sched on / off / status / release ----
+
+fn agc(home: &std::path::Path) -> Command {
+    let mut c = Command::cargo_bin("agent-gc").unwrap();
+    c.env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.join("tmp"));
+    c
+}
+
+/// The bytes `edit_json` writes for a pretty-printed file.
+fn rendered(v: &serde_json::Value) -> String {
+    format!("{}\n", serde_json::to_string_pretty(v).unwrap())
+}
+
+fn foreign_settings() -> serde_json::Value {
+    serde_json::json!({
+        "theme": "dark",
+        "statusLine": {"type": "command", "command": "my-line"},
+        "hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "/bin/foreign"}]}
+        ]}
+    })
+}
+
+fn claude_home() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join(".claude");
+    fs::create_dir_all(&cfg).unwrap();
+    (home, cfg)
+}
+
+#[test]
+fn sched_on_off_restores_settings_byte_for_byte() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&foreign_settings());
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    let out = agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("restart"));
+    let on: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    for ev in [
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "UserPromptSubmit",
+    ] {
+        assert!(on["hooks"][ev].to_string().contains("sched --hook"), "{ev}");
+    }
+    assert!(on["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("sched --statusline --install"));
+    let out = agc(home.path()).args(["sched", "off"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn sched_on_off_other_formatting_is_json_equal() {
+    let (home, cfg) = claude_home();
+    let original = serde_json::to_string_pretty(&foreign_settings())
+        .unwrap()
+        .replace("  ", "    ");
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let back: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(back, foreign_settings());
+}
+
+#[test]
+fn sched_on_keeps_other_statusline_fields() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&serde_json::json!({
+        "statusLine": {"type": "command", "command": "x", "padding": 2}
+    }));
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let on: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(on["statusLine"]["padding"], 2);
+    assert_eq!(on["statusLine"]["type"], "command");
+    assert!(on["statusLine"]["command"]
+        .as_str()
+        .unwrap()
+        .contains("sched --statusline --install"));
+    // on again keeps it wrapped without losing the field
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let again: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(again["statusLine"], on["statusLine"]);
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn sched_on_without_tty_needs_yes() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&foreign_settings());
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    let out = agc(home.path()).args(["sched", "on"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr)
+        .contains("sched on changes Claude Code settings; re-run with --yes to confirm"));
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn sched_off_removes_only_our_hooks_among_foreign_ones() {
+    let (home, cfg) = claude_home();
+    fs::write(cfg.join("settings.json"), rendered(&foreign_settings())).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let on: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    let pre = on["hooks"]["PreToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 2, "foreign + ours in the same event");
+    assert!(on["hooks"]["PreToolUse"]
+        .to_string()
+        .contains("/bin/foreign"));
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let off: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(off["hooks"], foreign_settings()["hooks"]);
+}
+
+#[test]
+fn sched_off_leaves_user_changed_statusline() {
+    let (home, cfg) = claude_home();
+    fs::write(cfg.join("settings.json"), rendered(&foreign_settings())).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let mut v: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    v["statusLine"] = serde_json::json!({"type": "command", "command": "changed-by-user"});
+    fs::write(cfg.join("settings.json"), rendered(&v)).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let off: serde_json::Value =
+        serde_json::from_slice(&fs::read(cfg.join("settings.json")).unwrap()).unwrap();
+    assert_eq!(off["statusLine"]["command"], "changed-by-user");
+    assert!(off["hooks"]["UserPromptSubmit"].is_null());
+}
+
+fn write_state(home: &std::path::Path, session: &str, agent: &str, status: &str, reason: &str) {
+    let d = home.join("data/sched").join(session);
+    fs::create_dir_all(&d).unwrap();
+    fs::write(
+        d.join(format!("{agent}.state.json")),
+        serde_json::json!({"status": status, "reason": reason, "last_note_key": "k",
+            "sub_tokens": 240_000})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(d.join(format!("{agent}.jsonl")), "{\"x\":1}\n").unwrap();
+}
+
+#[test]
+fn sched_release_resumes_stopped_agent() {
+    let (home, _cfg) = claude_home();
+    write_state(
+        home.path(),
+        "abcdef12-0000",
+        "main",
+        "stopped",
+        "same error 4 times in a row",
+    );
+    write_state(home.path(), "ffff0000-1111", "main", "stopped", "other");
+    let out = agc(home.path())
+        .args(["sched", "release", "abc"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let d = home.path().join("data/sched/abcdef12-0000");
+    let st: serde_json::Value =
+        serde_json::from_slice(&fs::read(d.join("main.state.json")).unwrap()).unwrap();
+    assert_eq!(st["status"], "resumed");
+    assert!(st["last_note_key"].is_null());
+    assert_eq!(st["resumed_calls"], 1);
+    assert_eq!(st["quota_base"], 240_000, "quota counts from the release");
+    assert_eq!(fs::read(d.join("main.jsonl")).unwrap().len(), 0);
+    // the other session is untouched
+    let other =
+        fs::read_to_string(home.path().join("data/sched/ffff0000-1111/main.state.json")).unwrap();
+    assert!(other.contains("stopped"));
+}
+
+#[test]
+fn sched_release_ambiguous_prefix_lists_matches() {
+    let (home, _cfg) = claude_home();
+    write_state(home.path(), "abc111", "main", "stopped", "a");
+    write_state(home.path(), "abc222", "main", "stopped", "b");
+    let out = agc(home.path())
+        .args(["sched", "release", "abc"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("abc111") && err.contains("abc222"), "{err}");
+}
+
+#[test]
+fn sched_status_lists_stopped_with_reason() {
+    let (home, cfg) = claude_home();
+    fs::write(cfg.join("settings.json"), rendered(&foreign_settings())).unwrap();
+    write_state(
+        home.path(),
+        "abcdef12-0000",
+        "main",
+        "stopped",
+        "same error 4 times in a row",
+    );
+    write_state(home.path(), "abcdef12-0000", "agent7", "running", "");
+    let out = agc(home.path()).args(["sched", "status"]).output().unwrap();
+    assert!(out.status.success());
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("sched: off"), "{s}");
+    assert!(s.contains(".claude: hooks not installed"), "{s}");
+    assert!(s.contains("window: unknown"), "{s}");
+    assert!(
+        s.contains("  abcdef12 main stopped — same error 4 times in a row"),
+        "{s}"
+    );
+    assert!(!s.contains("agent7"), "{s}");
+    agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(
+        &agc(home.path())
+            .args(["sched", "status"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .to_string();
+    assert!(
+        s.contains("sched: on") && s.contains("hooks installed"),
+        "{s}"
+    );
+}
+
+#[test]
+fn sched_on_failing_midway_keeps_previous_statusline_recoverable() {
+    let (home, cfg) = claude_home();
+    let original = rendered(&foreign_settings());
+    fs::write(cfg.join("settings.json"), &original).unwrap();
+    let bad = home.path().join(".claude-zzz");
+    fs::create_dir_all(bad.join("projects")).unwrap();
+    fs::write(bad.join("settings.json"), "{ not json").unwrap();
+    let out = agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let mid = fs::read_to_string(cfg.join("settings.json")).unwrap();
+    assert!(
+        mid.contains("sched --statusline"),
+        "first install was wrapped: {mid}"
+    );
+    // a second attempt must not overwrite the saved previous value either
+    let _ = agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap();
+    agc(home.path()).args(["sched", "off"]).output().unwrap();
+    assert_eq!(
+        fs::read_to_string(cfg.join("settings.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn sched_statusline_works_for_config_dir_with_space() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join(".claude");
+    fs::create_dir_all(&cfg).unwrap();
+    // a second install whose path has a space and a quote
+    let spaced = home.path().join(".claude-my dir's");
+    fs::create_dir_all(spaced.join("projects")).unwrap();
+    let original = rendered(&serde_json::json!({
+        "statusLine": {"type": "command", "command": "echo prev-line"}
+    }));
+    fs::write(spaced.join("settings.json"), &original).unwrap();
+    assert!(agc(home.path())
+        .args(["sched", "on", "--yes"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let v: serde_json::Value =
+        serde_json::from_slice(&fs::read(spaced.join("settings.json")).unwrap()).unwrap();
+    let cmd = v["statusLine"]["command"].as_str().unwrap().to_string();
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&cmd)
+        .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "prev-line\n", "{cmd}");
+    assert!(agc(home.path())
+        .args(["sched", "off"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert_eq!(
+        fs::read_to_string(spaced.join("settings.json")).unwrap(),
+        original
+    );
+}

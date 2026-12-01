@@ -1,0 +1,151 @@
+//! Installing and removing our hooks in a Claude Code settings.json.
+
+use std::path::Path;
+
+use anyhow::Context as _;
+use serde_json::{json, Map, Value};
+
+/// Is this hook command ours (whatever path the binary had)?
+pub fn is_agent_gc_command(command: &str, args: &str) -> bool {
+    let Some(exe) = command.trim().strip_suffix(&format!(" {args}")) else {
+        return false;
+    };
+    let exe = exe.trim_matches(|c| c == '\'' || c == '"');
+    Path::new(exe).file_name().is_some_and(|n| n == "agent-gc")
+}
+
+/// The hook command line: the binary path (quoted if it has spaces) and args.
+pub fn command_for(exe: &Path, args: &str) -> String {
+    let p = exe.display().to_string();
+    if p.contains(char::is_whitespace) {
+        format!("'{p}' {args}")
+    } else {
+        format!("{p} {args}")
+    }
+}
+
+/// Add (`on`) or remove our hook for `event` in a settings value.
+/// `is_ours` recognises our commands whatever path the binary had.
+pub fn set_hook(
+    settings: &mut Value,
+    event: &str,
+    matcher: Option<&str>,
+    command: &str,
+    on: bool,
+    is_ours: &dyn Fn(&str) -> bool,
+) -> anyhow::Result<()> {
+    let root = settings
+        .as_object_mut()
+        .context("settings.json is not an object")?;
+    if !on {
+        remove_ours(root, event, is_ours);
+        return Ok(());
+    }
+    let already = root
+        .get("hooks")
+        .and_then(|h| h.get(event))
+        .and_then(Value::as_array)
+        .is_some_and(|gs| {
+            gs.iter().any(|g| {
+                g["hooks"]
+                    .as_array()
+                    .is_some_and(|hs| hs.iter().any(|h| h["command"].as_str() == Some(command)))
+            })
+        });
+    if already {
+        return Ok(());
+    }
+    // A copy from a binary that has since moved is replaced, not doubled.
+    remove_ours(root, event, is_ours);
+    let hooks = root.entry("hooks").or_insert_with(|| json!({}));
+    let hooks = hooks
+        .as_object_mut()
+        .context("\"hooks\" is not an object")?;
+    let groups = hooks.entry(event).or_insert_with(|| json!([]));
+    let mut group = json!({"hooks": [{"type": "command", "command": command}]});
+    if let Some(m) = matcher {
+        group["matcher"] = json!(m);
+    }
+    groups
+        .as_array_mut()
+        .with_context(|| format!("\"{event}\" is not a list"))?
+        .push(group);
+    Ok(())
+}
+
+/// Remove our hook entries; groups and containers left empty by that go too.
+fn remove_ours(root: &mut Map<String, Value>, event: &str, is_ours: &dyn Fn(&str) -> bool) {
+    let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(groups) = hooks.get_mut(event).and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut touched = false;
+    groups.retain_mut(|g| {
+        let Some(hs) = g.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let n = hs.len();
+        hs.retain(|h| !h["command"].as_str().is_some_and(is_ours));
+        if hs.len() == n {
+            return true;
+        }
+        touched = true;
+        !hs.is_empty()
+    });
+    if touched && groups.is_empty() {
+        hooks.remove(event);
+        if hooks.is_empty() {
+            root.remove("hooks");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ours(c: &str) -> bool {
+        is_agent_gc_command(c, "sched hook pre")
+    }
+
+    #[test]
+    fn pre_tool_use_round_trip_keeps_foreign_hooks() {
+        let orig = json!({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "/bin/x"}]}
+        ]}});
+        let mut v = orig.clone();
+        let cmd = command_for(Path::new("/opt/bin/agent-gc"), "sched hook pre");
+        set_hook(&mut v, "PreToolUse", Some("*"), &cmd, true, &ours).unwrap();
+        let groups = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[1]["matcher"], "*");
+        assert_eq!(groups[1]["hooks"][0]["command"], cmd.as_str());
+        set_hook(&mut v, "PreToolUse", Some("*"), &cmd, false, &ours).unwrap();
+        assert_eq!(v, orig);
+    }
+
+    #[test]
+    fn moved_binary_is_replaced_not_doubled() {
+        let mut v = json!({});
+        let old = command_for(Path::new("/old/agent-gc"), "sched hook pre");
+        let new = command_for(Path::new("/new dir/agent-gc"), "sched hook pre");
+        assert_eq!(new, "'/new dir/agent-gc' sched hook pre");
+        set_hook(&mut v, "PreToolUse", None, &old, true, &ours).unwrap();
+        set_hook(&mut v, "PreToolUse", None, &new, true, &ours).unwrap();
+        let groups = v["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["hooks"][0]["command"], new.as_str());
+        assert!(groups[0].get("matcher").is_none());
+    }
+
+    #[test]
+    fn off_removes_empty_containers() {
+        let mut v = json!({"a": 1});
+        let cmd = command_for(Path::new("/opt/bin/agent-gc"), "sched hook pre");
+        set_hook(&mut v, "PreToolUse", Some("*"), &cmd, true, &ours).unwrap();
+        set_hook(&mut v, "PreToolUse", Some("*"), &cmd, false, &ours).unwrap();
+        assert_eq!(v, json!({"a": 1}));
+    }
+}

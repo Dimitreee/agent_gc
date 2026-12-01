@@ -97,6 +97,10 @@ agent-gc auto off
 agent-gc budget claude:~/.claude 40000   # start-up budget: switch off only the heaviest unused sources until it fits; `off` removes it
 agent-gc budget repo     # this repository's start cost against its .agent-gc.toml budget
 agent-gc notify on       # opt in: one line at the next session start after an automatic switch-off
+agent-gc sched on        # opt in: warn and stop runaway Claude Code agents (asks first; --yes to skip)
+agent-gc sched status    # on/off, hooks per installation, the subscription window, stopped agents
+agent-gc sched release <id>   # let a stopped agent continue
+agent-gc sched off       # remove the hooks and restore your status line
 agent-gc toggle claude:~/.claude mcp:global:meshy off
 agent-gc toggle claude:~/.claude unused off    # every source not used in 30 days; each can go back on
 ```
@@ -130,6 +134,16 @@ Typing into a session:
 - tmux and iTerm2 only. The first time, macOS asks whether your terminal may control iTerm2 (Automation); if you said no, turn it on in System Settings → Privacy & Security → Automation. For sessions in other terminals `top` shows the tty and the folder. The tmux path is implemented and unit-tested but has not been tried against a live tmux yet (iTerm2 has).
 
 `agent-gc top --json` prints one snapshot of the same tree.
+
+## agent-gc sched
+
+An opt-in scheduler for Claude Code. It watches each agent's tool calls through Claude Code hooks, and warns or stops an agent that is stuck or burning through its budget (the same error again and again, a context that has grown too large, a subscription window nearly used up). It never kills a session: it tells the agent, and for a stop it refuses the next tool calls until the agent has reported back.
+
+Every agent is in one of four states: running (nothing to say), warned (the agent was told to wrap up soon), stopped (new tool calls are refused, except reads, until the stop is lifted), resumed (a stop was lifted and the agent carries on).
+
+A stop is lifted by sending a new message in the session, by `agent-gc sched release <id>` (a prefix of the session id is enough), or by `agent-gc sched off`.
+
+`agent-gc sched on` changes `settings.json` of every Claude Code installation: it adds PreToolUse, PostToolUse and UserPromptSubmit hooks and wraps your status line (which keeps working as before; the wrapper only reads the subscription usage from it). It asks before doing so, and `off` puts your settings back. Running sessions need a restart to pick the change up.
 
 ## Build
 

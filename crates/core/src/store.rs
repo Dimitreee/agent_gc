@@ -42,6 +42,8 @@ pub struct Settings {
     /// session-start notice).
     #[serde(default)]
     pub notice_seen: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sched: crate::sched::SchedSettings,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -440,5 +442,21 @@ mod tests {
         s.cache_put("b", json!(2), Duration::from_secs(0)).unwrap();
         assert_eq!(s.cache_get("a"), Some(json!(1)));
         assert_eq!(s.cache_get("b"), None);
+    }
+}
+
+#[cfg(test)]
+mod sched_settings_tests {
+    use super::*;
+
+    #[test]
+    fn settings_without_sched_get_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"auto_clean_confirmed":true}"#).unwrap();
+        assert_eq!(s.sched.window_warn_pct, 80);
+        assert_eq!(s.sched.same_err, (3, 4));
+        let p: Settings = serde_json::from_str(r#"{"sched":{"enabled":true}}"#).unwrap();
+        assert!(p.sched.enabled);
+        assert_eq!(p.sched.subagent_soft_tokens, 110_000);
+        assert_eq!(p.sched.subagent_hard_tokens, 230_000);
     }
 }
