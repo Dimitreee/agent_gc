@@ -52,6 +52,18 @@ const rules = [
 			return null;
 		},
 	},
+	{
+		name: 'cli-complete',
+		test(files) {
+			// Every command in USAGE (crates/cli/src/main.rs) must be documented.
+			const html = files.get('cli/index.html') ?? '';
+			const commands = ['scan', 'clean', 'top', 'restore', 'auto on', 'auto switch-off on', 'toggle', 'budget', 'budget repo', 'notify', 'sched on', 'sched release'];
+			for (const c of commands) {
+				if (!html.includes(`agent-gc ${c}`)) return `cli/index.html: missing "agent-gc ${c}"`;
+			}
+			return null;
+		},
+	},
 ];
 
 const files = existsSync(DIST) ? walk(DIST) : new Map();
