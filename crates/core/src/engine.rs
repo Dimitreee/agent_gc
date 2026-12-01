@@ -375,7 +375,8 @@ impl Engine {
                         FOLDER_CWDS_TTL,
                     );
                 }
-                let measured = measure::repo_headline(&measure::measurements_of(&files), now);
+                let ms = measure::measurements_of(&files);
+                let measured = measure::repo_headline(&ms, now);
                 let all = match pass {
                     Pass::Full(Some(known)) if known.contains_key(&inst.id) => {
                         known[&inst.id].clone()
@@ -420,6 +421,8 @@ impl Engine {
                     machine_part: measured.map(|m| m.saturating_sub(repo_part)),
                     heaviest_machine,
                     over: matches!((measured, limit), (Some(m), Some(l)) if m > l),
+                    newest_session: ms.iter().map(|m| m.at).filter(|at| *at <= now).max(),
+                    recent_window: measure::recent_window(&ms, now),
                 }
             })
             .collect();

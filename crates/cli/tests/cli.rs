@@ -296,7 +296,7 @@ fn budget_repo_unmeasured_install_and_sources_heaviest_first() {
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(out.status.success(), "{text}");
     assert!(
-        text.contains("no sessions in this repository in the last 7 days"),
+        text.contains("no recorded sessions in this repository"),
         "{text}"
     );
     let claude = text.find("  CLAUDE.md").expect(&text);

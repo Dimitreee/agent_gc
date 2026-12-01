@@ -498,14 +498,12 @@ fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
     println!("(all figures are estimates)");
     for i in &rb.installs {
         println!();
+        let now = agent_gc_core::chrono::Utc::now();
         match i.measured {
-            None => println!(
-                "{} — no sessions in this repository in the last 7 days",
-                i.label
-            ),
-            Some(m) => {
+            None => println!("{}", measured_line(i, now)),
+            Some(_) => {
                 println!("{}", i.label);
-                println!("  measured at session start: {}", fmt_tokens(m));
+                println!("{}", measured_line(i, now));
                 if let Some(line) = limit.and_then(|l| budget_line(i, l)) {
                     println!("  {line}");
                 }
@@ -524,6 +522,31 @@ fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
     for s in sorted_repo_sources(&rb.repo_sources) {
         println!("  {}  {}", fmt_tokens(s.tokens), repo_source_label(s));
     }
+}
+
+/// What was measured for one installation: the 7-day median, or the median
+/// of the last 10 sessions with the newest one's age, or nothing recorded.
+fn measured_line(
+    i: &agent_gc_core::budget::RepoInstallBudget,
+    now: agent_gc_core::chrono::DateTime<agent_gc_core::chrono::Utc>,
+) -> String {
+    let Some(m) = i.measured else {
+        return format!("{} — no recorded sessions in this repository", i.label);
+    };
+    let mut s = format!("  measured at session start: {}", fmt_tokens(m));
+    if !i.recent_window {
+        s.push_str(" (median of the last 10 sessions");
+        if let Some(at) = i.newest_session {
+            let days = (now - at).num_days().max(0);
+            s.push_str(&match days {
+                0 => ", newest today".to_string(),
+                1 => ", newest 1 day ago".to_string(),
+                d => format!(", newest {d} days ago"),
+            });
+        }
+        s.push(')');
+    }
+    s
 }
 
 fn sorted_repo_sources(list: &[agent_gc_core::Source]) -> Vec<&agent_gc_core::Source> {
@@ -552,6 +575,47 @@ fn bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install_budget(
+        measured: Option<u32>,
+        newest_days: Option<i64>,
+        recent_window: bool,
+        now: agent_gc_core::chrono::DateTime<agent_gc_core::chrono::Utc>,
+    ) -> agent_gc_core::budget::RepoInstallBudget {
+        agent_gc_core::budget::RepoInstallBudget {
+            install_id: "i".into(),
+            label: "~/.claude".into(),
+            config_dir: Default::default(),
+            measured,
+            repo_part: 0,
+            machine_part: None,
+            heaviest_machine: vec![],
+            over: false,
+            newest_session: newest_days.map(|d| now - agent_gc_core::chrono::Duration::days(d)),
+            recent_window,
+        }
+    }
+
+    #[test]
+    fn measured_lines_say_what_was_measured() {
+        let now = agent_gc_core::chrono::Utc::now();
+        assert_eq!(
+            measured_line(&install_budget(None, None, false, now), now),
+            "~/.claude — no recorded sessions in this repository"
+        );
+        assert_eq!(
+            measured_line(&install_budget(Some(9000), Some(0), true, now), now),
+            "  measured at session start: 9.0k tokens"
+        );
+        assert_eq!(
+            measured_line(&install_budget(Some(9000), Some(12), false, now), now),
+            "  measured at session start: 9.0k tokens (median of the last 10 sessions, newest 12 days ago)"
+        );
+        assert_eq!(
+            measured_line(&install_budget(Some(9000), Some(1), false, now), now),
+            "  measured at session start: 9.0k tokens (median of the last 10 sessions, newest 1 day ago)"
+        );
+    }
 
     #[test]
     fn dry_run_lists_a_source_as_a_switch_off_not_bytes() {

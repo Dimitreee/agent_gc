@@ -14,7 +14,8 @@ use super::sources::{
 use crate::mcp_probe::{Probe, Probing};
 use crate::model::{Flag, Scope, Source, SourceKind};
 
-/// Sources of the repository at `repo`: its `CLAUDE.md` (with `@` imports),
+/// Sources of the repository at `repo`: its `CLAUDE.md` and
+/// `.claude/CLAUDE.md` (with `@` imports),
 /// skills, `.mcp.json` servers that `loads` (approved, not disabled) and
 /// settings hooks. All are `Scope::Repo`, enabled and not toggleable. An MCP
 /// server is sized by its tool schema as `probing` allows (a server that does
@@ -23,14 +24,19 @@ use crate::model::{Flag, Scope, Source, SourceKind};
 pub fn repo_sources(repo: &Path, probing: &Probing, loads: &dyn Fn(&str) -> bool) -> Vec<Source> {
     let mut list = Vec::new();
 
-    let chars = instructions_chars(&repo.join("CLAUDE.md"), 0, &mut HashSet::new());
-    if chars > 0 {
-        list.push(repo_source(
-            "repo:instructions:CLAUDE.md".into(),
-            SourceKind::Instructions,
-            "CLAUDE.md".into(),
-            estimate_tokens_n(chars),
-        ));
+    // Claude Code loads both as project memory; an import shared by the two
+    // is counted once.
+    let mut seen_files = HashSet::new();
+    for name in ["CLAUDE.md", ".claude/CLAUDE.md"] {
+        let chars = instructions_chars(&repo.join(name), 0, &mut seen_files);
+        if chars > 0 {
+            list.push(repo_source(
+                format!("repo:instructions:{name}"),
+                SourceKind::Instructions,
+                name.into(),
+                estimate_tokens_n(chars),
+            ));
+        }
     }
 
     for s in skills_in(&repo.join(".claude/skills"), 3) {
@@ -308,6 +314,19 @@ mod tests {
         assert!(l
             .iter()
             .all(|s| s.scope == Scope::Repo && s.id.starts_with("repo:")));
+    }
+
+    #[test]
+    fn dot_claude_claude_md_is_a_repo_source() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        fs::create_dir_all(r.join(".claude")).unwrap();
+        fs::write(r.join(".claude/CLAUDE.md"), "p".repeat(400)).unwrap();
+        let l = repo_sources(r);
+        let s = by(&l, "repo:instructions:.claude/CLAUDE.md");
+        assert_eq!(s.kind, SourceKind::Instructions);
+        assert_eq!(s.name, ".claude/CLAUDE.md");
+        assert_eq!(s.tokens, 100);
     }
 
     #[test]

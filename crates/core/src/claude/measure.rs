@@ -393,16 +393,20 @@ pub fn measurements_of(files: &[PathBuf]) -> Vec<Measurement> {
 /// A repository's typical start cost: the 7-day median, or the median of its
 /// newest 10 sessions when fewer than 3 fall in the window.
 pub fn repo_headline(ms: &[Measurement], now: DateTime<Utc>) -> Option<u32> {
-    let in_window = ms
-        .iter()
-        .filter(|m| m.at > now - Duration::days(7) && m.at <= now)
-        .count();
-    if in_window >= 3 {
+    if recent_window(ms, now) {
         return headline(ms, now);
     }
     let mut newest: Vec<&Measurement> = ms.iter().filter(|m| m.at <= now).collect();
     newest.sort_by_key(|m| std::cmp::Reverse(m.at));
     median(newest.iter().take(10).map(|m| m.start_tokens).collect())
+}
+
+/// At least 3 sessions in the last 7 days: [`repo_headline`] is their median.
+pub fn recent_window(ms: &[Measurement], now: DateTime<Utc>) -> bool {
+    ms.iter()
+        .filter(|m| m.at > now - Duration::days(7) && m.at <= now)
+        .count()
+        >= 3
 }
 
 fn median(mut v: Vec<u32>) -> Option<u32> {

@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::Source;
@@ -26,6 +27,12 @@ pub struct RepoInstallBudget {
     pub machine_part: Option<u32>,
     pub heaviest_machine: Vec<(String, u32)>,
     pub over: bool,
+    /// When the newest session in the repository started.
+    #[serde(default)]
+    pub newest_session: Option<DateTime<Utc>>,
+    /// `measured` is the 7-day median; else the median of the last 10.
+    #[serde(default)]
+    pub recent_window: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -89,23 +96,33 @@ fn k(tokens: u32) -> u32 {
     ((tokens as u64 + 500) / 1000) as u32
 }
 
+/// Tokens in thousands, rounded: `16k`; a small non-zero amount reads `<1k`,
+/// never `0k`.
+pub fn k_label(t: u32) -> String {
+    if t > 0 && t < 500 {
+        "<1k".to_string()
+    } else {
+        format!("{}k", k(t))
+    }
+}
+
 /// `repo budget: 52k of 40k (repo 11k, yours 41k: meshy 16k, claude-mem 7k)`;
 /// `None` for an installation with no measurement (nothing true to say).
 pub fn budget_line(b: &RepoInstallBudget, budget: u32) -> Option<String> {
     let measured = b.measured?;
     let mut s = format!(
-        "repo budget: {}k of {}k (repo {}k",
-        k(measured),
-        k(budget),
-        k(b.repo_part)
+        "repo budget: {} of {} (repo {}",
+        k_label(measured),
+        k_label(budget),
+        k_label(b.repo_part)
     );
     if let Some(y) = b.machine_part {
-        s.push_str(&format!(", yours {}k", k(y)));
+        s.push_str(&format!(", yours {}", k_label(y)));
         if !b.heaviest_machine.is_empty() {
             let list: Vec<String> = b
                 .heaviest_machine
                 .iter()
-                .map(|(n, t)| format!("{n} {}k", k(*t)))
+                .map(|(n, t)| format!("{n} {}", k_label(*t)))
                 .collect();
             s.push_str(&format!(": {}", list.join(", ")));
         }
@@ -167,6 +184,8 @@ mod tests {
             machine_part: measured.map(|m| m.saturating_sub(11_400)),
             heaviest_machine: heavy,
             over: true,
+            newest_session: None,
+            recent_window: true,
         }
     }
 
@@ -201,5 +220,20 @@ mod tests {
             Some("repo budget: 52k of 40k (repo 11k, yours 41k)")
         );
         assert_eq!(budget_line(&ib(None, vec![]), 40_000), None);
+    }
+
+    #[test]
+    fn small_non_zero_values_read_under_1k() {
+        assert_eq!(k_label(0), "0k");
+        assert_eq!(k_label(1), "<1k");
+        assert_eq!(k_label(499), "<1k");
+        assert_eq!(k_label(500), "1k");
+        assert_eq!(k_label(15_600), "16k");
+        let mut b = ib(Some(52_300), vec![("tiny".into(), 300)]);
+        b.repo_part = 200;
+        assert_eq!(
+            budget_line(&b, 40_000).as_deref(),
+            Some("repo budget: 52k of 40k (repo <1k, yours 41k: tiny <1k)")
+        );
     }
 }

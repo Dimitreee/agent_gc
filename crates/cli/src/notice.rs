@@ -58,13 +58,9 @@ pub fn parse_hook_input(stdin: &str) -> Option<HookInput> {
     Some(HookInput { cwd, config_dir })
 }
 
-fn k(tokens: u32) -> u32 {
-    ((tokens as u64 + 500) / 1000) as u32
-}
-
 /// The repo-budget warning for this session's repo and installation, if over.
 fn budget_text(engine: &Engine, input: &HookInput) -> Option<String> {
-    use agent_gc_core::budget::{read_budget, repo_root, BudgetFile};
+    use agent_gc_core::budget::{k_label as k, read_budget, repo_root, BudgetFile};
     let repo = repo_root(&input.cwd)?;
     // Cheap path: most repositories have no budget file.
     let BudgetFile::Budget(limit) = read_budget(&repo) else {
@@ -79,7 +75,7 @@ fn budget_text(engine: &Engine, input: &HookInput) -> Option<String> {
         return None;
     }
     let mut s = format!(
-        "Sessions in this repo start at {}k tokens (budget {}k): repo {}k, your setup {}k",
+        "Sessions in this repo start at {} tokens (budget {}): repo {}, your setup {}",
         k(measured),
         k(limit),
         k(i.repo_part),
@@ -90,7 +86,7 @@ fn budget_text(engine: &Engine, input: &HookInput) -> Option<String> {
             .heaviest_machine
             .iter()
             .take(3)
-            .map(|(n, t)| format!("{n} {}k", k(*t)))
+            .map(|(n, t)| format!("{n} {}", k(*t)))
             .collect();
         s.push_str(&format!(" \u{2014} {}", list.join(", ")));
     }
@@ -487,6 +483,15 @@ mod tests {
         assert!(message(out.unwrap()).starts_with("Sessions in this repo start at 9k"));
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!marker.exists(), "the hook started an MCP server");
+    }
+
+    #[test]
+    fn small_parts_read_under_1k() {
+        let d = tempfile::tempdir().unwrap();
+        let (e, input) = budget_fixture(d.path(), 9000);
+        fs::write(input.cwd.join("CLAUDE.md"), "r".repeat(400)).unwrap();
+        let m = message(hook_json(&e, Some(&input)).unwrap());
+        assert!(m.contains(": repo <1k, your setup 9k"), "{m}");
     }
 
     #[test]
