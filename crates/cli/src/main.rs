@@ -1,6 +1,7 @@
 //! `agent-gc scan [--json]`, `agent-gc clean [--dry-run] [--yes]`,
 //! `agent-gc restore [id]` and `agent-gc toggle`.
 
+mod service;
 mod tui;
 
 use std::process::ExitCode;
@@ -8,7 +9,7 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc toggle <install-id> <source-id> on|off";
+const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc toggle <install-id> <source-id> on|off";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -103,6 +104,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Some("auto") => auto(&engine, args.get(1).map(String::as_str)),
+        Some("daemon") => daemon(&engine),
         Some("restore") => {
             match args.get(1) {
                 None => {
@@ -143,6 +146,95 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(USAGE),
+    }
+}
+
+/// `agent-gc auto on|off|status`.
+fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
+    let setup = service::setup(engine.store.root().to_path_buf())?;
+    match cmd {
+        Some("on") => {
+            let exe = service::find_exe(std::env::var("PATH").ok().as_deref()).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "auto mode needs agent-gc installed for good (brew install dimitreee/tap/agent-gc, or npm i -g agent-gc-cli); a copy run through npx goes away"
+                )
+            })?;
+            let file = set_auto(engine, &setup, &exe)?;
+            println!(
+                "auto mode is on: agent-gc follows your agents in the background ({})",
+                file.display()
+            );
+            println!("everything it removes stays restorable for a while: agent-gc restore");
+            Ok(())
+        }
+        Some("off") => {
+            if service::uninstall(&service::System, &setup)? {
+                println!("auto mode is off");
+            } else {
+                println!("auto mode was already off");
+            }
+            Ok(())
+        }
+        Some("status") | None => {
+            let st = service::status(&service::System, &setup);
+            println!(
+                "auto mode: {}",
+                match (st.installed, st.running) {
+                    (true, true) => "on, running",
+                    (true, false) => "on, not running (see daemon.log in Agent GC's data folder)",
+                    _ => "off",
+                }
+            );
+            if engine.store.try_own().is_none() {
+                println!("collecting now: another Agent GC (the service or the menu bar app)");
+            }
+            Ok(())
+        }
+        Some(_) => anyhow::bail!(USAGE),
+    }
+}
+
+/// Confirm automatic cleaning and install the service.
+pub fn set_auto(
+    engine: &Engine,
+    setup: &service::Setup,
+    exe: &std::path::Path,
+) -> anyhow::Result<std::path::PathBuf> {
+    let mut settings = engine.store.settings();
+    settings.auto_clean_confirmed = true;
+    engine.store.save_settings(&settings)?;
+    service::install(&service::System, setup, exe)
+}
+
+/// `agent-gc daemon`: the live collector, while this process is the owner.
+fn daemon(engine: &Engine) -> anyhow::Result<()> {
+    use std::sync::atomic::AtomicBool;
+    let log = engine.store.root().join("daemon.log");
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::write(&log, "");
+    }
+    let stop = AtomicBool::new(false);
+    let cfg = agent_gc_core::live::Config::default();
+    eprintln!("agent-gc {} daemon started", env!("CARGO_PKG_VERSION"));
+    loop {
+        match engine.store.try_own() {
+            Some(_owner) => {
+                eprintln!("collecting live");
+                agent_gc_core::live::run(engine, &cfg, &stop, &|g, s| {
+                    if s.bytes + s.held > 0 || s.processes > 0 || !s.errors.is_empty() {
+                        eprintln!(
+                            "{g:?}: freed {}, kept {} restorable, {} processes, {} worktrees, {} errors",
+                            bytes(s.bytes),
+                            bytes(s.held),
+                            s.processes,
+                            s.worktrees,
+                            s.errors.len()
+                        );
+                    }
+                })?;
+            }
+            None => std::thread::sleep(std::time::Duration::from_secs(60)),
+        }
     }
 }
 

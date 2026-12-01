@@ -15,6 +15,7 @@ dependencies = [
  "agent-gc-core",
  "anyhow",
  "assert_cmd",
+ "libc",
  "ratatui",
  "serde_json",
  "tempfile",
