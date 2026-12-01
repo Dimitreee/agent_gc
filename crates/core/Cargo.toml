@@ -12,6 +12,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 libc = "0.2"
 trash = "5"
 sysinfo = "0.33"
+dirs = "6"
 thiserror = "2"
 
 tempfile = "3"

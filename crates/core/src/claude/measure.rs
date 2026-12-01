@@ -29,6 +29,11 @@ pub fn start_cost(lines: impl BufRead) -> Option<(String, DateTime<Utc>, u32)> {
         if v["type"] != "assistant" || v["isSidechain"] == true {
             continue;
         }
+        // Headless SDK runs (other tools driving Claude) are not session starts
+        // a person pays for; only interactive CLI sessions count.
+        if v["entrypoint"].as_str().is_some_and(|e| e != "cli") {
+            return None;
+        }
         let usage = &v["message"]["usage"];
         let field = |k: &str| usage[k].as_u64().unwrap_or(0);
         let tokens = field("input_tokens") + field("cache_creation_input_tokens") + field("cache_read_input_tokens");
@@ -155,6 +160,14 @@ mod tests {
         assert_eq!(start_cost(Cursor::new(text)), None);
         let text = format!("{{broken\n{ASSISTANT}\n");
         assert_eq!(start_cost(Cursor::new(text)).unwrap().2, 54722);
+    }
+
+    #[test]
+    fn skips_headless_sdk_sessions() {
+        let headless = ASSISTANT.replace(r#""isSidechain":false"#, r#""isSidechain":false,"entrypoint":"sdk-cli""#);
+        assert_eq!(start_cost(Cursor::new(headless)), None);
+        let interactive = ASSISTANT.replace(r#""isSidechain":false"#, r#""isSidechain":false,"entrypoint":"cli""#);
+        assert_eq!(start_cost(Cursor::new(interactive)).unwrap().2, 54722);
     }
 
     #[test]

@@ -38,9 +38,16 @@ impl Trasher for SystemTrash {
 pub fn tmp_garbage(ctx: &GarbageCtx) -> Vec<GarbageItem> {
     let live: Vec<PathBuf> = ctx.live_cwds.iter().map(|p| canonical(p)).collect();
     let mut out = Vec::new();
-    for project in children(&ctx.tmp_root) {
+    // Claude names per-project dirs after the absolute path ("-Users-me-x");
+    // anything else (bundled-skills, ...) belongs to Claude Code itself.
+    let projects = children(&ctx.tmp_root).into_iter().filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('-')));
+    for project in projects {
         for session in children(&project) {
             if !older_than(&session, TMP_IDLE, ctx.now) {
+                continue;
+            }
+            let touched = newest_mtime(&session);
+            if ctx.live_agent_starts.iter().any(|start| touched.is_some_and(|t| *start <= t)) {
                 continue;
             }
             let c = canonical(&session);
@@ -215,7 +222,7 @@ mod tests {
     }
 
     fn ctx(root: &Path, installs: Vec<Installation>, live: Vec<PathBuf>) -> GarbageCtx {
-        GarbageCtx { now: SystemTime::now(), installs, live_cwds: live, tmp_root: root.join("tmp") }
+        GarbageCtx { now: SystemTime::now(), installs, live_cwds: live, live_agent_starts: vec![], tmp_root: root.join("tmp") }
     }
 
     fn session(root: &Path, name: &str, days: u64) -> PathBuf {
@@ -253,6 +260,29 @@ mod tests {
         let d = session(root.path(), "live", 10);
         let items = tmp_garbage(&ctx(root.path(), vec![], vec![d.join("scratchpad")]));
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn non_project_tmp_dirs_are_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("tmp/bundled-skills/2.1.326");
+        fs::create_dir_all(&skills).unwrap();
+        fs::write(skills.join("SKILL.md"), "x").unwrap();
+        age(&root.path().join("tmp/bundled-skills"), 10);
+        assert!(tmp_garbage(&ctx(root.path(), vec![], vec![])).is_empty());
+    }
+
+    #[test]
+    fn tmp_session_touched_after_live_agent_started_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        session(root.path(), "four-days", 4);
+        session(root.path(), "ten-days", 10);
+        let mut c = ctx(root.path(), vec![], vec![]);
+        // An agent running for five days may still own the four-day-old dir.
+        c.live_agent_starts = vec![SystemTime::now() - Duration::from_secs(5 * 86400)];
+        let items = tmp_garbage(&c);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].id.ends_with("ten-days"));
     }
 
     fn plugin_install(root: &Path, name: &str, versions: &[&str], installed: &str, enabled: bool) -> Installation {

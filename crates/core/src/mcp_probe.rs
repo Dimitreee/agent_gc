@@ -97,6 +97,51 @@ pub(crate) fn cache_key(config: &Value) -> String {
     format!("mcp-probe:{}", serde_json::json!([config["command"], config["args"], config["env"]]))
 }
 
+/// Probe many servers at once: cached results first, the rest in parallel.
+pub fn probe_many(configs: &[Value], store: &Store) -> Vec<Probe> {
+    let mut results: Vec<Option<Probe>> = configs
+        .iter()
+        .map(|c| {
+            let kind = c["type"].as_str().unwrap_or("stdio");
+            if kind != "stdio" || c["command"].as_str().is_none() {
+                return Some(Probe::Remote);
+            }
+            store.cache_get(&cache_key(c)).and_then(|v| serde_json::from_value(v).ok())
+        })
+        .collect();
+    let fresh: Vec<(usize, Probe)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.is_none())
+            .map(|(i, _)| {
+                let c = &configs[i];
+                scope.spawn(move || (i, probe_uncached(c)))
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+    for (i, probe) in fresh {
+        if let Ok(v) = serde_json::to_value(&probe) {
+            let _ = store.cache_put(&cache_key(&configs[i]), v, CACHE_TTL);
+        }
+        results[i] = Some(probe);
+    }
+    results.into_iter().map(|r| r.unwrap_or(Probe::Failed("not probed".into()))).collect()
+}
+
+fn probe_uncached(config: &Value) -> Probe {
+    let Some(command) = config["command"].as_str() else { return Probe::Remote };
+    let args: Vec<String> = config["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+    let env: HashMap<String, String> = config["env"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+        .collect();
+    probe_stdio(command, &args, &env, PROBE_TIMEOUT)
+}
+
 /// Probe a server from its config entry (`{"command", "args", "env"}` or
 /// `{"type": "http"|"sse", "url"}`), cached for 24 h.
 pub fn probe_config(config: &Value, store: &Store) -> Probe {
@@ -106,14 +151,8 @@ pub fn probe_config(config: &Value, store: &Store) -> Probe {
     if let Some(p) = store.cache_get(&key).and_then(|v| serde_json::from_value(v).ok()) {
         return p;
     }
-    let args: Vec<String> = config["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
-    let env: HashMap<String, String> = config["env"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-        .collect();
-    let probe = probe_stdio(command, &args, &env, PROBE_TIMEOUT);
+    let _ = command;
+    let probe = probe_uncached(config);
     if let Ok(v) = serde_json::to_value(&probe) {
         let _ = store.cache_put(&key, v, CACHE_TTL);
     }
@@ -171,6 +210,22 @@ mod tests {
         let store = Store::open(d.path().to_path_buf()).unwrap();
         assert_eq!(probe_config(&serde_json::json!({"type": "http", "url": "https://example.com/mcp"}), &store), Probe::Remote);
         assert_eq!(probe_config(&serde_json::json!({"type": "sse", "url": "https://example.com/sse"}), &store), Probe::Remote);
+    }
+
+    #[test]
+    fn probe_many_runs_in_parallel() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path().to_path_buf()).unwrap();
+        let slow = serde_json::json!({"command": "bash", "args": ["-c", "sleep 3"]});
+        let configs: Vec<Value> = (0..3).map(|i| { let mut c = slow.clone(); c["args"][1] = format!("sleep 3; echo {i}").into(); c }).collect();
+        let start = std::time::Instant::now();
+        let mut all = configs.clone();
+        all.push(serde_json::json!({"type": "http", "url": "https://example.com"}));
+        // Shorter timeout through a direct call would need a parameter; 3 s sleepers exit before the 10 s timeout.
+        let out = probe_many(&all, &store);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[3], Probe::Remote);
+        assert!(start.elapsed() < Duration::from_secs(8), "took {:?}", start.elapsed());
     }
 
     #[test]

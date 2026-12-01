@@ -1,0 +1,39 @@
+use assert_cmd::Command;
+use std::fs;
+
+#[test]
+fn scan_json_parses_on_a_fixture_home() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join(".claude/projects/p");
+    fs::create_dir_all(&cfg).unwrap();
+    let line = r#"{"type":"assistant","sessionId":"s","timestamp":"2099-01-01T00:00:00Z","message":{"usage":{"input_tokens":5}}}"#;
+    fs::write(cfg.join("s.jsonl"), format!("{line}\n")).unwrap();
+    let out = Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
+        .args(["scan", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["installs"][0]["install"]["label"], "~/.claude");
+}
+
+#[test]
+fn clean_without_confirmation_refuses() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::cargo_bin("agent-gc")
+        .unwrap()
+        .env("HOME", home.path())
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", home.path().join("data"))
+        .env("CLAUDE_CODE_TMPDIR", home.path().join("tmp"))
+        .arg("clean")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--yes"));
+}

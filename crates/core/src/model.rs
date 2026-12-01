@@ -87,6 +87,9 @@ pub struct GarbageCtx {
     pub installs: Vec<Installation>,
     /// Working directories of live processes; nothing under them is removed.
     pub live_cwds: Vec<PathBuf>,
+    /// Start times of running agent processes; a temp dir touched after one
+    /// of them started may belong to it.
+    pub live_agent_starts: Vec<SystemTime>,
     /// Agent temp root, e.g. /tmp/claude-<uid>.
     pub tmp_root: PathBuf,
 }

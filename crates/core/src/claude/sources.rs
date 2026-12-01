@@ -75,6 +75,12 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         .collect();
     let loaded = |p: &Plugin| p.enabled || loaded_while_disabled.contains(&p.key);
 
+    // Probe every MCP server up front, in parallel; later lookups hit the cache.
+    let user_json = read_json(&claude_json(cfg));
+    let mut all_mcp: Vec<Value> = plugins.iter().filter(|p| p.enabled).flat_map(|p| p.mcp.iter().cloned()).collect();
+    all_mcp.extend(mcp_scopes(&user_json).into_iter().flat_map(|(_, servers)| servers.into_iter().map(|(_, c)| c)));
+    crate::mcp_probe::probe_many(&all_mcp, store);
+
     let mut list = Vec::new();
     for p in &plugins {
         let mut flags = Vec::new();
@@ -108,7 +114,6 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         list.push(skill_source(format!("skill:{}", s.name), s.name.clone(), s.chars, on, unused));
     }
 
-    let user_json = read_json(&claude_json(cfg));
     for (scope, servers) in mcp_scopes(&user_json) {
         for (name, config) in servers {
             let mut flags = Vec::new();
@@ -126,14 +131,14 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
             if !used.contains(&format!("mcp__{name}")) {
                 flags.push(Flag::Unused { days: UNUSED_DAYS });
             }
-            list.push(source(format!("mcp:{scope}:{name}"), SourceKind::McpServer, name.clone(), tokens, true, true, flags));
+            list.push(source(format!("mcp:{scope}:{name}"), SourceKind::McpServer, mcp_label(&scope, &name), tokens, true, true, flags));
         }
     }
     let prefix = format!("{}|mcp|", inst.id);
     for key in store.stash_keys(&prefix) {
         let rest = &key[prefix.len()..];
         let Some((scope, name)) = rest.rsplit_once('|') else { continue };
-        list.push(source(format!("mcp:{scope}:{name}"), SourceKind::McpServer, name.to_string(), 0, false, true, vec![]));
+        list.push(source(format!("mcp:{scope}:{name}"), SourceKind::McpServer, mcp_label(scope, name), 0, false, true, vec![]));
     }
 
     for (id, group) in &settings_hooks {
@@ -155,6 +160,15 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
     calibrate(&mut list, headline_for(inst));
     list.sort_by(|a, b| b.tokens.cmp(&a.tokens).then(a.name.cmp(&b.name)));
     list
+}
+
+/// Server name, plus the project folder for project-scoped servers.
+fn mcp_label(scope: &str, name: &str) -> String {
+    if scope == "global" {
+        name.to_string()
+    } else {
+        format!("{name} · {}", Path::new(scope).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| scope.to_string()))
+    }
 }
 
 fn headline_for(inst: &Installation) -> Option<u32> {
@@ -522,7 +536,7 @@ pub(crate) mod fixture {
                     "dead": {"command": fixture_path("dead_mcp.sh"), "args": []},
                     "remote": {"type": "http", "url": "https://example.com/mcp"}
                 },
-                "projects": {"/work/app": {"mcpServers": {}}}
+                "projects": {"/work/app": {"mcpServers": {"gopls": {"type": "http", "url": "http://localhost:1"}}}}
             }))
             .unwrap(),
         )
@@ -599,6 +613,14 @@ mod tests {
         assert!(by_id(&list, "mcp:global:dead").flags.contains(&Flag::NotConnecting));
         assert!(by_id(&list, "mcp:global:remote").flags.contains(&Flag::Remote));
         assert!(by_id(&list, "mcp:global:fake").tokens > 10);
+    }
+
+    #[test]
+    fn project_mcp_name_says_which_project() {
+        let f = build();
+        let list = sources(&f.inst, &f.store);
+        assert_eq!(by_id(&list, "mcp:/work/app:gopls").name, "gopls · app");
+        assert_eq!(by_id(&list, "mcp:global:fake").name, "fake");
     }
 
     #[test]

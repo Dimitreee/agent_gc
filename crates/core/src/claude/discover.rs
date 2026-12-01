@@ -16,6 +16,7 @@ pub fn discover(home: &Path, env: &HashMap<String, String>) -> Vec<Installation>
             candidates.extend(config_dirs_in(&text).map(|d| expand(&d, home)));
         }
     }
+    let explicit_count = candidates.len();
     if let Ok(entries) = fs::read_dir(home) {
         let mut extra: Vec<PathBuf> = entries
             .filter_map(|e| e.ok())
@@ -28,8 +29,13 @@ pub fn discover(home: &Path, env: &HashMap<String, String>) -> Vec<Installation>
 
     let mut seen = Vec::new();
     let mut found = Vec::new();
-    for dir in candidates {
-        if !(dir.join("settings.json").is_file() || dir.join("projects").is_dir()) {
+    for (i, dir) in candidates.into_iter().enumerate() {
+        // Named explicitly (default, env, rc): a settings file is enough.
+        // Found by the `~/.claude-*` prefix: must hold transcripts, since
+        // plugins keep their own data in such dirs too (`~/.claude-mem`).
+        let explicit = i < explicit_count;
+        let marked = dir.join("projects").is_dir() || (explicit && dir.join("settings.json").is_file());
+        if !marked {
             continue;
         }
         let Ok(canonical) = fs::canonicalize(&dir) else { continue };
@@ -83,8 +89,11 @@ mod tests {
     fn home() -> tempfile::TempDir {
         let h = tempfile::tempdir().unwrap();
         fs::create_dir_all(h.path().join(".claude/projects")).unwrap();
-        fs::create_dir_all(h.path().join(".claude-personal")).unwrap();
+        fs::create_dir_all(h.path().join(".claude-personal/projects")).unwrap();
         fs::write(h.path().join(".claude-personal/settings.json"), "{}").unwrap();
+        // Plugin data dirs share the prefix but are not Claude configs.
+        fs::create_dir_all(h.path().join(".claude-mem")).unwrap();
+        fs::write(h.path().join(".claude-mem/settings.json"), "{}").unwrap();
         fs::create_dir_all(h.path().join(".claude-empty")).unwrap();
         h
     }
@@ -131,6 +140,7 @@ mod tests {
         let h = home();
         let found = labels(h.path(), &HashMap::new());
         assert!(!found.contains(&"~/.claude-empty".to_string()), "{found:?}");
+        assert!(!found.contains(&"~/.claude-mem".to_string()), "{found:?}");
         assert_eq!(found.len(), 2);
     }
 

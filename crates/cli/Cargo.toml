@@ -1,0 +1,18 @@
+[package]
+name = "agent-gc"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "agent-gc"
+path = "src/main.rs"
+
+[dependencies]
+agent-gc-core = { path = "../core" }
+anyhow = "1"
+serde_json = "1"
+
+[dev-dependencies]
+assert_cmd = "2"
+tempfile = "3"
