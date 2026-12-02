@@ -177,7 +177,7 @@ agent-gc heap --config [<path>]         what a new session in the folder loads
 - **List** (default): base entries, then the conversation in order; each
   line `#id turn kind label` and a dim size. `enter` opens the entry's raw
   text in a scrollable pane (`esc` back); `/` filters by text in raw;
-  `k` cycles a kind filter; `s` toggles order ↔ by size; `n`/`N` next/prev
+  `f` cycles a kind filter; `s` toggles order ↔ by size; `n`/`N` next/prev
   big entry (≥ 5k).
 - `tab` switches to **Jumps** and **Config**. `r` re-analyzes, `esc` closes.
 
@@ -206,6 +206,21 @@ agent-gc heap --config [<path>]         what a new session in the folder loads
 - Column widths and truncation (follow `log` and `top`).
 - Field names in JSON (snake_case, like `top --json`).
 - Raw pane wrapping and scroll keys (follow the transcript tail pane).
+
+## Found while planning (2026-12-02)
+
+- Claude Code writes `attachment` lines into the transcript with much of the
+  base in raw form: `instructions` (CLAUDE.md files with content),
+  `nested_memory`, `skill_listing`, `agent_listing_delta`,
+  `deferred_tools_delta`, `mcp_instructions_delta`, `session_context`, plus
+  hook output and file-change notices. The base is read from these (latest of
+  each, over the whole file); configuration adds MCP servers and the
+  not-loaded list. Attachment types not sent to the model (`environment`,
+  `prompt_snapshot`, …) are counted and named in a footer, not hidden silently.
+- The MCP probe cache keeps only a tool count and schema size, not tool
+  names: an MCP entry shows its config and tool count; names appear only when
+  the transcript carries them (`deferred_tools_delta`).
+- Image placeholders show media type and byte size, not pixel dimensions.
 
 ## Calls made without asking (check these)
 
