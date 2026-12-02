@@ -5,6 +5,7 @@ mod args;
 mod limits;
 mod log;
 mod notice;
+mod progress;
 mod sched;
 mod service;
 mod status_line_owner;
@@ -88,7 +89,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&engine),
         None | Some("scan") => {
             if has("--json") {
-                let report = engine.scan();
+                let report = progress::while_running("scanning", || engine.scan());
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
@@ -99,7 +100,9 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                 .and_then(|d| agent_gc_core::budget::repo_root(&d));
             let file = here.as_deref().map(agent_gc_core::budget::read_budget);
             let budgeted = matches!(file, Some(agent_gc_core::budget::BudgetFile::Budget(_)));
-            let (report, here_budget) = engine.scan_here(here.as_deref().filter(|_| budgeted));
+            let (report, here_budget) = progress::while_running("scanning", || {
+                engine.scan_here(here.as_deref().filter(|_| budgeted))
+            });
             for inst in &report.installs {
                 let cost = inst
                     .headline
@@ -124,19 +127,14 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
         Some("clean") => {
             if has("--dry-run") {
-                print_garbage(
-                    &engine
-                        .garbage()
-                        .into_iter()
-                        .filter(|g| g.auto)
-                        .collect::<Vec<_>>(),
-                );
+                let garbage = progress::while_running("looking for leftovers", || engine.garbage());
+                print_garbage(&garbage.into_iter().filter(|g| g.auto).collect::<Vec<_>>());
                 return Ok(());
             }
             let summary = if engine.store.settings().auto_clean_confirmed {
-                engine.clean_auto()?
+                progress::while_running("cleaning", || engine.clean_auto())?
             } else if has("--yes") {
-                engine.confirm_auto_clean()?
+                progress::while_running("cleaning", || engine.confirm_auto_clean())?
             } else {
                 anyhow::bail!("automatic cleaning is not confirmed yet; it removes what `agent-gc clean --dry-run` lists and, from then on, also switches off context sources unused for 30 days (reversibly: agent-gc restore); review, then run `agent-gc clean --yes`");
             };
@@ -207,7 +205,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             };
             if source == "unused" {
                 anyhow::ensure!(!on, "only `unused off`: switch sources back on one by one");
-                let report = engine.scan();
+                let report = progress::while_running("scanning", || engine.scan());
                 let inst = report
                     .installs
                     .iter()
@@ -543,7 +541,8 @@ fn repo_source_label(s: &agent_gc_core::Source) -> String {
 /// `agent-gc budget repo [path]`: the full breakdown, with or without a file.
 fn print_repo_budget(engine: &Engine, path: &std::path::Path) {
     use agent_gc_core::budget::{budget_line, BudgetFile};
-    let Some(rb) = engine.repo_budget(path) else {
+    let Some(rb) = progress::while_running("sizing the repository", || engine.repo_budget(path))
+    else {
         println!("not inside a git repository");
         return;
     };

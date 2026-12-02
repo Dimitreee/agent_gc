@@ -9,6 +9,8 @@ Installation ids look like `claude:~/.claude`; `agent-gc scan --json` lists them
 
 `agent-gc --help` shows every command, `agent-gc <command> --help` one of them; `--help` never runs anything. An option a command does not know is an error, so a typo such as `clean --dryrun` stops instead of cleaning.
 
+In a terminal, `scan`, `clean`, `budget repo` and `toggle … unused off` show a progress line on stderr while they work (what they are doing and for how long, e.g. `⠹ scanning · starting MCP servers to count their tools (3/12) · 4.1s`); it is erased before the results, and never appears when stderr is not a terminal.
+
 ## agent-gc scan
 
 ```sh
