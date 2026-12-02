@@ -66,7 +66,51 @@ pub struct JournalEntry {
     /// Start-up tokens an automatic switch-off saves.
     #[serde(default)]
     pub tokens: u32,
+    /// What it was, for people: `orphaned helper · npm exec @x/mcp`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// More about it: a process's full command line, how it was ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
+
+impl JournalEntry {
+    /// An entry for now; bytes, tokens, label and detail are set with the
+    /// methods below.
+    pub fn new(action: impl Into<String>, target: impl Into<String>) -> JournalEntry {
+        JournalEntry {
+            at: Utc::now(),
+            action: action.into(),
+            target: target.into(),
+            bytes: 0,
+            tokens: 0,
+            label: String::new(),
+            detail: None,
+        }
+    }
+    pub fn bytes(mut self, bytes: u64) -> JournalEntry {
+        self.bytes = bytes;
+        self
+    }
+    pub fn tokens(mut self, tokens: u32) -> JournalEntry {
+        self.tokens = tokens;
+        self
+    }
+    pub fn label(mut self, label: impl Into<String>) -> JournalEntry {
+        self.label = label.into();
+        self
+    }
+    pub fn detail(mut self, detail: impl Into<String>) -> JournalEntry {
+        let d = detail.into();
+        self.detail = (!d.is_empty()).then_some(d);
+        self
+    }
+}
+
+/// The journal is rotated past this size; one older file is kept.
+pub const JOURNAL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const JOURNAL: &str = "journal.jsonl";
+const JOURNAL_OLD: &str = "journal.1.jsonl";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct ProcessRegistry {
@@ -96,6 +140,18 @@ pub struct LockGuard(#[allow(dead_code)] fs::File);
 impl Store {
     pub fn open(root: PathBuf) -> Result<Store> {
         fs::create_dir_all(&root)?;
+        // Owner only: the graveyard holds what was moved out of private
+        // places (a 0700 temp dir, transcripts), the stash holds MCP server
+        // configs with their tokens. On Linux the home's data dir is often
+        // world-readable.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(m) = fs::metadata(&root) {
+                if m.permissions().mode() & 0o077 != 0 {
+                    let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
         let store = Store { root };
         // Move aside a corrupt stash so its entries can be recovered by hand.
         let stash = store.root.join("stash.json");
@@ -161,6 +217,22 @@ impl Store {
     pub fn save_settings(&self, s: &Settings) -> Result<()> {
         self.write("settings.json", s)
     }
+    /// Read, change and write the settings under a lock, so two processes
+    /// (a session-start hook, `limits on`, the app) never write over each
+    /// other's change. `f` must not touch the settings itself. An
+    /// unreadable file is an error, never replaced by defaults.
+    pub fn update_settings<T>(&self, f: impl FnOnce(&mut Settings) -> Result<T>) -> Result<T> {
+        let _lock = self
+            .flock("settings.lock", true)
+            .context("cannot lock Agent GC's settings")?;
+        let mut s = self.settings_strict()?;
+        let before = s.clone();
+        let out = f(&mut s)?;
+        if s != before {
+            self.save_settings(&s)?;
+        }
+        Ok(out)
+    }
     fn stash(&self) -> BTreeMap<String, Value> {
         self.read("stash.json")
     }
@@ -216,24 +288,46 @@ impl Store {
             .filter(|k| k.starts_with(prefix))
             .collect()
     }
+    /// Append one entry. Past [`JOURNAL_MAX_BYTES`] the file becomes
+    /// `journal.1.jsonl` (replacing the one before) and a new one starts;
+    /// a lock keeps two processes from rotating at once.
     pub fn journal(&self, e: &JournalEntry) -> Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join("journal.jsonl"))?;
-        writeln!(f, "{}", serde_json::to_string(e)?)?;
+        let _lock = self.flock("journal.lock", true);
+        let path = self.root.join(JOURNAL);
+        if fs::metadata(&path).is_ok_and(|m| m.len() > JOURNAL_MAX_BYTES) {
+            fs::rename(&path, self.root.join(JOURNAL_OLD))?;
+        }
+        let mut line = serde_json::to_vec(e)?;
+        line.push(b'\n');
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)?
+        };
+        f.write_all(&line)?;
         Ok(())
     }
+    /// Entries at or after `t`, oldest first, the rotated file included.
     pub fn journal_since(&self, t: DateTime<Utc>) -> Vec<JournalEntry> {
-        let Ok(f) = fs::File::open(self.root.join("journal.jsonl")) else {
-            return vec![];
-        };
-        BufReader::new(f)
-            .lines()
-            .map_while(|l| l.ok())
-            .filter_map(|l| serde_json::from_str::<JournalEntry>(&l).ok())
-            .filter(|e| e.at >= t)
+        [JOURNAL_OLD, JOURNAL]
+            .iter()
+            .filter_map(|name| fs::File::open(self.root.join(name)).ok())
+            .flat_map(|f| {
+                BufReader::new(f)
+                    .lines()
+                    .map_while(|l| l.ok())
+                    .filter_map(|l| serde_json::from_str::<JournalEntry>(&l).ok())
+                    .filter(|e| e.at >= t)
+                    .collect::<Vec<_>>()
+            })
             .collect()
+    }
+    /// The journal files, oldest first (for following them).
+    pub fn journal_path(&self) -> PathBuf {
+        self.root.join(JOURNAL)
     }
     pub fn registry(&self) -> ProcessRegistry {
         self.read("registry.json")
@@ -325,6 +419,57 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn journal_rotates_and_reads_both_files() {
+        let (_d, s) = store();
+        let big = "x".repeat(1000);
+        let mut n = 0;
+        while fs::metadata(s.root().join(JOURNAL)).map_or(0, |m| m.len()) <= JOURNAL_MAX_BYTES {
+            s.journal(&JournalEntry::new("trash", big.as_str()))
+                .unwrap();
+            n += 1;
+        }
+        s.journal(&JournalEntry::new("stop", "1:2").label("l").detail("d"))
+            .unwrap();
+        assert!(s.root().join(JOURNAL_OLD).exists());
+        let all = s.journal_since(DateTime::UNIX_EPOCH);
+        assert_eq!(all.len(), n + 1);
+        let last = all.last().unwrap();
+        assert_eq!(
+            (last.label.as_str(), last.detail.as_deref()),
+            ("l", Some("d"))
+        );
+    }
+
+    #[test]
+    fn update_settings_keeps_a_change_made_by_someone_else() {
+        let (_d, s) = store();
+        s.update_settings(|x| {
+            x.top_stall_secs = Some(5);
+            Ok(())
+        })
+        .unwrap();
+        s.update_settings(|x| {
+            x.auto_clean_confirmed = true;
+            Ok(())
+        })
+        .unwrap();
+        let x = s.settings();
+        assert!(x.auto_clean_confirmed && x.top_stall_secs == Some(5));
+    }
+
+    #[test]
+    fn data_dir_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("agent-gc");
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        Store::open(root.clone()).unwrap();
+        let mode = fs::metadata(&root).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     fn store() -> (tempfile::TempDir, Store) {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().join("agent-gc")).unwrap();
@@ -376,20 +521,9 @@ mod tests {
     #[test]
     fn journal_since_filters_by_time() {
         let (_d, s) = store();
-        let old = JournalEntry {
-            at: Utc::now() - chrono::Duration::days(2),
-            action: "trash".into(),
-            target: "a".into(),
-            bytes: 1,
-            tokens: 0,
-        };
-        let new = JournalEntry {
-            at: Utc::now(),
-            action: "trash".into(),
-            target: "b".into(),
-            bytes: 2,
-            tokens: 0,
-        };
+        let mut old = JournalEntry::new("trash", "a").bytes(1);
+        old.at = Utc::now() - chrono::Duration::days(2);
+        let new = JournalEntry::new("trash", "b").bytes(2);
         s.journal(&old).unwrap();
         s.journal(&new).unwrap();
         assert_eq!(

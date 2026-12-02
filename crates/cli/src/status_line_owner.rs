@@ -314,41 +314,39 @@ pub fn users(s: &agent_gc_core::store::Settings) -> Vec<String> {
 ///   `wrapped_status_line[<install id>]` unless that already holds a line
 ///   of the user's; a saved line that is itself ours is never kept.
 fn migrate(engine: &Engine) -> anyhow::Result<()> {
-    let mut s = engine.store.settings_strict()?;
-    let before = s.clone();
-    if s.sched.enabled {
-        s.status_line_users.insert(SCHED.to_string());
-    }
-    for (_, inst) in engine.installs() {
-        if inst.agent != AgentKind::Claude {
-            continue;
+    let installs = engine.installs();
+    engine.store.update_settings(|s| {
+        if s.sched.enabled {
+            s.status_line_users.insert(SCHED.to_string());
         }
-        let key = inst.config_dir.display().to_string();
-        let prev = s.sched.prev_status_line.remove(&key);
-        let had_prev = prev.is_some();
-        let prev = prev.filter(|p| !p.is_null() && !value_is_ours(p));
-        let user_saved = s
-            .wrapped_status_line
-            .get(&inst.id)
-            .is_some_and(|w| !value_is_ours(w));
-        // With sched's former line installed, `prev` is what sched saved
-        // when it put that line there: newer than any `wrapped` entry.
-        let legacy_installed = std::fs::read(inst.config_dir.join("settings.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["statusLine"]["command"].as_str().map(is_legacy_sched))
-            .unwrap_or(false);
-        if !user_saved || (had_prev && legacy_installed) {
-            match prev {
-                Some(p) => s.wrapped_status_line.insert(inst.id.clone(), p),
-                None => s.wrapped_status_line.remove(&inst.id),
-            };
+        for (_, inst) in &installs {
+            if inst.agent != AgentKind::Claude {
+                continue;
+            }
+            let key = inst.config_dir.display().to_string();
+            let prev = s.sched.prev_status_line.remove(&key);
+            let had_prev = prev.is_some();
+            let prev = prev.filter(|p| !p.is_null() && !value_is_ours(p));
+            let user_saved = s
+                .wrapped_status_line
+                .get(&inst.id)
+                .is_some_and(|w| !value_is_ours(w));
+            // With sched's former line installed, `prev` is what sched saved
+            // when it put that line there: newer than any `wrapped` entry.
+            let legacy_installed = std::fs::read(inst.config_dir.join("settings.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v["statusLine"]["command"].as_str().map(is_legacy_sched))
+                .unwrap_or(false);
+            if !user_saved || (had_prev && legacy_installed) {
+                match prev {
+                    Some(p) => s.wrapped_status_line.insert(inst.id.clone(), p),
+                    None => s.wrapped_status_line.remove(&inst.id),
+                };
+            }
         }
-    }
-    if s != before {
-        engine.store.save_settings(&s)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub type EditFn<'a> =
@@ -393,16 +391,15 @@ pub fn set_with(
     edit: &EditFn,
 ) -> anyhow::Result<usize> {
     migrate(engine)?;
-    let mut s = engine.store.settings_strict()?;
-    let changed_users = if on {
-        s.status_line_users.insert(user.to_string())
-    } else {
-        s.status_line_users.remove(user)
-    };
-    if changed_users {
-        engine.store.save_settings(&s)?;
-    }
-    if !on && !s.status_line_users.is_empty() {
+    let users_left = engine.store.update_settings(|s| {
+        if on {
+            s.status_line_users.insert(user.to_string());
+        } else {
+            s.status_line_users.remove(user);
+        }
+        Ok(s.status_line_users.len())
+    })?;
+    if !on && users_left > 0 {
         return Ok(0);
     }
     let mut changed = 0;
@@ -441,12 +438,13 @@ fn set_one(
     let saved = base.wrapped_status_line.get(&inst.id).cloned();
     let before = std::fs::read(&path).ok();
     let save_entry = |entry: &Option<Value>| -> anyhow::Result<()> {
-        let mut s = engine.store.settings_strict()?;
-        match entry {
-            Some(w) => s.wrapped_status_line.insert(inst.id.clone(), w.clone()),
-            None => s.wrapped_status_line.remove(&inst.id),
-        };
-        engine.store.save_settings(&s)
+        engine.store.update_settings(|s| {
+            match entry {
+                Some(w) => s.wrapped_status_line.insert(inst.id.clone(), w.clone()),
+                None => s.wrapped_status_line.remove(&inst.id),
+            };
+            Ok(())
+        })
     };
 
     // The saved entry as it is on disk now.

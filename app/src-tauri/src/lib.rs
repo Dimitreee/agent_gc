@@ -141,16 +141,12 @@ fn chrono_midnight() -> agent_gc_core::chrono::DateTime<agent_gc_core::chrono::U
 /// `npx`/`uvx` would then look broken. Borrow the login shell's PATH.
 fn import_login_path() {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let out = std::process::Command::new(shell)
-            .args(["-lic", "printf '__AGENTGC__%s__END__' \"$PATH\""])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let _ = tx.send(out);
-    });
-    if let Ok(Ok(out)) = rx.recv_timeout(Duration::from_secs(5)) {
+    let mut cmd = std::process::Command::new(shell);
+    cmd.args(["-lic", "printf '__AGENTGC__%s__END__' \"$PATH\""]);
+    // Killed with everything it started when it hangs (a prompt in a
+    // profile, a slow plugin manager), instead of being left behind.
+    let out = agent_gc_core::top::terminal::output_within_stdin(cmd, Duration::from_secs(5), b"");
+    if let Ok(out) = out {
         if let Some(path) = extract_marked(&String::from_utf8_lossy(&out.stdout)) {
             std::env::set_var("PATH", path);
         }
@@ -216,12 +212,13 @@ pub fn run() {
             let state = app.state::<AppState>();
             {
                 let engine = scheduler::lock(&state.engine);
-                let mut settings = engine.store.settings();
                 // Dev builds must not register themselves as a login item.
-                if !settings.autostart_set && !cfg!(debug_assertions) {
+                if !engine.store.settings().autostart_set && !cfg!(debug_assertions) {
                     let _ = app.autolaunch().enable();
-                    settings.autostart_set = true;
-                    let _ = engine.store.save_settings(&settings);
+                    let _ = engine.store.update_settings(|s| {
+                        s.autostart_set = true;
+                        Ok(())
+                    });
                 }
             }
 

@@ -3,7 +3,7 @@
 //! servers are started; remote servers are never contacted.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read as _, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -23,6 +23,10 @@ pub enum Probe {
 }
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A `tools/list` answer longer than this is not believed.
+const MAX_LINE: usize = 8 * 1024 * 1024;
+/// Servers started at once when many are probed.
+const PARALLEL: usize = 6;
 const CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 
 pub fn probe_stdio(
@@ -85,10 +89,35 @@ fn talk(child: &mut Child, timeout: Duration) -> Result<Value, String> {
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let (tx, rx) = mpsc::channel::<Value>();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                if tx.send(v).is_err() {
-                    break;
+        // Lines are capped: a server printing without newlines must not
+        // grow our memory without end. Over-long lines are skipped.
+        let mut r = BufReader::new(stdout);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match (&mut r)
+                .take(MAX_LINE as u64 + 1)
+                .read_until(b'\n', &mut line)
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line.len() > MAX_LINE => {
+                    // Skip the rest of this line.
+                    let mut rest = Vec::new();
+                    loop {
+                        rest.clear();
+                        match (&mut r).take(64 * 1024).read_until(b'\n', &mut rest) {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) if rest.ends_with(b"\n") => break,
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                Ok(_) => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+                        if tx.send(v).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -137,15 +166,24 @@ fn kill_group(child: &mut Child) {
 /// with the same relative config never share a result. Machine servers
 /// (`dir` `None`) keep the key they always had.
 pub(crate) fn cache_key(config: &Value, dir: Option<&Path>) -> String {
-    let mut key = vec![
-        config["command"].clone(),
-        config["args"].clone(),
-        config["env"].clone(),
-    ];
+    // The env holds API tokens: only a digest of it goes into the key,
+    // which is stored in cache.json.
+    let env = match &config["env"] {
+        Value::Null => Value::Null,
+        v => Value::String(format!("env#{:016x}", fnv1a(v.to_string().as_bytes()))),
+    };
+    let mut key = vec![config["command"].clone(), config["args"].clone(), env];
     if let Some(d) = dir {
         key.push(Value::String(d.display().to_string()));
     }
     format!("mcp-probe:{}", Value::Array(key))
+}
+
+/// FNV-1a: stable across builds and platforms, unlike `DefaultHasher`.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+    })
 }
 
 /// Probe many servers at once, started in `dir` when given: cached results
@@ -163,18 +201,29 @@ pub fn probe_many(configs: &[Value], dir: Option<&Path>, store: &Store) -> Vec<P
                 .and_then(|v| serde_json::from_value(v).ok())
         })
         .collect();
-    let fresh: Vec<(usize, Probe)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = results
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.is_none())
-            .map(|(i, _)| {
-                let c = &configs[i];
-                scope.spawn(move || (i, probe_uncached(c, dir)))
+    // At most `PARALLEL` servers at once: fifty `npx` servers started
+    // together would load the machine more than the answer is worth.
+    let todo: Vec<usize> = (0..configs.len())
+        .filter(|&i| results[i].is_none())
+        .collect();
+    let fresh: Vec<(usize, Probe)> = todo
+        .chunks(PARALLEL)
+        .flat_map(|batch| {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|&i| {
+                        let c = &configs[i];
+                        scope.spawn(move || (i, probe_uncached(c, dir)))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .collect::<Vec<_>>()
             })
-            .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
-    });
+        })
+        .collect();
     for (i, probe) in fresh {
         if let Ok(v) = serde_json::to_value(&probe) {
             let _ = store.cache_put(&cache_key(&configs[i], dir), v, CACHE_TTL);
@@ -293,6 +342,16 @@ mod tests {
             .join(name)
             .display()
             .to_string()
+    }
+
+    #[test]
+    fn cache_key_never_holds_env_values() {
+        let c = serde_json::json!({"command": "x", "env": {"API_KEY": "sk-secret-123"}});
+        let k = cache_key(&c, None);
+        assert!(!k.contains("sk-secret-123"), "{k}");
+        let other = serde_json::json!({"command": "x", "env": {"API_KEY": "sk-other"}});
+        assert_ne!(k, cache_key(&other, None));
+        assert_eq!(k, cache_key(&c, None));
     }
 
     #[test]

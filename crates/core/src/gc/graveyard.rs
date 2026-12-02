@@ -350,11 +350,7 @@ impl Graveyard {
             bail!("no such entry: {id}");
         }
         if let Some((pid, start)) = e.pid {
-            let alive = procs
-                .list()
-                .into_iter()
-                .any(|p| p.pid == pid && p.start_time == start);
-            if !alive {
+            if !procs.alive(pid, start) {
                 self.drop_entry(id)?;
                 bail!("process {pid} is no longer running");
             }
@@ -394,8 +390,12 @@ impl Graveyard {
         disk_low: bool,
         free: Option<u64>,
         procs: &dyn ProcessTable,
-    ) -> Vec<(Entry, Result<()>)> {
+    ) -> Vec<(Entry, Result<String>)> {
         let mut entries = self.all();
+        // One look at the processes for the whole pass.
+        let table = procs.list();
+        let running =
+            |pid: u32, start: u64| table.iter().any(|p| p.pid == pid && p.start_time == start);
         entries.reverse(); // oldest first
         let mut held: u64 = entries
             .iter()
@@ -411,13 +411,12 @@ impl Graveyard {
             if e.spared {
                 // Dropped once the process it protects is gone.
                 let (pid, start) = e.pid.unwrap_or_default();
-                if !procs
-                    .list()
-                    .iter()
-                    .any(|p| p.pid == pid && p.start_time == start)
-                {
+                if !running(pid, start) {
                     let id = e.id.clone();
-                    out.push((e, self.drop_entry(&id)));
+                    let r = self
+                        .drop_entry(&id)
+                        .map(|()| "the process it protected is gone".to_string());
+                    out.push((e, r));
                 }
                 continue;
             }
@@ -431,35 +430,42 @@ impl Graveyard {
             if file {
                 held = held.saturating_sub(e.bytes);
             }
-            let result = self.finish(&e, procs);
+            let result = self.finish(&e, &table, procs);
             out.push((e, result));
         }
         out
     }
 
-    fn finish(&self, e: &Entry, procs: &dyn ProcessTable) -> Result<()> {
-        match e.pid {
+    /// Finish one entry; the answer says what happened, for the journal.
+    fn finish(
+        &self,
+        e: &Entry,
+        table: &[crate::procs::Proc],
+        procs: &dyn ProcessTable,
+    ) -> Result<String> {
+        let note = match e.pid {
             Some((pid, start)) => {
-                let same = procs
-                    .list()
-                    .into_iter()
-                    .find(|p| p.pid == pid && p.start_time == start);
+                let same = table.iter().find(|p| p.pid == pid && p.start_time == start);
                 // Resumed by someone, or gone: not ours to end any more.
-                if same.is_some_and(|p| p.stopped || is_stopped(pid)) {
-                    end(procs, pid, start);
+                match same {
+                    None => "already gone".to_string(),
+                    Some(p) if p.stopped || is_stopped(pid) => end(procs, pid, start).to_string(),
+                    Some(_) => "resumed by someone else; left running".to_string(),
                 }
             }
-            None if e.source.is_some() => {}
+            None if e.source.is_some() => "kept switched off; no longer restorable".to_string(),
             None => {
-                remove(&self.dir(&e.id).join("payload"))?;
+                remove_writable(&self.dir(&e.id).join("payload"))?;
                 // Best effort: the repository may be gone by now.
                 unlock(&e.locks);
                 for l in &e.locks {
-                    let _ = crate::worktrees::git(&l.repo, &["worktree", "prune"]);
+                    let _ = crate::worktrees::prune_records_under(&l.repo, &l.worktree);
                 }
+                "deleted".to_string()
             }
-        }
-        self.drop_entry(&e.id)
+        };
+        self.drop_entry(&e.id)?;
+        Ok(note)
     }
 }
 
@@ -477,21 +483,48 @@ pub fn is_stopped(pid: u32) -> bool {
 }
 
 /// SIGTERM, wake it so it can handle the signal, then SIGKILL after 5 s.
-fn end(procs: &dyn ProcessTable, pid: u32, start: u64) {
+/// Only the one process is looked at each time, not the whole table.
+fn end(procs: &dyn ProcessTable, pid: u32, start: u64) -> &'static str {
     use crate::procs::signal;
     signal(pid, libc::SIGTERM);
     signal(pid, libc::SIGCONT);
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(200));
-        if !procs
-            .list()
-            .iter()
-            .any(|x| x.pid == pid && x.start_time == start)
-        {
-            return;
+        if !procs.alive(pid, start) {
+            return "ended (SIGTERM)";
         }
     }
-    signal(pid, libc::SIGKILL);
+    if signal(pid, libc::SIGKILL) {
+        "killed (SIGKILL after 5 s)"
+    } else {
+        "could not be killed"
+    }
+}
+
+/// [`remove`], making read-only directories inside writable first when
+/// the first attempt fails (a Go module cache is all 0555): otherwise the
+/// payload could never be deleted and would be retried forever.
+fn remove_writable(p: &Path) -> Result<()> {
+    if remove(p).is_ok() {
+        return Ok(());
+    }
+    fn chmod_dirs(p: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(m) = fs::symlink_metadata(p) else {
+            return;
+        };
+        if !m.is_dir() {
+            return;
+        }
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(m.mode() | 0o700));
+        if let Ok(it) = fs::read_dir(p) {
+            for e in it.flatten() {
+                chmod_dirs(&e.path());
+            }
+        }
+    }
+    chmod_dirs(p);
+    remove(p)
 }
 
 fn same_device(path: &Path, root: &Path) -> bool {

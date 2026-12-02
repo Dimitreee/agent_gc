@@ -234,9 +234,10 @@ pub fn sched_on(engine: &Engine, exe: &Path, yes: bool) -> anyhow::Result<usize>
             Ok(())
         })?;
     }
-    let mut settings = engine.store.settings_strict()?;
-    settings.sched.enabled = true;
-    engine.store.save_settings(&settings)?;
+    engine.store.update_settings(|s| {
+        s.sched.enabled = true;
+        Ok(())
+    })?;
     Ok(dirs.len())
 }
 
@@ -263,9 +264,10 @@ pub fn sched_off(engine: &Engine, exe: &Path) -> anyhow::Result<usize> {
         }
     }
     let released = owner::release(engine, exe, owner::SCHED);
-    let mut settings = engine.store.settings_strict()?;
-    settings.sched.enabled = false;
-    engine.store.save_settings(&settings)?;
+    engine.store.update_settings(|s| {
+        s.sched.enabled = false;
+        Ok(())
+    })?;
     released?;
     Ok(dirs.len())
 }

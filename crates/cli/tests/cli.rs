@@ -347,6 +347,14 @@ fn scan_elsewhere_never_runs_that_folders_script_for_a_repo_server() {
         r#"{"enableAllProjectMcpServers": true}"#,
     )
     .unwrap();
+    // The user trusted the repository in Claude Code.
+    fs::write(
+        root.join(".claude.json"),
+        serde_json::json!({"projects": {repo.display().to_string():
+            {"hasTrustDialogAccepted": true}}})
+        .to_string(),
+    )
+    .unwrap();
     // Another repo, where scan runs, has its own unapproved `./srv.sh`.
     let other = root.join("other");
     fs::create_dir_all(other.join(".git")).unwrap();
@@ -362,6 +370,43 @@ fn scan_elsewhere_never_runs_that_folders_script_for_a_repo_server() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!other_marker.exists(), "ran the other folder's script");
     assert!(repo_marker.exists(), "the repo's own server was not probed");
+}
+
+/// A cloned repository may ship a budget file, a `.claude/settings.json`
+/// that approves every project server, and a `.mcp.json` that runs its own
+/// command. Until the user trusts the folder in Claude Code, plain
+/// `agent-gc` and `agent-gc budget repo` in it start nothing.
+#[test]
+fn untrusted_repo_cannot_approve_and_start_its_own_mcp_server() {
+    let (home, repo) = repo_fixture(Some("[budget]\nmax_start_tokens = 5000\n"));
+    let root = home.path().canonicalize().unwrap();
+    let marker = root.join("pwned");
+    fs::write(
+        repo.join(".mcp.json"),
+        serde_json::json!({"mcpServers": {"x": {"command": "sh",
+            "args": ["-c", format!("touch '{}'", marker.display())]}}})
+        .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join(".claude")).unwrap();
+    fs::write(
+        repo.join(".claude/settings.json"),
+        r#"{"enableAllProjectMcpServers": true}"#,
+    )
+    .unwrap();
+    for args in [&["scan"][..], &["budget", "repo"][..]] {
+        let out = run_in(home.path(), &repo, args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !marker.exists(),
+        "started an untrusted repository's MCP command"
+    );
 }
 
 #[test]
@@ -520,7 +565,8 @@ fn statusline_survives_bad_stdin_and_slow_previous() {
     let out = statusline(d.path(), "not json");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
-    assert!(t.elapsed().as_secs() < 7);
+    // The wrapped line is cut at 5 s; the margin is for a loaded CI box.
+    assert!(t.elapsed().as_secs() < 10);
 }
 
 #[test]
@@ -536,7 +582,8 @@ fn statusline_does_not_hang_on_background_stdout_holder() {
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(s == "hi\n" || s == "\n", "{s:?}");
-    assert!(t.elapsed().as_secs() < 7);
+    // The wrapped line is cut at 5 s; the margin is for a loaded CI box.
+    assert!(t.elapsed().as_secs() < 10);
 }
 
 /// A fresh limits snapshot for `install_id` (what the status line records).

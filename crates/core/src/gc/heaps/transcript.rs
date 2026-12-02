@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::claude::sources::read_json;
-use crate::cleanup::{newest_mtime, size_of, DEFAULT_CLEANUP_PERIOD_DAYS};
+use crate::cleanup::DEFAULT_CLEANUP_PERIOD_DAYS;
 use crate::gc::graveyard::TTL_FILES;
 use crate::gc::heaps::quarantine_or_trash;
 use crate::gc::{Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
@@ -18,6 +18,8 @@ pub struct TranscriptHeap {
 
 impl TranscriptHeap {
     fn object(path: &Path) -> Object {
+        // A transcript is one file: one stat gives size and time.
+        let meta = std::fs::symlink_metadata(path).ok();
         Object {
             kind: GarbageKind::Transcript,
             id: path.display().to_string(),
@@ -25,8 +27,8 @@ impl TranscriptHeap {
                 "old transcript · {}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             ),
-            bytes: size_of(path),
-            last_touch: newest_mtime(path),
+            bytes: meta.as_ref().map_or(0, |m| m.len()),
+            last_touch: meta.and_then(|m| m.modified().ok()),
             anchors: vec![],
             intrinsic: Intrinsic::Garbage,
         }

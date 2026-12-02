@@ -25,6 +25,18 @@ pub struct Proc {
 
 pub trait ProcessTable {
     fn list(&self) -> Vec<Proc>;
+    /// The same table without working directories and memory, for callers
+    /// that only need the tree and command lines: reading every process's
+    /// cwd is the expensive part on macOS.
+    fn list_light(&self) -> Vec<Proc> {
+        self.list()
+    }
+    /// Whether this exact process (pid and start time) still runs.
+    fn alive(&self, pid: u32, start_time: u64) -> bool {
+        self.list()
+            .iter()
+            .any(|p| p.pid == pid && p.start_time == start_time)
+    }
 }
 
 pub struct SystemProcesses;
@@ -35,6 +47,30 @@ impl ProcessTable for SystemProcesses {
         let mut sys = System::new();
         refresh(&mut sys, false);
         sys.processes().values().map(to_proc).collect()
+    }
+    fn list_light(&self) -> Vec<Proc> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+        sys.processes().values().map(to_proc).collect()
+    }
+    fn alive(&self, pid: u32, start_time: u64) -> bool {
+        use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+        let mut sys = System::new();
+        let p = Pid::from_u32(pid);
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[p]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        // A zombie has ended; it only waits for its parent to reap it.
+        sys.process(p).is_some_and(|x| {
+            x.start_time() == start_time && x.status() != sysinfo::ProcessStatus::Zombie
+        })
     }
 }
 
@@ -367,23 +403,26 @@ pub fn signal(pid: u32, sig: libc::c_int) -> bool {
 }
 
 /// Stop a process, but only if it is still the one we saw (pid reuse guard).
-pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<()> {
-    match t.list().into_iter().find(|p| p.pid == pid) {
+/// The answer says how it ended, for the journal.
+pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<&'static str> {
+    match t.list_light().into_iter().find(|p| p.pid == pid) {
         Some(p) if p.start_time == start_time => {}
         Some(_) => bail!("process {pid} is no longer the one that was found"),
-        None => return Ok(()),
+        None => return Ok("already gone"),
     }
     if !signal(pid, libc::SIGTERM) {
         bail!("process {pid} cannot be signalled");
     }
+    // Gone, or the pid now belongs to another process: done, and never
+    // SIGKILL what took the pid over.
     for _ in 0..25 {
         std::thread::sleep(Duration::from_millis(200));
-        if t.list().iter().all(|p| p.pid != pid) {
-            return Ok(());
+        if !t.alive(pid, start_time) {
+            return Ok("ended (SIGTERM)");
         }
     }
     signal(pid, libc::SIGKILL);
-    Ok(())
+    Ok("killed (SIGKILL after 5 s)")
 }
 
 /// One process as the ancestry walk needs it.
@@ -654,6 +693,25 @@ mod tests {
         }
         let child = crate::testchild::sleep();
         assert!(signal(child.id(), 0));
+    }
+
+    #[test]
+    fn alive_and_list_light_see_the_exact_process() {
+        let mut child = crate::testchild::sleep();
+        let pid = child.id();
+        let me = SystemProcesses
+            .list_light()
+            .into_iter()
+            .find(|p| p.pid == pid)
+            .unwrap();
+        assert!(SystemProcesses.alive(pid, me.start_time));
+        assert!(!SystemProcesses.alive(pid, me.start_time + 1000));
+        assert_eq!(
+            terminate(&SystemProcesses, pid, me.start_time).unwrap(),
+            "ended (SIGTERM)"
+        );
+        let _ = child.wait();
+        assert!(!SystemProcesses.alive(pid, me.start_time));
     }
 
     #[test]

@@ -79,7 +79,7 @@
     <header><button class="link" onclick={() => (journal = null)}>← {t(lang, "back")}</button><h2>{t(lang, "journal")}</h2></header>
     <ul class="journal">
       {#each journal.toReversed() as e}
-        <li><span>{new Date(e.at).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" })}</span><span class="target" title={e.target}>{e.action} · {e.target.split("/").pop()}</span><span>{e.bytes ? formatBytes(e.bytes) : ""}</span></li>
+        <li><span>{new Date(e.at).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" })}</span><span class="target" title={[e.target, e.detail].filter(Boolean).join("\n")}>{e.action} · {e.label || e.target.split("/").pop()}</span><span>{e.bytes ? formatBytes(e.bytes) : ""}</span></li>
       {/each}
     </ul>
   {:else}

@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::Result;
-use chrono::Utc;
 
 use crate::cleanup::{children, newest_mtime_after, size_of, TMP_IDLE};
 use crate::gc::graveyard::TTL_TEMP;
@@ -52,6 +51,9 @@ impl TmpHeap {
     /// Claude names per-project dirs after the absolute path ("-Users-me-x");
     /// anything else (bundled-skills, ...) belongs to Claude Code itself.
     fn sessions(&self) -> Vec<PathBuf> {
+        if !owned_privately(&self.root) {
+            return vec![];
+        }
         children(&self.root)
             .into_iter()
             .filter(|p| {
@@ -61,6 +63,15 @@ impl TmpHeap {
             .flat_map(|project| children(&project))
             .collect()
     }
+}
+
+/// The temp root is ours and nobody else can write in it. `/tmp` is shared:
+/// another user could create `/tmp/claude-<our uid>` first and fill it, and
+/// we would then move their files around and run git in their folders.
+fn owned_privately(root: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(root)
+        .is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.mode() & 0o022 == 0)
 }
 
 impl Heap for TmpHeap {
@@ -91,13 +102,12 @@ impl Heap for TmpHeap {
             let bytes = size_of(path);
             fs::remove_dir_all(path)?;
             let _ = worktrees::prune_worktrees_under(path, &env.snap.repos);
-            env.store.journal(&JournalEntry {
-                at: Utc::now(),
-                action: "delete".into(),
-                target: obj.id.clone(),
-                bytes,
-                tokens: 0,
-            })?;
+            env.store.journal(
+                &JournalEntry::new("delete", obj.id.as_str())
+                    .bytes(bytes)
+                    .label(obj.label.as_str())
+                    .detail("deleted at once: disk low or another filesystem"),
+            )?;
             Ok(Freed::now(bytes))
         };
         if env.snap.disk_low {
@@ -155,6 +165,18 @@ mod tests {
         let d = session(root.path(), "live", 10);
         let items = garbage_of(heap(root.path()), snap(vec![d.join("scratchpad")]));
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn group_or_world_writable_tmp_root_is_not_collected() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        session(root.path(), "old", 10);
+        let tmp = root.path().join("tmp");
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(garbage_of(heap(root.path()), snap(vec![])).is_empty());
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(garbage_of(heap(root.path()), snap(vec![])).len(), 1);
     }
 
     #[test]
@@ -249,7 +271,7 @@ mod tests {
         assert!(freed.bytes >= 1000 && freed.held, "{freed:?}");
         assert!(!tmp.exists());
         assert_eq!(g.list().len(), 1);
-        let j = store.journal_since(Utc::now() - chrono::Duration::minutes(1));
+        let j = store.journal_since(chrono::Utc::now() - chrono::Duration::minutes(1));
         assert_eq!(j.len(), 1);
         assert_eq!(j[0].action, "quarantine");
     }
@@ -286,7 +308,7 @@ mod tests {
             trash.0.borrow().is_empty(),
             "temp files are deleted, not trashed"
         );
-        let j = store.journal_since(Utc::now() - chrono::Duration::minutes(1));
+        let j = store.journal_since(chrono::Utc::now() - chrono::Duration::minutes(1));
         assert_eq!(j[0].action, "delete");
     }
 }

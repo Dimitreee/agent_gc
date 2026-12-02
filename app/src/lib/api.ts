@@ -27,7 +27,7 @@ export interface SourceRef { install: string; id: string; tokens: number }
 export interface GraveyardEntry { id: string; kind: string; original: string; label: string; bytes: number; at: string; expires: string; source?: SourceRef | null }
 export interface RepoBudgetLine { repo: string; install: string; line: string }
 export interface Report { installs: InstallReport[]; garbage: GarbageItem[]; cleaned_today: CleanedSummary; auto_clean_confirmed: boolean; auto_switch_off_confirmed?: boolean; clean_errors: string[]; restorable: GraveyardEntry[]; repo_budgets?: RepoBudgetLine[] }
-export interface JournalEntry { at: string; action: string; target: string; bytes: number }
+export interface JournalEntry { at: string; action: string; target: string; bytes: number; label?: string; detail?: string }
 
 export const api = {
   report: () => invoke<Report>("get_report"),

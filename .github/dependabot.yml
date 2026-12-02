@@ -1,0 +1,11 @@
+# Actions are pinned to commit SHAs; Dependabot proposes the updates
+# (new SHA and version comment) as pull requests, grouped weekly.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

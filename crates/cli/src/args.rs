@@ -1,0 +1,342 @@
+//! Help text and argument checks. Every command is checked before it runs:
+//! `--help` anywhere shows help and does nothing else, and an option a
+//! command does not know is an error, never ignored (`clean --dryrun` must
+//! not clean).
+
+pub const HELP: &str = "\
+agent-gc — see what your coding agent loads before you type, switch off what
+you do not need, and clean up what agents leave behind.
+
+Usage:
+  agent-gc                      interactive screen (in a terminal)
+  agent-gc <command> [options]
+  agent-gc <command> --help     help for one command
+
+See:
+  scan [--json]                 start cost, heaviest sources, what to clean
+  top [--json]                  live view of running Claude Code sessions
+  budget repo [<path>]          this repository's start cost vs .agent-gc.toml
+
+Clean:
+  clean --dry-run               what automatic cleaning would remove
+  clean --yes                   clean now and confirm automatic mode
+  clean                         clean now (once automatic mode is confirmed)
+  restore [<id>]                list what can be put back, or put one back
+  log [filters] [-f]            what Agent GC did, when and why
+
+Switch context sources:
+  toggle <install> <src> on|off switch one source on or off
+  toggle <install> unused off   every source unused for 30 days
+  budget <install> <n>|off      start-up budget of n tokens for one install
+
+Background:
+  auto on|off|status            automatic mode as a login service
+  auto switch-off on            also switch off sources unused for 30 days
+  notify on|off                 one line at session start after a switch-off
+  limits on|off|status          record plan limits through the status line
+  sched on [--yes]|off|status   warn and stop runaway agents
+  sched release <id>            let a stopped agent continue
+
+Options:
+  -h, --help                    show help
+  -V, --version                 show the version
+
+Installation ids look like claude:~/.claude; `agent-gc scan --json` lists
+them and the id of every source.
+
+Docs: https://dimitreee.github.io/agent_gc/cli/";
+
+/// Help for each command, in the order of the overview.
+const COMMANDS: &[(&str, &str)] = &[
+    (
+        "scan",
+        "\
+Usage: agent-gc scan [--json]
+
+Start cost per installation, the heaviest sources with notes, what could be
+cleaned and what was switched off automatically (with restore ids). Inside a
+repository with an .agent-gc.toml budget, also its budget line.
+
+Options:
+  --json    machine-readable report",
+    ),
+    (
+        "clean",
+        "\
+Usage: agent-gc clean [--dry-run | --yes]
+
+Options:
+  --dry-run   list what automatic cleaning would remove; change nothing
+  --yes       clean now; the first time, this also confirms automatic mode
+
+Without an option it cleans now once automatic mode has been confirmed, and
+refuses until then.
+Everything removed stays restorable for a while: agent-gc restore",
+    ),
+    (
+        "restore",
+        "\
+Usage: agent-gc restore          list what can be put back
+       agent-gc restore <id>     put one back",
+    ),
+    (
+        "log",
+        "\
+Usage: agent-gc log [filters] [--json] [-f] [-v]
+
+Everything Agent GC did: files moved to the graveyard or deleted, processes
+stopped and how they ended, sources switched off, things put back. Shows the
+newest 50 by default.
+
+Filters:
+  --since <when>      30m, 2h, 3d, 1w or a date (2026-12-01); shows all of it
+  --processes         stop, end, end session
+  --files             quarantine, trash, delete, reclaim, worktree
+  --sources           switch-off, enable, disable
+  --action <a,b>      these actions (group names work too)
+  --grep <text>       text in the path, label or command line
+  -n, --limit <n>     the newest n (0: all); --all for everything
+
+Output:
+  -v, --verbose       full command lines and targets
+  --json              one JSON object per line
+  -f, --follow        keep printing new entries
+  --daemon            the background service's own log instead
+
+Examples:
+  agent-gc log --processes --since 1d -v
+  agent-gc log --grep playwright
+  agent-gc log -f",
+    ),
+    (
+        "top",
+        "\
+Usage: agent-gc top [--json]
+
+Live view of running Claude Code sessions and subagents.
+
+Options:
+  --json    one snapshot: account limits and the session tree",
+    ),
+    (
+        "auto",
+        "\
+Usage: agent-gc auto on|off|status
+       agent-gc auto switch-off on
+
+  on           run automatic mode as a login service (LaunchAgent / systemd)
+  off          remove the service
+  status       whether it is installed and running
+  switch-off   also allow switching off sources unused for 30 days",
+    ),
+    (
+        "toggle",
+        "\
+Usage: agent-gc toggle <install> <source> on|off
+       agent-gc toggle <install> unused off
+
+Switch one context source on or off, or every source unused for 30 days.
+Takes effect in new sessions. Example:
+  agent-gc toggle claude:~/.claude mcp:global:meshy off",
+    ),
+    (
+        "budget",
+        "\
+Usage: agent-gc budget <install> <tokens>|off
+       agent-gc budget repo [<path>]
+
+  <install> <tokens>   switch off only the heaviest unused sources until the
+                       start cost fits
+  <install> off        remove the budget
+  repo [<path>]        a repository's start cost against its .agent-gc.toml",
+    ),
+    (
+        "notify",
+        "\
+Usage: agent-gc notify on|off
+
+One line at the next session start after an automatic switch-off.",
+    ),
+    (
+        "limits",
+        "\
+Usage: agent-gc limits on|off|status
+
+  on       record the plan's 5-hour and 7-day limits for `top` (wraps your
+           status line; shared with sched)
+  off      put back exactly the status line that was there
+  status   per installation: installed, who uses it, age of the numbers",
+    ),
+    (
+        "sched",
+        "\
+Usage: agent-gc sched on [--yes]|off|status
+       agent-gc sched release <id>
+
+  on        warn and stop runaway Claude Code agents (asks first)
+  off       remove the hooks
+  status    hooks per installation, the window, stopped agents
+  release   let a stopped agent continue
+
+Options:
+  --yes     with on: do not ask",
+    ),
+];
+
+/// Help for one command; `None` for an unknown one.
+pub fn command_help(cmd: &str) -> Option<&'static str> {
+    COMMANDS.iter().find(|(c, _)| *c == cmd).map(|(_, h)| *h)
+}
+
+/// What `run` should do with the arguments.
+#[derive(Debug, PartialEq)]
+pub enum Check {
+    /// Print this and exit successfully.
+    Help(&'static str),
+    Run,
+}
+
+/// Options each command accepts.
+fn options(cmd: &str) -> &'static [&'static str] {
+    match cmd {
+        "scan" | "top" => &["--json"],
+        "clean" => &["--dry-run", "--yes"],
+        "log" => &[
+            "--since",
+            "--action",
+            "--processes",
+            "--files",
+            "--sources",
+            "--grep",
+            "-n",
+            "--limit",
+            "--all",
+            "--json",
+            "-f",
+            "--follow",
+            "-v",
+            "--verbose",
+            "--daemon",
+        ],
+        "sched" => &["--yes"],
+        _ => &[],
+    }
+}
+
+/// Commands that take no words after them (options only).
+const NO_OPERANDS: &[&str] = &["scan", "clean", "top", "daemon"];
+
+/// Checks `args` before anything runs.
+pub fn check(args: &[String]) -> Result<Check, String> {
+    let cmd = args.first().map(String::as_str);
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(Check::Help(cmd.and_then(command_help).unwrap_or(HELP)));
+    }
+    let Some(cmd) = cmd else {
+        return Ok(Check::Run);
+    };
+    if cmd == "help" {
+        return Ok(Check::Help(
+            args.get(1).and_then(|c| command_help(c)).unwrap_or(HELP),
+        ));
+    }
+    if cmd.starts_with('-') {
+        return Err(format!(
+            "unknown option {cmd}\nRun `agent-gc --help` for usage."
+        ));
+    }
+    if command_help(cmd).is_none() && cmd != "daemon" {
+        return Err(format!(
+            "unknown command {cmd:?}\nRun `agent-gc --help` for usage."
+        ));
+    }
+    let allowed = options(cmd);
+    for a in &args[1..] {
+        if a.starts_with('-') && a.len() > 1 && !allowed.contains(&a.as_str()) {
+            return Err(format!(
+                "unknown option {a} for `agent-gc {cmd}`\nRun `agent-gc {cmd} --help` for usage."
+            ));
+        }
+    }
+    if NO_OPERANDS.contains(&cmd) {
+        if let Some(extra) = args[1..].iter().find(|a| !a.starts_with('-')) {
+            return Err(format!(
+                "unexpected argument {extra:?} for `agent-gc {cmd}`\nRun `agent-gc {cmd} --help` for usage."
+            ));
+        }
+    }
+    Ok(Check::Run)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(args: &[&str]) -> Result<Check, String> {
+        check(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn help_anywhere_never_runs_the_command() {
+        assert_eq!(c(&["--help"]), Ok(Check::Help(HELP)));
+        assert_eq!(c(&["help"]), Ok(Check::Help(HELP)));
+        for args in [
+            &["clean", "--help"][..],
+            &["clean", "--yes", "-h"],
+            &["help", "clean"],
+            &["auto", "on", "--help"],
+            &["limits", "on", "-h"],
+        ] {
+            assert!(matches!(c(args), Ok(Check::Help(_))), "{args:?}");
+        }
+        assert_eq!(
+            c(&["clean", "-h"]),
+            Ok(Check::Help(command_help("clean").unwrap()))
+        );
+    }
+
+    #[test]
+    fn unknown_options_and_operands_are_errors() {
+        for args in [
+            &["clean", "--dryrun"][..],
+            &["clean", "-n"],
+            &["clean", "now"],
+            &["scan", "--jsn"],
+            &["auto", "on", "--force"],
+            &["limits", "on", "--yes"],
+            &["frobnicate"],
+            &["--json"],
+        ] {
+            assert!(c(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn known_forms_run() {
+        for args in [
+            &[][..],
+            &["scan"],
+            &["scan", "--json"],
+            &["clean", "--dry-run"],
+            &["clean", "--yes"],
+            &["top", "--json"],
+            &["sched", "on", "--yes"],
+            &["toggle", "claude:~/.claude", "mcp:global:x", "off"],
+            &["budget", "repo", "/tmp/x"],
+            &["restore", "18ed2e9b0b0c8390-a2aa-5"],
+            &["daemon"],
+        ] {
+            assert_eq!(c(args), Ok(Check::Run), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn help_fits_80_columns() {
+        let all = std::iter::once(HELP).chain(COMMANDS.iter().map(|(_, h)| *h));
+        for text in all {
+            for line in text.lines() {
+                assert!(line.chars().count() <= 80, "{line}");
+            }
+        }
+    }
+}

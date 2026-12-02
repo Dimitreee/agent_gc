@@ -6,7 +6,6 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 
 use crate::gc::graveyard::TTL_PROCESS;
 use crate::gc::{Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
@@ -56,7 +55,7 @@ impl OrphanHeap {
     fn object(snap: &Snapshot, p: &Proc) -> Option<Object> {
         // Never system processes, nor ones whose command line cannot be read
         // (an empty line would match an empty configured command).
-        if p.pid <= 1 || p.cmdline.trim().is_empty() || is_agent(p) {
+        if p.pid <= 1 || p.cmdline.trim().is_empty() || is_agent(p) || is_tool_shell(p) {
             return None;
         }
         let id = format!("{}:{}", p.pid, p.start_time);
@@ -84,6 +83,13 @@ impl OrphanHeap {
             )
         })
     }
+}
+
+/// A shell Claude Code's Bash tool started (`zsh -c source …/shell-snapshots/
+/// snapshot-… && eval '…'`): it runs the user's own command, a dev server
+/// say, which must outlive a crashed agent rather than be frozen with it.
+fn is_tool_shell(p: &Proc) -> bool {
+    p.cmdline.contains("/shell-snapshots/snapshot-")
 }
 
 impl Heap for OrphanHeap {
@@ -114,13 +120,27 @@ impl Heap for OrphanHeap {
             obj.bytes,
             TTL_PROCESS,
         )?;
-        env.store.journal(&JournalEntry {
-            at: Utc::now(),
-            action: "stop".into(),
-            target: obj.id.clone(),
-            bytes: 0,
-            tokens: 0,
-        })?;
+        // Everything needed to tell later what this was and why it was taken.
+        let detail = find(env.snap, &obj.id).map(|p| {
+            let why = match env.snap.registry.children.get(&p.pid) {
+                Some(r) if r.start_time == p.start_time => {
+                    format!("helper of agent pid {} (gone)", r.parent_agent_pid)
+                }
+                _ => "runs a configured MCP command, re-parented".to_string(),
+            };
+            let cwd = p
+                .cwd
+                .as_ref()
+                .map(|c| format!(" · cwd {}", c.display()))
+                .unwrap_or_default();
+            format!("{why} · ppid {}{cwd} · {}", p.ppid, p.cmdline)
+        });
+        env.store.journal(
+            &JournalEntry::new("stop", obj.id.as_str())
+                .bytes(obj.bytes)
+                .label(obj.label.as_str())
+                .detail(detail.unwrap_or_default()),
+        )?;
         Ok(Freed::held(0))
     }
 }
@@ -241,6 +261,22 @@ mod tests {
             rss: 1000,
             stopped: false,
         }
+    }
+
+    #[test]
+    fn bash_tool_shell_of_a_dead_agent_is_left_alone() {
+        let shell = "/bin/zsh -c source /h/.claude/shell-snapshots/snapshot-zsh-1-x.sh && eval 'npm run dev'";
+        let t = vec![p(50, 1, shell, 7)];
+        let mut reg = ProcessRegistry::default();
+        reg.children.insert(
+            50,
+            ProcessRecord {
+                cmdline: shell.into(),
+                start_time: 7,
+                parent_agent_pid: 10,
+            },
+        );
+        assert!(orphans(&t, &reg, &[]).is_empty());
     }
 
     fn snap(t: &[Proc], reg: &ProcessRegistry, mcp: &[String]) -> Snapshot {

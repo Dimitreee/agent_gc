@@ -154,10 +154,16 @@ fn render(value: &Value, original: Option<&str>) -> Result<String> {
 
 fn backup(path: &Path, backups: &Path, bytes: &[u8]) -> Result<PathBuf> {
     fs::create_dir_all(backups)?;
-    let name = path
-        .file_name()
-        .context("config path has no file name")?
-        .to_string_lossy();
+    // `settings.json` of every installation and repository lands here:
+    // the name carries a digest of the full path, so each file keeps its
+    // own last MAX_BACKUPS and a backup says which file it was.
+    let name = format!(
+        "{}.{:08x}",
+        path.file_name()
+            .context("config path has no file name")?
+            .to_string_lossy(),
+        path_digest(path)
+    );
     let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S");
     let mut target = backups.join(format!("{name}.{stamp}.bak"));
     let mut n = 1;
@@ -177,6 +183,17 @@ fn backup(path: &Path, backups: &Path, bytes: &[u8]) -> Result<PathBuf> {
     }
     prune_backups(backups, &name)?;
     Ok(target)
+}
+
+/// A short digest of a path (FNV-1a, 32 bits), stable across builds.
+fn path_digest(path: &Path) -> u32 {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str()
+        .as_bytes()
+        .iter()
+        .fold(0x811c9dc5u32, |h, b| {
+            (h ^ u32::from(*b)).wrapping_mul(0x01000193)
+        })
 }
 
 /// Keep the newest MAX_BACKUPS backups of one file.
