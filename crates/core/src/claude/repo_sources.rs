@@ -102,8 +102,17 @@ pub fn repo_sources(repo: &Path, probing: &Probing, loads: &dyn Fn(&str) -> bool
 /// `.claude/settings.local.json`, or the repository's entry in the
 /// installation's `.claude.json`. Unapproved servers wait for the user and
 /// do not load.
+///
+/// Nothing loads in a folder the user has not trusted in that installation
+/// (`hasTrustDialogAccepted` on the folder or one of its parents): Claude
+/// Code starts no project server before its trust dialog, and the
+/// repository's own `.claude/settings.json` is not the user's word — a
+/// cloned repository could otherwise approve, and get us to start, its own
+/// `.mcp.json` commands.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct McpApproval {
+    /// The folder is trusted in this installation.
+    pub trusted: bool,
     pub all: bool,
     pub enabled: HashSet<String>,
     pub disabled: HashSet<String>,
@@ -126,6 +135,12 @@ impl McpApproval {
             for key in [repo, real.as_path()] {
                 layers.push(user["projects"][key.display().to_string()].clone());
             }
+            a.trusted = [repo, real.as_path()].iter().any(|p| {
+                p.ancestors().any(|dir| {
+                    user["projects"][dir.display().to_string()]["hasTrustDialogAccepted"].as_bool()
+                        == Some(true)
+                })
+            });
         }
         let names = |v: &Value| -> Vec<String> {
             v.as_array()
@@ -143,7 +158,7 @@ impl McpApproval {
     }
 
     pub fn loads(&self, name: &str) -> bool {
-        !self.disabled.contains(name) && (self.all || self.enabled.contains(name))
+        self.trusted && !self.disabled.contains(name) && (self.all || self.enabled.contains(name))
     }
 }
 
@@ -284,11 +299,21 @@ mod tests {
         // Nothing approved: a project server waits for approval, not loaded.
         let a = McpApproval::read(&repo, Some(&cfg));
         assert!(!a.loads("db"));
-        // Approved in ~/.claude.json's project entry.
+        // The repository approves itself: not the user's word, nothing loads.
+        fs::write(
+            repo.join(".claude/settings.json"),
+            r#"{"enableAllProjectMcpServers": true}"#,
+        )
+        .unwrap();
+        let a = McpApproval::read(&repo, Some(&cfg));
+        assert!(!a.trusted && !a.loads("db"));
+        fs::remove_file(repo.join(".claude/settings.json")).unwrap();
+        // Approved in ~/.claude.json's project entry, in a trusted folder.
         fs::write(
             cfg.join(".claude.json"),
             serde_json::json!({"projects": {repo.display().to_string():
-                {"enabledMcpjsonServers": ["db"], "disabledMcpjsonServers": ["off"]}}})
+                {"enabledMcpjsonServers": ["db"], "disabledMcpjsonServers": ["off"],
+                 "hasTrustDialogAccepted": true}}})
             .to_string(),
         )
         .unwrap();
@@ -307,9 +332,9 @@ mod tests {
         .unwrap();
         let a = McpApproval::read(&repo, Some(&cfg));
         assert!(a.loads("db") && a.loads("new") && !a.loads("other") && !a.loads("off"));
-        // Without an installation: the repository's own settings only.
+        // Without an installation nobody trusted the folder: nothing loads.
         let a = McpApproval::read(&repo, None);
-        assert!(a.loads("other"));
+        assert!(!a.loads("other") && !a.loads("db"));
     }
 
     fn by<'a>(l: &'a [Source], id: &str) -> &'a Source {

@@ -1053,7 +1053,7 @@ mod tests {
         fs::write(
             home.join(".claude-a/.claude.json"),
             serde_json::json!({"projects": {repo.display().to_string():
-                {"enabledMcpjsonServers": ["db"]}}})
+                {"enabledMcpjsonServers": ["db"], "hasTrustDialogAccepted": true}}})
             .to_string(),
         )
         .unwrap();
@@ -1092,6 +1092,13 @@ mod tests {
         let cfg = home.join(".claude-a");
         fs::create_dir_all(cfg.join("projects/p")).unwrap();
         fs::write(cfg.join("projects/p/s.jsonl"), "{}\n").unwrap();
+        fs::write(
+            cfg.join(".claude.json"),
+            serde_json::json!({"projects": {repo.display().to_string():
+                {"hasTrustDialogAccepted": true}}})
+            .to_string(),
+        )
+        .unwrap();
         let schema = crate::claude::sources::estimate_tokens_n(
             serde_json::from_str::<serde_json::Value>(tools)
                 .unwrap()
