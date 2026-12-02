@@ -67,7 +67,10 @@ impl ProcessTable for SystemProcesses {
             true,
             ProcessRefreshKind::nothing(),
         );
-        sys.process(p).is_some_and(|x| x.start_time() == start_time)
+        // A zombie has ended; it only waits for its parent to reap it.
+        sys.process(p).is_some_and(|x| {
+            x.start_time() == start_time && x.status() != sysinfo::ProcessStatus::Zombie
+        })
     }
 }
 
