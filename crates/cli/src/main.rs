@@ -1,7 +1,9 @@
 //! `agent-gc scan [--json]`, `agent-gc clean [--dry-run] [--yes]`,
 //! `agent-gc restore [id]` and `agent-gc toggle`.
 
+mod args;
 mod limits;
+mod log;
 mod notice;
 mod sched;
 mod service;
@@ -15,7 +17,13 @@ use std::process::ExitCode;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::GarbageItem;
 
-const USAGE: &str = "usage: agent-gc (interactive) | agent-gc scan [--json] | agent-gc clean [--dry-run] [--yes] | agent-gc top [--json] | agent-gc restore [<id>] | agent-gc auto on|off|status | agent-gc auto switch-off on | agent-gc toggle <install-id> <source-id> on|off | agent-gc toggle <install-id> unused off | agent-gc budget <install-id> <tokens>|off | agent-gc budget repo [path] | agent-gc notify on|off | agent-gc limits on|off|status | agent-gc sched on [--yes]|off|status|release <id>";
+/// What to print when a command's words do not fit: that command's help.
+fn usage(cmd: &str) -> String {
+    format!(
+        "wrong arguments\n\n{}",
+        args::command_help(cmd).unwrap_or(args::HELP)
+    )
+}
 
 use anyhow::Context as _;
 
@@ -36,13 +44,6 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Some("--version" | "-V" | "version")
     ) {
         println!("agent-gc {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-    if matches!(
-        args.first().map(String::as_str),
-        Some("--help" | "-h" | "help")
-    ) {
-        println!("{USAGE}");
         return Ok(());
     }
     if args.first().map(String::as_str) == Some("notice") && has("--hook") {
@@ -71,6 +72,16 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             .map_or("", String::as_str);
         sched::run_hook(kind);
         return Ok(());
+    }
+    // Before anything runs: `--help` only shows help, and an option a
+    // command does not know is an error, not ignored.
+    match args::check(&args) {
+        Ok(args::Check::Help(text)) => {
+            println!("{text}");
+            return Ok(());
+        }
+        Ok(args::Check::Run) => {}
+        Err(e) => anyhow::bail!(e),
     }
     let engine = Engine::system()?;
     match args.first().map(String::as_str) {
@@ -158,6 +169,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Some("notify") => notice::notify(&engine, args.get(1).map(String::as_str)),
         Some("sched") => sched::command(&engine, &args),
         Some("daemon") => daemon(&engine),
+        Some("log") => log::run(&engine, &args),
         Some("restore") => {
             match args.get(1) {
                 None => {
@@ -186,12 +198,12 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
         Some("toggle") => {
             let [_, install, source, state] = args.as_slice() else {
-                anyhow::bail!(USAGE)
+                anyhow::bail!(usage("toggle"))
             };
             let on = match state.as_str() {
                 "on" => true,
                 "off" => false,
-                _ => anyhow::bail!(USAGE),
+                _ => anyhow::bail!(usage("toggle")),
             };
             if source == "unused" {
                 anyhow::ensure!(!on, "only `unused off`: switch sources back on one by one");
@@ -229,7 +241,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             Ok(())
         }
         Some("budget") if args.get(1).map(String::as_str) == Some("repo") => {
-            anyhow::ensure!(args.len() <= 3, USAGE);
+            anyhow::ensure!(args.len() <= 3, usage("budget"));
             let path = match args.get(2) {
                 Some(p) => std::path::PathBuf::from(p),
                 None => std::env::current_dir()?,
@@ -239,15 +251,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
         Some("budget") => {
             let [_, install, limit] = args.as_slice() else {
-                anyhow::bail!(USAGE)
+                anyhow::bail!(usage("budget"))
             };
             if limit == "off" {
                 engine.set_budget(install, None)?;
                 println!("no start-up budget for {install}");
             } else {
-                let tokens: u32 = limit
-                    .parse()
-                    .map_err(|_| anyhow::anyhow!("{limit} is not a number of tokens\n{USAGE}"))?;
+                let tokens: u32 = limit.parse().map_err(|_| {
+                    anyhow::anyhow!("{limit} is not a number of tokens\n\n{}", usage("budget"))
+                })?;
                 engine.set_budget(install, Some(tokens))?;
                 println!(
                     "{install} keeps its start-up cost within {tokens} tokens: unused sources over it are switched off automatically"
@@ -255,7 +267,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        _ => anyhow::bail!(USAGE),
+        _ => anyhow::bail!(usage("")),
     }
 }
 
@@ -301,7 +313,7 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
             }
             Ok(())
         }
-        Some(_) => anyhow::bail!(USAGE),
+        Some(_) => anyhow::bail!(usage("auto")),
     }
 }
 
@@ -333,10 +345,25 @@ pub fn set_auto(
 }
 
 /// Keep the service log under 1 MB while it runs.
+/// Past 1 MB the log is copied to `daemon.log.1` (replacing the one
+/// before) and emptied. Copied, not renamed: launchd and systemd keep the
+/// file open for append, and would go on writing to the renamed one.
 fn trim_log(log: &std::path::Path) {
     if std::fs::metadata(log).is_ok_and(|m| m.len() > 1_000_000) {
+        let _ = std::fs::copy(log, log.with_extension("log.1"));
         let _ = std::fs::write(log, "");
     }
+}
+
+/// A daemon log line: local time first, so the log can be read later.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        eprintln!(
+            "{} {}",
+            agent_gc_core::chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            format!($($arg)*)
+        )
+    };
 }
 
 /// `agent-gc daemon`: the live collector, while this process is the owner.
@@ -346,15 +373,18 @@ fn daemon(engine: &Engine) -> anyhow::Result<()> {
     trim_log(&log);
     let stop = AtomicBool::new(false);
     let cfg = agent_gc_core::live::Config::default();
-    eprintln!("agent-gc {} daemon started", env!("CARGO_PKG_VERSION"));
+    say!("agent-gc {} daemon started", env!("CARGO_PKG_VERSION"));
     loop {
         match engine.store.try_own() {
             Some(_owner) => {
-                eprintln!("collecting live");
+                say!("collecting live");
                 agent_gc_core::live::run(engine, &cfg, &stop, &|g, s| {
                     trim_log(&log);
                     if s.touched() {
-                        eprintln!("{g:?}: {}", daemon_line(s));
+                        say!("{g:?}: {}", daemon_line(s));
+                        for e in &s.errors {
+                            say!("  error: {e}");
+                        }
                     }
                 })?;
             }
@@ -803,6 +833,12 @@ mod tests {
         std::fs::write(&log, vec![b'x'; 1_000_001]).unwrap();
         trim_log(&log);
         assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::metadata(log.with_extension("log.1"))
+                .unwrap()
+                .len(),
+            1_000_001
+        );
         std::fs::write(&log, "short").unwrap();
         trim_log(&log);
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "short");

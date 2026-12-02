@@ -99,8 +99,11 @@ fn budget_text(engine: &Engine, input: &HookInput) -> Option<String> {
 /// told once (then remembered); the budget warning at every session start
 /// while the repository is over.
 pub fn hook_json(engine: &Engine, input: Option<&HookInput>) -> anyhow::Result<Option<String>> {
-    let mut settings = engine.store.settings_strict()?;
-    let since = settings.notice_seen.unwrap_or(DateTime::UNIX_EPOCH);
+    let since = engine
+        .store
+        .settings_strict()?
+        .notice_seen
+        .unwrap_or(DateTime::UNIX_EPOCH);
     let now = Utc::now();
     let switched = notice_text(&engine.graveyard().list(), since);
     let budget = input.and_then(|i| budget_text(engine, i));
@@ -112,8 +115,12 @@ pub fn hook_json(engine: &Engine, input: Option<&HookInput>) -> anyhow::Result<O
     };
     let out = serde_json::to_string(&json!({ "systemMessage": text }))?;
     if switched.is_some() {
-        settings.notice_seen = Some(now);
-        engine.store.save_settings(&settings)?;
+        // Only this field, written under the lock: the budget check above
+        // took a while, and `limits on` may have saved settings meanwhile.
+        engine.store.update_settings(|s| {
+            s.notice_seen = Some(now);
+            Ok(())
+        })?;
     }
     Ok(Some(out))
 }

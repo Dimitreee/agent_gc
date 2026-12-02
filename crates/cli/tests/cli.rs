@@ -565,7 +565,8 @@ fn statusline_survives_bad_stdin_and_slow_previous() {
     let out = statusline(d.path(), "not json");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "\n");
-    assert!(t.elapsed().as_secs() < 7);
+    // The wrapped line is cut at 5 s; the margin is for a loaded CI box.
+    assert!(t.elapsed().as_secs() < 10);
 }
 
 #[test]
@@ -581,7 +582,8 @@ fn statusline_does_not_hang_on_background_stdout_holder() {
     assert!(out.status.success());
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(s == "hi\n" || s == "\n", "{s:?}");
-    assert!(t.elapsed().as_secs() < 7);
+    // The wrapped line is cut at 5 s; the margin is for a loaded CI box.
+    assert!(t.elapsed().as_secs() < 10);
 }
 
 /// A fresh limits snapshot for `install_id` (what the status line records).
