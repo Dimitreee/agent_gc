@@ -1,6 +1,7 @@
 name: Release
 
-# Every green CI run on main publishes a release; a manual run does too.
+# Every green CI run on main prepares a release; it is published once a
+# reviewer approves the `release` environment. A manual run does the same.
 on:
   workflow_run:
     workflows: [CI]
@@ -8,9 +9,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Least privilege: build jobs run third-party build scripts (npm, cargo) and
+# get a read-only token; only the jobs that publish get more.
 permissions:
-  contents: write
-  id-token: write # npm provenance
+  contents: read
 
 concurrency:
   group: release
@@ -18,7 +20,15 @@ concurrency:
 
 jobs:
   version:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    # `branches: [main]` above matches the *head branch name* of the CI run,
+    # so a pull request from a fork whose branch is called `main` passes it.
+    # Release only a push to this repository's own main.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
@@ -43,7 +53,7 @@ jobs:
     env:
       VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.version.outputs.sha }}
       - name: Linux dependencies
@@ -55,7 +65,7 @@ jobs:
         run: |
           rustup toolchain install
           if [ "${{ matrix.platform }}" = mac ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -85,7 +95,7 @@ jobs:
           cp target/release/bundle/deb/*.deb out/AgentGC-linux.deb
           tar -czf out/agent-gc-cli-linux-x86_64.tar.gz -C target/release agent-gc
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.platform }}
           path: out/*
@@ -94,11 +104,19 @@ jobs:
   publish:
     needs: [version, build]
     runs-on: ubuntu-latest
+    # Manual gate: the `release` environment requires a reviewer to approve
+    # before anything is published (GitHub release, then npm, crates.io and
+    # Homebrew, which all wait for this job). Builds run before the gate,
+    # so what is approved is already built and checked. A newer green run
+    # replaces one still waiting (concurrency group `release`).
+    environment: release
+    permissions:
+      contents: write # create the GitHub release
     env:
       VERSION: ${{ needs.version.outputs.version }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
           merge-multiple: true
@@ -132,20 +150,23 @@ jobs:
   npm:
     needs: [version, publish]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance
     env:
       VERSION: ${{ needs.version.outputs.version }}
       NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: env.NODE_AUTH_TOKEN != ''
         with:
           ref: ${{ needs.version.outputs.sha }}
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         if: env.NODE_AUTH_TOKEN != ''
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: env.NODE_AUTH_TOKEN != ''
         with:
           path: dist
@@ -167,7 +188,7 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: env.CARGO_REGISTRY_TOKEN != ''
         with:
           ref: ${{ needs.version.outputs.sha }}
@@ -188,11 +209,11 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
       TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         if: env.TAP_TOKEN != ''
         with:
           ref: ${{ needs.version.outputs.sha }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: env.TAP_TOKEN != ''
         with:
           path: dist
