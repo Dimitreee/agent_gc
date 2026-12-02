@@ -19,13 +19,99 @@ pub enum TopAction {
     Quit,
     Focus(usize),
     StartInput(usize),
-    Send { row: usize, text: String },
+    Send {
+        row: usize,
+        text: String,
+    },
     Compact(usize),
     ShowTail(usize, String),
     ToggleService,
     Collapse(usize),
     Expand(usize),
+    /// End this session's process (confirmed with `y`).
+    Kill(usize),
 }
+
+/// Column the session lines are ordered by. Agents keep their tree order
+/// under their session; sessions that ended stay at the bottom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    /// As the snapshot lists them.
+    Tree,
+    Pid,
+    Cpu,
+    Mem,
+    Ctx,
+    Share,
+    Growth,
+    State,
+    Ago,
+    Name,
+}
+
+impl SortKey {
+    /// Order `<` and `>` move through, the same as the columns on screen.
+    pub const ALL: [SortKey; 10] = [
+        SortKey::Pid,
+        SortKey::Cpu,
+        SortKey::Mem,
+        SortKey::Ctx,
+        SortKey::Share,
+        SortKey::Growth,
+        SortKey::State,
+        SortKey::Ago,
+        SortKey::Name,
+        SortKey::Tree,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SortKey::Tree => "tree",
+            SortKey::Pid => "PID",
+            SortKey::Cpu => "%CPU",
+            SortKey::Mem => "MEM",
+            SortKey::Ctx => "CTX",
+            SortKey::Share => "5h",
+            SortKey::Growth => "+10m",
+            SortKey::State => "STATE",
+            SortKey::Ago => "AGO",
+            SortKey::Name => "SESSION",
+        }
+    }
+
+    /// Like top: the biggest first, except for names and pids.
+    fn descending(self) -> bool {
+        !matches!(
+            self,
+            SortKey::Pid | SortKey::Name | SortKey::Tree | SortKey::Ago
+        )
+    }
+}
+
+/// A session's process with everything it started (MCP servers, shells…).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ProcStat {
+    /// Percent of one core; `None` until a second sample.
+    pub cpu: Option<f32>,
+    /// Resident memory, bytes.
+    pub rss: u64,
+    /// The session process's own start time (to end exactly it).
+    pub start_time: u64,
+}
+
+/// Every key of the screen, for `?`.
+pub const HELP: &[&str] = &[
+    "move       ↑ ↓  j k  g G (first, last)",
+    "tree       ← fold · → unfold, show finished agents",
+    "session    enter go to its terminal · s send a message · c /compact",
+    "agent      enter show the end of its transcript",
+    "sort       < > previous/next column · R reverse",
+    "           P %CPU · M memory · T context · N pid",
+    "filter     / type to filter by name, folder or agent · enter keep · esc clear",
+    "end        K end the selected session (asks y/n; SIGTERM, SIGKILL after 5 s)",
+    "show       h service sessions · ? this help",
+    "quit       q (esc clears a filter first)",
+];
 
 pub struct Shown {
     pub row: SessionRow,
@@ -154,6 +240,16 @@ pub struct TopScreen {
     pub limits_loading: bool,
     /// Install labels by install id.
     pub labels: HashMap<String, String>,
+    /// CPU and memory per session pid (its process tree).
+    pub procs: HashMap<u32, ProcStat>,
+    pub sort: SortKey,
+    pub reverse: bool,
+    /// Sessions shown: name, folder or an agent contains it (any case).
+    pub filter: String,
+    /// The filter is being typed.
+    pub filtering: bool,
+    /// Session key waiting for `y` to be ended.
+    confirm_kill: Option<String>,
     pub(super) folded: HashSet<String>,
     open_done: HashSet<String>,
     sel: Option<Sel>,
@@ -176,6 +272,12 @@ impl TopScreen {
             limits: Vec::new(),
             limits_loading: false,
             labels: HashMap::new(),
+            procs: HashMap::new(),
+            sort: SortKey::Tree,
+            reverse: false,
+            filter: String::new(),
+            filtering: false,
+            confirm_kill: None,
             folded: HashSet::new(),
             open_done: HashSet::new(),
             sel: None,
@@ -244,12 +346,99 @@ impl TopScreen {
         find_agent(&self.sessions.get(si)?.row.agents, id)
     }
 
+    /// Sessions in screen order: hidden service ones and those the filter
+    /// leaves out dropped, sorted by `sort`, ended ones last.
+    pub(super) fn order(&self) -> Vec<usize> {
+        let needle = self.filter.to_lowercase();
+        let mut idx: Vec<usize> = (0..self.sessions.len())
+            .filter(|&si| {
+                let s = &self.sessions[si];
+                (self.show_service || !s.row.service)
+                    && (needle.is_empty() || self.matches(&s.row, &needle))
+            })
+            .collect();
+        let key = self.sort;
+        let flip = key.descending() != self.reverse;
+        idx.sort_by(|&a, &b| {
+            let (x, y) = (&self.sessions[a], &self.sessions[b]);
+            x.gone_since
+                .is_some()
+                .cmp(&y.gone_since.is_some())
+                .then_with(|| {
+                    let o = self.compare(key, &x.row, &y.row);
+                    if flip {
+                        o.reverse()
+                    } else {
+                        o
+                    }
+                })
+                .then(a.cmp(&b))
+        });
+        idx
+    }
+
+    fn matches(&self, row: &SessionRow, needle: &str) -> bool {
+        fn agents(list: &[AgentRow], needle: &str) -> bool {
+            list.iter().any(|a| {
+                a.description.to_lowercase().contains(needle)
+                    || a.agent_type.to_lowercase().contains(needle)
+                    || agents(&a.children, needle)
+            })
+        }
+        row.name.to_lowercase().contains(needle)
+            || row
+                .cwd
+                .display()
+                .to_string()
+                .to_lowercase()
+                .contains(needle)
+            || agents(&row.agents, needle)
+    }
+
+    /// Ascending order of two sessions by `key`; unknown values first.
+    fn compare(&self, key: SortKey, x: &SessionRow, y: &SessionRow) -> std::cmp::Ordering {
+        use std::cmp::Ordering::Equal;
+        let stat = |r: &SessionRow| r.pid.and_then(|p| self.procs.get(&p)).copied();
+        let f = |v: Option<f64>| v.unwrap_or(f64::NEG_INFINITY);
+        let num = |a: Option<f64>, b: Option<f64>| f(a).partial_cmp(&f(b)).unwrap_or(Equal);
+        let share = |r: &SessionRow| {
+            r.share_5h.as_ref().map(|s| match s {
+                agent_gc_core::top::limits::Share::Estimated(v)
+                | agent_gc_core::top::limits::Share::Relative(v) => *v,
+            })
+        };
+        match key {
+            SortKey::Tree => Equal,
+            SortKey::Pid => x.pid.cmp(&y.pid),
+            SortKey::Cpu => num(
+                stat(x).and_then(|s| s.cpu).map(f64::from),
+                stat(y).and_then(|s| s.cpu).map(f64::from),
+            ),
+            SortKey::Mem => stat(x).map(|s| s.rss).cmp(&stat(y).map(|s| s.rss)),
+            SortKey::Ctx => x.stats.ctx_tokens.cmp(&y.stats.ctx_tokens),
+            SortKey::Share => num(share(x), share(y)),
+            SortKey::Growth => x.growth_10m.cmp(&y.growth_10m),
+            SortKey::State => {
+                // Stalled first, then busy, then the rest.
+                let rank = |r: &SessionRow| {
+                    (
+                        r.stall.is_some(),
+                        r.status.as_deref() == Some("busy"),
+                        r.status.clone(),
+                    )
+                };
+                rank(x).cmp(&rank(y))
+            }
+            // Most recent activity first (ascending age).
+            SortKey::Ago => y.stats.last_activity.cmp(&x.stats.last_activity),
+            SortKey::Name => x.name.cmp(&y.name),
+        }
+    }
+
     pub(super) fn rows(&self) -> Vec<Row<'_>> {
         let mut out = Vec::new();
-        for (si, s) in self.sessions.iter().enumerate() {
-            if s.row.service && !self.show_service {
-                continue;
-            }
+        for si in self.order() {
+            let s = &self.sessions[si];
             let key = key_of(&s.row);
             out.push(Row {
                 sel: Sel::Session(key.clone()),
@@ -307,6 +496,83 @@ impl TopScreen {
         }
         if self.input.is_some() {
             return self.on_input_key(key);
+        }
+        if self.filtering {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter.clear();
+                    self.filtering = false;
+                }
+                KeyCode::Enter => self.filtering = false,
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                }
+                KeyCode::Char(c) => self.filter.push(c),
+                _ => {}
+            }
+            return TopAction::None;
+        }
+        if let Some(k) = self.confirm_kill.take() {
+            if key.code != KeyCode::Char('y') {
+                self.status = "not ended".into();
+                return TopAction::None;
+            }
+            return match self
+                .sessions
+                .iter()
+                .position(|s| s.gone_since.is_none() && key_of(&s.row) == k)
+            {
+                Some(si) => {
+                    self.status = format!("ending {}…", self.sessions[si].row.name);
+                    TopAction::Kill(si)
+                }
+                None => {
+                    self.status = ENDED.into();
+                    TopAction::None
+                }
+            };
+        }
+        let sort = |s: &mut Self, k: SortKey| {
+            s.sort = k;
+            s.reverse = false;
+            s.status = format!("sorted by {}", k.title());
+            TopAction::None
+        };
+        match key.code {
+            KeyCode::Char('?') => {
+                self.tail = Some(("keys".into(), HELP.iter().map(|l| l.to_string()).collect()));
+                return TopAction::None;
+            }
+            KeyCode::Char('/') => {
+                self.filtering = true;
+                return TopAction::None;
+            }
+            KeyCode::Char('<' | '>') => {
+                let i = SortKey::ALL
+                    .iter()
+                    .position(|k| *k == self.sort)
+                    .unwrap_or(0);
+                let n = SortKey::ALL.len();
+                let next = if key.code == KeyCode::Char('>') {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                };
+                return sort(self, SortKey::ALL[next]);
+            }
+            KeyCode::Char('R') => {
+                self.reverse = !self.reverse;
+                return TopAction::None;
+            }
+            KeyCode::Char('P') => return sort(self, SortKey::Cpu),
+            KeyCode::Char('M') => return sort(self, SortKey::Mem),
+            KeyCode::Char('T') => return sort(self, SortKey::Ctx),
+            KeyCode::Char('N') => return sort(self, SortKey::Pid),
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter.clear();
+                return TopAction::None;
+            }
+            _ => {}
         }
         let rows = self.rows();
         let cur = self.cursor(&rows);
@@ -402,6 +668,24 @@ impl TopScreen {
                 }
             }
             (KeyCode::Enter, Sel::Agent(_, id)) => TopAction::ShowTail(si, id.clone()),
+            (KeyCode::Char('K'), _) if gone => {
+                self.status = ENDED.into();
+                TopAction::None
+            }
+            (KeyCode::Char('K'), _) => {
+                let row = &self.sessions[si].row;
+                self.status = match row.pid {
+                    Some(pid) => {
+                        self.confirm_kill = Some(k);
+                        format!(
+                            "end {} (pid {pid})? y ends it (SIGTERM, then SIGKILL after 5 s), any other key keeps it",
+                            row.name
+                        )
+                    }
+                    None => format!("no process known for {}", row.name),
+                };
+                TopAction::None
+            }
             (KeyCode::Enter | KeyCode::Char('s' | 'c'), _) if gone => {
                 self.status = ENDED.into();
                 TopAction::None
@@ -835,5 +1119,100 @@ mod tests {
         assert_eq!(s.on_key(key(KeyCode::Right)), TopAction::Expand(0));
         assert!(text(&s).contains("▼ blog-18"));
         assert!(text(&s).contains("Running one"));
+    }
+    fn names(s: &TopScreen) -> Vec<String> {
+        s.rows()
+            .iter()
+            .filter(|r| matches!(r.kind, Kind::Session))
+            .map(|r| s.sessions[r.si].row.name.clone())
+            .collect()
+    }
+
+    fn three() -> Vec<SessionRow> {
+        let mut v = two();
+        v.push(session("alpha-03", 5, 400_000, "idle", vec![]));
+        v
+    }
+
+    #[test]
+    fn sorting_like_top() {
+        let mut s = TopScreen::new(three(), t0());
+        assert_eq!(names(&s), ["blog-18", "notes-46", "alpha-03"]);
+        for (pid, cpu, rss) in [(11, 1.0, 300), (12, 50.0, 100), (5, 9.0, 900)] {
+            s.procs.insert(
+                pid,
+                ProcStat {
+                    cpu: Some(cpu),
+                    rss,
+                    start_time: 0,
+                },
+            );
+        }
+        s.on_key(key(KeyCode::Char('P')));
+        assert_eq!(names(&s), ["notes-46", "alpha-03", "blog-18"]);
+        s.on_key(key(KeyCode::Char('M')));
+        assert_eq!(names(&s), ["alpha-03", "blog-18", "notes-46"]);
+        s.on_key(key(KeyCode::Char('T')));
+        assert_eq!(names(&s), ["blog-18", "alpha-03", "notes-46"]);
+        s.on_key(key(KeyCode::Char('R')));
+        assert_eq!(names(&s), ["notes-46", "alpha-03", "blog-18"]);
+        s.on_key(key(KeyCode::Char('N')));
+        assert_eq!(names(&s), ["alpha-03", "blog-18", "notes-46"]);
+        // `>` moves to the next column; past the last comes the tree order.
+        s.sort = SortKey::Name;
+        s.on_key(key(KeyCode::Char('>')));
+        assert_eq!(s.sort, SortKey::Tree);
+        assert_eq!(names(&s), ["blog-18", "notes-46", "alpha-03"]);
+        s.on_key(key(KeyCode::Char('<')));
+        assert_eq!(s.sort, SortKey::Name);
+        assert_eq!(names(&s), ["alpha-03", "blog-18", "notes-46"]);
+    }
+
+    #[test]
+    fn ended_sessions_stay_last_whatever_the_sort() {
+        let mut s = TopScreen::new(three(), t0());
+        s.update(two(), t0() + Duration::seconds(5));
+        s.on_key(key(KeyCode::Char('N')));
+        assert_eq!(names(&s), ["blog-18", "notes-46", "alpha-03"]);
+    }
+
+    #[test]
+    fn filter_by_name_folder_or_agent() {
+        let mut s = TopScreen::new(three(), t0());
+        s.on_key(key(KeyCode::Char('/')));
+        assert!(s.filtering);
+        for c in "NOTES".chars() {
+            assert_eq!(s.on_key(key(KeyCode::Char(c))), TopAction::None);
+        }
+        assert_eq!(names(&s), ["notes-46"]);
+        s.on_key(key(KeyCode::Enter));
+        assert!(!s.filtering);
+        // Keys act again, the filter stays.
+        assert_eq!(s.on_key(key(KeyCode::Char('j'))), TopAction::None);
+        assert_eq!(names(&s), ["notes-46"]);
+        // Agents count: "fix bug" is blog-18's agent.
+        s.filter = "fix bug".into();
+        assert_eq!(names(&s), ["blog-18"]);
+        // Esc clears the filter first, then quits.
+        assert_eq!(s.on_key(key(KeyCode::Esc)), TopAction::None);
+        assert_eq!(names(&s).len(), 3);
+        assert_eq!(s.on_key(key(KeyCode::Esc)), TopAction::Quit);
+    }
+
+    #[test]
+    fn end_session_asks_first() {
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('K'))), TopAction::None);
+        assert!(s.status.contains("end blog-18 (pid 11)?"), "{}", s.status);
+        // Anything but y keeps it, and is not acted on.
+        assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::None);
+        assert_eq!(s.status, "not ended");
+        s.on_key(key(KeyCode::Char('K')));
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), TopAction::Kill(0));
+        // An ended session cannot be ended.
+        let mut s = TopScreen::new(two(), t0());
+        s.update(vec![], t0() + Duration::seconds(5));
+        s.on_key(key(KeyCode::Char('K')));
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), TopAction::None);
     }
 }

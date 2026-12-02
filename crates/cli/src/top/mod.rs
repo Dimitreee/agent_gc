@@ -8,7 +8,7 @@ mod tail;
 pub use render::draw;
 use render::tilde;
 use screen::key_of;
-pub use screen::{TopAction, TopScreen};
+pub use screen::{ProcStat, TopAction, TopScreen};
 use tail::read_tail;
 
 use std::collections::HashSet;
@@ -35,6 +35,51 @@ use agent_gc_core::{AgentKind, Installation};
 
 const AUTOMATION_OFF: &str =
     "iTerm2 automation is off: System Settings → Privacy & Security → Automation";
+
+/// CPU and memory of each session's process with all it started (MCP
+/// servers, shells, builds), like a folded process tree in htop.
+pub fn proc_stats(
+    rows: &[SessionRow],
+    procs: &[ProcInfo],
+) -> std::collections::HashMap<u32, ProcStat> {
+    rows.iter()
+        .filter_map(|r| r.pid)
+        .filter_map(|pid| {
+            let me = procs.iter().find(|p| p.proc.pid == pid)?;
+            let tree: Vec<&ProcInfo> = std::iter::once(me)
+                .chain(agent_gc_core::procs::descendants(procs, pid))
+                .collect();
+            Some((
+                pid,
+                ProcStat {
+                    // Known once every process in the tree has two samples.
+                    cpu: tree.iter().map(|p| p.cpu).sum::<Option<f32>>(),
+                    rss: tree.iter().map(|p| p.proc.rss).sum(),
+                    start_time: me.proc.start_time,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Ends a session's process; the status line text. Only an agent process,
+/// and only the one that was shown (pid and start time).
+fn end_session(pid: u32, start_time: u64) -> String {
+    let alive = SystemProcesses
+        .list()
+        .into_iter()
+        .find(|p| p.pid == pid && p.start_time == start_time);
+    match alive {
+        None => "the session had already ended".into(),
+        Some(p) if !agent_gc_core::procs::is_agent(&p) => {
+            format!("pid {pid} is not an agent session; left alone")
+        }
+        Some(_) => match Engine::system().and_then(|e| e.terminate_session(pid, start_time)) {
+            Ok(()) => format!("ended pid {pid}"),
+            Err(e) => format!("could not end pid {pid}: {e:#}"),
+        },
+    }
+}
 
 /// Status line text after a send finished.
 pub fn outcome_message(name: &str, r: &Result<SendOutcome, SendError>) -> String {
@@ -407,8 +452,17 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
         .map(|i| (i.id.clone(), i.label.clone()))
         .collect();
     screen.home = engine.home.clone();
+    screen.procs = proc_stats(
+        &screen
+            .sessions
+            .iter()
+            .map(|x| x.row.clone())
+            .collect::<Vec<_>>(),
+        &procs,
+    );
     let (tx, rx) = channel();
     let (focus_tx, focus_rx) = channel::<String>();
+    let (kill_tx, kill_rx) = channel::<String>();
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let hook = std::panic::take_hook();
@@ -459,6 +513,22 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                                 &tx,
                                 &engine.home,
                             ),
+                            TopAction::Kill(i) => {
+                                let pid = screen.sessions[i].row.pid;
+                                let start =
+                                    pid.and_then(|p| screen.procs.get(&p)).map(|p| p.start_time);
+                                match (pid, start) {
+                                    (Some(pid), Some(start)) => {
+                                        // SIGTERM, then up to 5 s before SIGKILL: off the UI thread.
+                                        spawn_reporting(
+                                            kill_tx.clone(),
+                                            format!("could not end pid {pid}"),
+                                            move || end_session(pid, start),
+                                        );
+                                    }
+                                    _ => screen.status = "no process known for this session".into(),
+                                }
+                            }
                             TopAction::ShowTail(i, id) => {
                                 let path = screen.agent(i, &id).map(|a| a.transcript.clone());
                                 match path.map(|p| read_tail(&p)) {
@@ -480,6 +550,9 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
             if let Ok(msg) = focus_rx.try_recv() {
                 screen.focus_done(msg);
             }
+            if let Ok(msg) = kill_rx.try_recv() {
+                screen.status = msg;
+            }
             changed |= watcher.as_ref().is_some_and(FsWatcher::changed);
             // A finished limits scan is shown on the next frame.
             let scanned = worker.receive();
@@ -493,6 +566,7 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                     sampled = Instant::now();
                 }
                 let (rows, limits, loading, now) = frame(&mut top, &mut worker, &procs);
+                screen.procs = proc_stats(&rows, &procs);
                 screen.update(rows, now);
                 screen.limits = limits;
                 screen.limits_loading = loading;
@@ -638,7 +712,7 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn text(s: &TopScreen) -> String {
-        text_at(s, 110)
+        text_at(s, 160)
     }
 
     pub(crate) fn many() -> Vec<SessionRow> {
