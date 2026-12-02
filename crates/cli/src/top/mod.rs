@@ -462,7 +462,7 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     );
     let (tx, rx) = channel();
     let (focus_tx, focus_rx) = channel::<String>();
-    let (kill_tx, kill_rx) = channel::<String>();
+    let (kill_tx, kill_rx) = channel::<(String, String)>();
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let hook = std::panic::take_hook();
@@ -514,19 +514,22 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                                 &engine.home,
                             ),
                             TopAction::Kill(i) => {
+                                let key = key_of(&screen.sessions[i].row);
                                 let pid = screen.sessions[i].row.pid;
                                 let start =
                                     pid.and_then(|p| screen.procs.get(&p)).map(|p| p.start_time);
                                 match (pid, start) {
                                     (Some(pid), Some(start)) => {
                                         // SIGTERM, then up to 5 s before SIGKILL: off the UI thread.
+                                        let k = key.clone();
                                         spawn_reporting(
                                             kill_tx.clone(),
-                                            format!("could not end pid {pid}"),
-                                            move || end_session(pid, start),
+                                            (key, format!("could not end pid {pid}")),
+                                            move || (k, end_session(pid, start)),
                                         );
                                     }
-                                    _ => screen.status = "no process known for this session".into(),
+                                    _ => screen
+                                        .end_done(&key, "no process known for this session".into()),
                                 }
                             }
                             TopAction::ShowTail(i, id) => {
@@ -550,8 +553,8 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
             if let Ok(msg) = focus_rx.try_recv() {
                 screen.focus_done(msg);
             }
-            if let Ok(msg) = kill_rx.try_recv() {
-                screen.status = msg;
+            while let Ok((key, msg)) = kill_rx.try_recv() {
+                screen.end_done(&key, msg);
             }
             changed |= watcher.as_ref().is_some_and(FsWatcher::changed);
             // A finished limits scan is shown on the next frame.
@@ -902,7 +905,7 @@ mod tests {
             apply(&mut s, ev);
         }
         assert!(s.sending.is_empty());
-        assert_eq!(s.status, "send failed");
+        assert_eq!(s.last_result(), "send failed");
         assert_eq!(s.on_key(key(KeyCode::Char('q'))), TopAction::Quit);
     }
 
@@ -933,9 +936,10 @@ mod tests {
         assert!(rx.try_recv().is_err(), "no send thread");
         assert!(s.sending.is_empty());
         assert!(
-            s.status.contains("install of this session not found"),
+            s.last_result()
+                .contains("install of this session not found"),
             "{}",
-            s.status
+            s.last_result()
         );
     }
 }

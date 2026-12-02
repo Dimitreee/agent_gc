@@ -3,8 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration as StdDuration, Instant};
 
-use agent_gc_core::chrono::{DateTime, Duration, Utc};
+use agent_gc_core::chrono::{DateTime, Duration, Local, Utc};
 use agent_gc_core::top::limits::AccountLimits;
 use agent_gc_core::top::snapshot::{AgentRow, SessionRow};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -12,6 +13,24 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 const KEEP_GONE: i64 = 60;
 const IN_PROGRESS: &str = "a send to this session is already in progress";
 const ENDED: &str = "session has ended";
+/// Finished commands kept for the bottom of the screen.
+const KEEP_RESULTS: usize = 2;
+
+/// A command running in the background: one line at the bottom until it ends.
+pub struct Job {
+    /// What it does, e.g. `/compact → blog-18`.
+    pub what: String,
+    pub since: Instant,
+}
+
+impl Job {
+    fn new(what: String) -> Job {
+        Job {
+            what,
+            since: Instant::now(),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub enum TopAction {
@@ -219,6 +238,9 @@ pub struct InFlight {
     pub name: String,
     /// The message has been typed and submitted.
     pub submitted: bool,
+    /// `/compact`: after submitting it waits for the compaction to finish.
+    pub compact: bool,
+    pub job: Job,
 }
 
 pub struct TopScreen {
@@ -230,7 +252,11 @@ pub struct TopScreen {
     /// Sends in flight, by session key; other sessions stay controllable.
     pub sending: HashMap<String, InFlight>,
     /// A jump to a session's terminal is running.
-    pub focusing: bool,
+    pub focusing: Option<Job>,
+    /// Sessions being ended (SIGTERM, then SIGKILL), by session key.
+    pub ending: HashMap<String, Job>,
+    /// The last finished commands, oldest first, with when they finished.
+    pub results: Vec<(DateTime<Local>, String)>,
     /// (title, lines) of an open transcript tail.
     pub tail: Option<(String, Vec<String>)>,
     pub show_service: bool,
@@ -266,7 +292,9 @@ impl TopScreen {
             status: String::new(),
             input: None,
             sending: HashMap::new(),
-            focusing: false,
+            focusing: None,
+            ending: HashMap::new(),
+            results: Vec::new(),
             tail: None,
             show_service: false,
             limits: Vec::new(),
@@ -323,8 +351,60 @@ impl TopScreen {
     }
 
     pub fn focus_done(&mut self, msg: String) {
-        self.focusing = false;
-        self.status = msg;
+        let job = self.focusing.take();
+        match (msg.is_empty(), job) {
+            (true, Some(j)) => self.finished(j.what.replace("switching to", "switched to")),
+            (true, None) => {}
+            (false, _) => self.finished(msg),
+        }
+    }
+
+    /// The session's process has been dealt with (`msg` says how).
+    pub fn end_done(&mut self, key: &str, msg: String) {
+        self.ending.remove(key);
+        self.finished(msg);
+    }
+
+    /// A command finished: its result goes under the running ones, and the
+    /// hint it may have left on the status line is dropped.
+    fn finished(&mut self, msg: String) {
+        self.status.clear();
+        self.results.push((Local::now(), msg));
+        let extra = self.results.len().saturating_sub(KEEP_RESULTS);
+        self.results.drain(..extra);
+    }
+
+    /// The latest result, or "" if nothing has finished yet.
+    #[cfg(test)]
+    pub fn last_result(&self) -> &str {
+        self.results.last().map_or("", |(_, m)| m.as_str())
+    }
+
+    /// What is running, oldest first: (what and its phase, running for).
+    pub fn jobs(&self) -> Vec<(String, StdDuration)> {
+        let mut v: Vec<(&Job, String)> = self
+            .sending
+            .values()
+            .map(|f| {
+                let phase = match (f.compact, f.submitted) {
+                    (_, false) => "typing",
+                    (true, true) => "compacting; the draft comes back when it ends",
+                    (false, true) => "submitted; restoring the draft",
+                };
+                (&f.job, format!("{} · {phase}", f.job.what))
+            })
+            .chain(self.focusing.iter().map(|j| (j, j.what.clone())))
+            .chain(self.ending.values().map(|j| {
+                (
+                    j,
+                    format!("{} · SIGTERM, SIGKILL if still there after 5 s", j.what),
+                )
+            }))
+            .collect();
+        v.sort_by_key(|(j, _)| j.since);
+        v.into_iter()
+            .map(|(j, text)| (text, j.since.elapsed()))
+            .collect()
     }
 
     /// Bracketed paste: goes into the input line only, control characters
@@ -339,7 +419,7 @@ impl TopScreen {
 
     pub fn send_done(&mut self, key: &str, msg: String) {
         self.sending.remove(key);
-        self.status = msg;
+        self.finished(msg);
     }
 
     pub fn agent(&self, si: usize, id: &str) -> Option<&AgentRow> {
@@ -523,7 +603,9 @@ impl TopScreen {
                 .position(|s| s.gone_since.is_none() && key_of(&s.row) == k)
             {
                 Some(si) => {
-                    self.status = format!("ending {}…", self.sessions[si].row.name);
+                    self.status.clear();
+                    let name = &self.sessions[si].row.name;
+                    self.ending.insert(k, Job::new(format!("ending {name}")));
                     TopAction::Kill(si)
                 }
                 None => {
@@ -690,10 +772,11 @@ impl TopScreen {
                 self.status = ENDED.into();
                 TopAction::None
             }
-            (KeyCode::Enter, Sel::Session(_)) if self.focusing => TopAction::None,
+            (KeyCode::Enter, Sel::Session(_)) if self.focusing.is_some() => TopAction::None,
             (KeyCode::Enter, Sel::Session(_)) => {
-                self.focusing = true;
-                self.status = "switching…".into();
+                self.status.clear();
+                let name = &self.sessions[si].row.name;
+                self.focusing = Some(Job::new(format!("switching to {name}")));
                 TopAction::Focus(si)
             }
             (KeyCode::Char('s'), _) if self.sending.contains_key(&k) => {
@@ -713,22 +796,29 @@ impl TopScreen {
                 TopAction::None
             }
             (KeyCode::Char('c'), Sel::Session(_)) => {
-                self.start_sending(si);
+                self.start_sending(si, true);
                 TopAction::Compact(si)
             }
             _ => TopAction::None,
         }
     }
 
-    fn start_sending(&mut self, si: usize) {
+    fn start_sending(&mut self, si: usize, compact: bool) {
         let row = &self.sessions[si].row;
         let (key, name) = (key_of(row), row.name.clone());
-        self.status = format!("sending to {name}…");
+        self.status.clear();
+        let what = if compact {
+            format!("/compact → {name}")
+        } else {
+            format!("sending to {name}")
+        };
         self.sending.insert(
             key,
             InFlight {
                 name,
                 submitted: false,
+                compact,
+                job: Job::new(what),
             },
         );
     }
@@ -755,7 +845,7 @@ impl TopScreen {
                     None => self.status = ENDED.into(),
                     Some(_) if self.sending.contains_key(&key) => self.status = IN_PROGRESS.into(),
                     Some(row) => {
-                        self.start_sending(row);
+                        self.start_sending(row, false);
                         return TopAction::Send { row, text: buf };
                     }
                 }
@@ -836,7 +926,11 @@ mod tests {
         );
         assert!(s.input.is_none());
         assert_eq!(s.sending_names(), "blog-18");
-        assert!(text(&s).contains("sending to blog-18…"), "{}", text(&s));
+        assert!(
+            text(&s).contains("sending to blog-18 · typing"),
+            "{}",
+            text(&s)
+        );
     }
 
     #[test]
@@ -873,7 +967,7 @@ mod tests {
         assert!(s.input.is_none());
         s.send_done(&k0(), "sent to blog-18".into());
         assert!(s.sending.is_empty());
-        assert_eq!(s.status, "sent to blog-18");
+        assert_eq!(s.last_result(), "sent to blog-18");
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
     }
@@ -1017,13 +1111,14 @@ mod tests {
     fn second_enter_while_focusing_is_ignored() {
         let mut s = TopScreen::new(two(), t0());
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(0));
-        assert_eq!(s.status, "switching…");
+        assert!(text(&s).contains("switching to blog-18"), "{}", text(&s));
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::None);
         s.on_key(key(KeyCode::Down));
         s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::None);
         s.focus_done("session is in ttys011, folder ~/blog".into());
-        assert_eq!(s.status, "session is in ttys011, folder ~/blog");
+        assert_eq!(s.last_result(), "session is in ttys011, folder ~/blog");
+        assert!(!text(&s).contains("switching to"), "{}", text(&s));
         assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(1));
     }
 
@@ -1209,6 +1304,14 @@ mod tests {
         assert_eq!(s.status, "not ended");
         s.on_key(key(KeyCode::Char('K')));
         assert_eq!(s.on_key(key(KeyCode::Char('y'))), TopAction::Kill(0));
+        assert!(
+            text(&s).contains("ending blog-18 · SIGTERM"),
+            "{}",
+            text(&s)
+        );
+        s.end_done(&k0(), "ended pid 11".into());
+        assert!(s.ending.is_empty());
+        assert_eq!(s.last_result(), "ended pid 11");
         // An ended session cannot be ended.
         let mut s = TopScreen::new(two(), t0());
         s.update(vec![], t0() + Duration::seconds(5));
