@@ -25,8 +25,14 @@ the **startup** part (system, tools, instructions) as its own root.
 - For a folder: the configuration a new session there loads, each source
   with its size and where it comes from, plus what is present but not loaded
   and why.
+- A **combined heap**: all live sessions at once (what the header's
+  `ctx 1.3M` is made of), and **history** over a period (`--days 7`): what
+  systematically fills sessions, including startup cost multiplied by the
+  number of sessions and the same item (file, command, MCP server) showing
+  up across sessions.
 - Both as a command (`agent-gc heap`, text and `--json`) and as a screen in
-  `top` (`H` on the selected session).
+  `top` (`H` on the selected session, `H` on the header for the combined
+  heap).
 
 ## Non-goals (this version)
 
@@ -36,7 +42,9 @@ the **startup** part (system, tools, instructions) as its own root.
 - Exact tokenization. Sizes of single items are estimates.
 - Codex sessions; subagents' own heaps (a subagent's *result* in the parent
   is an item; its own transcript is not analyzed).
-- Anything before the last compaction beyond one "compact summary" item.
+- For a single session (and the live combined heap), anything before the
+  last compaction beyond one "compact summary" item. History mode does
+  itemize it (see below).
 
 ## Anti-goals
 
@@ -130,6 +138,58 @@ fresh at each compaction line, so memory is bounded by items after it.
 Target: 50 MB transcript in < 1 s release build. Transcript chosen by
 session id, like `top` does.
 
+### Combined heap: `heap --all` (live) and `heap --days N` (history)
+
+Both produce a `CombinedHeap`:
+
+```text
+5 sessions · exact 1.3M
+Summary (all sessions)
+  startup               ≈205k  16%   5 × ≈41k  (mcp github ≈21k in each)
+  tool_result:Read      ≈480k  37%   personal-d9 ≈212k, emcd-7b ≈150k …
+  tool_result:Bash      ≈190k  15%
+  subagent_result       ≈140k
+By session
+  personal-d9  542k   emcd-7b  323k   emcd-91  200k …
+Repeats
+  Read ~/EMCD/schema.json   in 3 sessions   ≈36k total
+  mcp github (startup)      in 5 sessions   ≈105k total
+```
+
+- **Groups**: the per-session `Heap` groups summed; each group lists its
+  biggest contributing sessions.
+- **By session**: exact totals, as in `top`.
+- **Repeats**: items keyed by `(kind, label)` (label normalized: `~` for
+  home, Bash commands whitespace-collapsed) present in ≥ 2 sessions, sorted
+  by total tokens. Startup sources count as items, so a server loaded
+  everywhere shows its real total.
+
+**Live (`--all`)**: the sessions `top` lists (same discovery,
+`read_sessions`), each analyzed as in single-session mode (from its last
+compaction). Exact totals are summed; startup is counted once per session.
+
+**History (`--days N`, default 7, also `--since <date>`)**: every
+main-thread transcript of every Claude Code install with activity in the
+period, live or closed. Here the question is "what keeps entering
+context", so each transcript is itemized **whole**, compactions included:
+an item counts once per session at its size when added, and compactions
+are listed per session. Per session it also keeps the **peak** exact
+context and how many compactions it took. Extra views:
+
+- **By folder**: sessions grouped by cwd (project), peak and sum.
+- **By day**: tokens added per day per kind (text sparkline in the CLI).
+- **Repeats** as above, across the period: the file read in 12 sessions.
+
+**Cache.** History reads can be GBs. Each analyzed transcript stores a
+compact summary (group totals, peak, compactions, cwd, day buckets, and
+its item `(kind, label) → tokens` map capped to the 500 biggest) in
+`<data dir>/heap-cache/<fnv64 of path>.json`, 0600, keyed by path + length
++ mtime. An unchanged transcript is never re-read; a grown one is
+re-analyzed whole (my call: simpler than resuming, and transcripts that
+grow are the live ones, which are few). Entries for deleted transcripts
+older than 30 days are pruned on each history run. The progress line
+shows `analyzing transcripts 37/412`.
+
 ### Config view: `heap --config [<path>]`
 
 For the folder (default: current directory), per Claude Code install:
@@ -162,6 +222,8 @@ ones (behind a new function so existing callers are unchanged).
 
 ```text
 agent-gc heap [<session>] [--since <dur>] [--items N] [--json]
+agent-gc heap --all [--items N] [--json]
+agent-gc heap --days N | --from <date> [--folder <path>] [--items N] [--json]
 agent-gc heap --config [<path>] [--json]
 ```
 
@@ -180,6 +242,9 @@ agent-gc heap --config [<path>] [--json]
 
 ### `top`: `H` heap screen
 
+- `H` on the header line (selection above the first session, reached with
+  `Home`/`↑`) opens the **combined** heap: tabs Live / History (7 days;
+  `+`/`-` change the period) / Config (current folder).
 - `H` on a session (or a subagent row: its session) opens an overlay like
   the transcript tail: analysis on a worker thread, `analyzing…` meanwhile
   (a running command line, as in PR #30).
@@ -202,8 +267,12 @@ agent-gc heap --config [<path>] [--json]
 - CLI: arg checks, text output snapshot at width 100, `--json` shape.
 - `top`: render tests for the three tabs on `TestBackend`, and that `H` does
   not block the UI thread (worker + channel, as focus/kill do).
+- Combined: summing, repeats keying and normalization, startup counted per
+  session; history itemizes across compactions, peak and per-day buckets.
+- Cache: hit on unchanged length+mtime, re-analysis on growth, pruning,
+  0600 file mode, a corrupt cache file is ignored and rewritten.
 - Performance check on a generated 50 MB transcript (ignored test, run by
-  hand).
+  hand); history over 400 cached transcripts in < 1 s.
 
 ## Left to the builder
 
@@ -220,4 +289,8 @@ agent-gc heap --config [<path>] [--json]
 3. The config view never starts MCP servers; unprobed ones show `?`.
 4. Default session for `heap` without arguments: the most recently active
    one in the current directory.
-5. Nothing before the last compaction is itemized.
+5. Single-session and live views itemize only after the last compaction;
+   history itemizes whole transcripts.
+6. History default is 7 days; cache keeps the 500 biggest items per
+   transcript and re-analyzes a grown transcript whole.
+7. The combined heap in `top` opens with `H` on the header line.
