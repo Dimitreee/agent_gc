@@ -1,6 +1,8 @@
-//! Drawing the `top` screen: header, columns, tree rows, status and help.
+//! Drawing the `top` screen like htop: a summary header, narrow number
+//! columns on the left, the session / agent tree filling the rest of the
+//! width, status and keys at the bottom.
 
-use super::screen::{key_of, running, Kind, Shown, TopScreen};
+use super::screen::{key_of, running, Kind, ProcStat, Shown, SortKey, TopScreen};
 use std::path::Path;
 
 use agent_gc_core::chrono::{DateTime, Local, Utc};
@@ -15,12 +17,8 @@ use ratatui::Frame;
 
 /// Narrowest the SESSION / AGENT column gets before columns are dropped.
 const MIN_NAME: usize = 24;
-/// Widest the SESSION / AGENT column gets, so stats stay near the names.
-const MAX_NAME: usize = 60;
 /// Context tokens per bar cell; the bar has 8 cells.
 const PER_CELL: u64 = 64_000;
-/// Narrowest the WAITING ON column gets before it moves to the status line.
-const MIN_WAIT: usize = 24;
 
 fn fit(s: &str, w: usize) -> String {
     let mut out: String = s.chars().take(w).collect();
@@ -65,117 +63,191 @@ fn ago(t: Option<DateTime<Utc>>, now: DateTime<Utc>) -> String {
     }
 }
 
-/// Which optional columns fit, and the widths left for SESSION / AGENT and
-/// WAITING ON.
+/// A number column: what it shows, its title, its width (without the space
+/// after it), and the sort key it stands for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Col {
+    Pid,
+    Cpu,
+    Mem,
+    Ctx,
+    Share,
+    Growth,
+    State,
+    Cmp,
+    Model,
+    Ago,
+}
+
+impl Col {
+    const ALL: [Col; 10] = [
+        Col::Pid,
+        Col::Cpu,
+        Col::Mem,
+        Col::Ctx,
+        Col::Share,
+        Col::Growth,
+        Col::State,
+        Col::Cmp,
+        Col::Model,
+        Col::Ago,
+    ];
+    /// Dropped first to last when the terminal is narrow.
+    const DROP: [Col; 7] = [
+        Col::Model,
+        Col::Cmp,
+        Col::Growth,
+        Col::Mem,
+        Col::Cpu,
+        Col::Pid,
+        Col::Share,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Col::Pid => "PID",
+            Col::Cpu => "%CPU",
+            Col::Mem => "MEM",
+            Col::Ctx => "CTX",
+            Col::Share => "5h",
+            Col::Growth => "+10m",
+            Col::State => "STATE",
+            Col::Cmp => "CMP",
+            Col::Model => "MODEL",
+            Col::Ago => "AGO",
+        }
+    }
+
+    fn width(self) -> usize {
+        match self {
+            Col::Pid => 6,
+            Col::Cpu => 5,
+            Col::Mem => 5,
+            Col::Ctx => 14, // "713k ████████"
+            Col::Share => 5,
+            Col::Growth => 6,
+            Col::State => 7,
+            Col::Cmp => 3,
+            Col::Model => 9,
+            Col::Ago => 4,
+        }
+    }
+
+    /// Text columns are left-aligned, numbers right-aligned.
+    fn left(self) -> bool {
+        matches!(self, Col::State | Col::Model)
+    }
+
+    fn sort(self) -> Option<SortKey> {
+        Some(match self {
+            Col::Pid => SortKey::Pid,
+            Col::Cpu => SortKey::Cpu,
+            Col::Mem => SortKey::Mem,
+            Col::Ctx => SortKey::Ctx,
+            Col::Share => SortKey::Share,
+            Col::Growth => SortKey::Growth,
+            Col::State => SortKey::State,
+            Col::Ago => SortKey::Ago,
+            Col::Cmp | Col::Model => return None,
+        })
+    }
+}
+
+/// The number columns that fit with at least `MIN_NAME` left for the tree,
+/// and the width the tree gets (all the rest).
 struct Cols {
-    growth: bool,
-    cmp: bool,
-    model: bool,
-    /// WAITING ON is shown (some visible session is stalled and it fits).
-    wait: bool,
+    on: Vec<Col>,
     name: usize,
-    wait_w: usize,
 }
 
 impl Cols {
-    // Widths with their leading space: CTX 15, 5h 6, +10m 7, STATE 8, CMP 4,
-    // MODEL 10, AGO 5, WAITING ON 1 + the rest.
-    // With a stalled session WAITING ON replaces MODEL, then CMP; below that
-    // it is dropped (the status line shows the selected row's diagnosis).
-    fn of(width: usize, want_name: usize, stalled: bool) -> Cols {
-        // (model, cmp, growth, wait)
-        let steps: &[(bool, bool, bool, bool)] = if stalled {
-            &[
-                (true, true, true, true),
-                (false, true, true, true),
-                (false, false, true, true),
-                (false, false, true, false),
-                (false, false, false, false),
-            ]
-        } else {
-            &[
-                (true, true, true, false),
-                (false, true, true, false),
-                (false, false, true, false),
-                (false, false, false, false),
-            ]
-        };
-        let mut c = Cols {
-            growth: true,
-            cmp: true,
-            model: true,
-            wait: false,
-            name: 0,
-            wait_w: 0,
-        };
-        for (i, &(model, cmp, growth, wait)) in steps.iter().enumerate() {
-            c = Cols {
-                growth,
-                cmp,
-                model,
-                wait,
-                name: 0,
-                wait_w: 0,
-            };
-            let fixed = 15
-                + 6
-                + 8
-                + 5
-                + [growth, cmp, model]
-                    .iter()
-                    .zip([7, 4, 10])
-                    .map(|(on, w)| if *on { w } else { 0 })
-                    .sum::<usize>();
-            let room = width.saturating_sub(fixed);
-            let waiting = if wait { 1 + MIN_WAIT } else { 0 };
-            c.name = want_name
-                .clamp(MIN_NAME, MAX_NAME)
-                .min(room.saturating_sub(waiting));
-            if wait {
-                c.wait_w = room.saturating_sub(c.name + 1);
-            }
-            if room >= MIN_NAME + waiting || i + 1 == steps.len() {
+    fn of(width: usize) -> Cols {
+        let mut on: Vec<Col> = Col::ALL.to_vec();
+        let used = |on: &[Col]| on.iter().map(|c| c.width() + 1).sum::<usize>();
+        for drop in Col::DROP {
+            if width.saturating_sub(used(&on)) >= MIN_NAME {
                 break;
             }
+            on.retain(|c| *c != drop);
         }
-        c
+        let name = width.saturating_sub(used(&on));
+        Cols { on, name }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn line<'a>(
-        &self,
-        name: String,
-        ctx: String,
-        bar: String,
-        ctx_style: Style,
-        share: String,
-        growth: String,
-        state: String,
-        cmp: String,
-        model: String,
-        ago: String,
-        waiting: String,
-    ) -> Vec<Span<'a>> {
-        let mut v = vec![
-            Span::raw(fit(&name, self.name)),
-            Span::styled(format!(" {ctx:>5} {bar}"), ctx_style),
-            Span::raw(format!(" {share:>5}")),
-        ];
-        if self.growth {
-            v.push(Span::raw(format!(" {growth:>6}")));
+    fn cell(c: Col, text: &str) -> String {
+        let w = c.width();
+        let t: String = text.chars().take(w).collect();
+        if c.left() {
+            format!("{t:<w$} ")
+        } else {
+            format!("{t:>w$} ")
         }
-        v.push(Span::raw(format!(" {}", fit(&state, 7))));
-        if self.cmp {
-            v.push(Span::raw(format!(" {cmp:>3}")));
+    }
+}
+
+/// Values of one line, by column (missing ones are blank).
+#[derive(Default)]
+struct Cells {
+    pid: String,
+    cpu: String,
+    mem: String,
+    ctx: String,
+    bar: String,
+    ctx_style: Style,
+    share: String,
+    growth: String,
+    state: String,
+    cmp: String,
+    model: String,
+    ago: String,
+}
+
+impl Cells {
+    fn spans<'a>(&self, c: &Cols, name: Vec<Span<'a>>) -> Vec<Span<'a>> {
+        let mut v = Vec::new();
+        for &col in &c.on {
+            let text = match col {
+                Col::Pid => &self.pid,
+                Col::Cpu => &self.cpu,
+                Col::Mem => &self.mem,
+                Col::Ctx => {
+                    v.push(Span::styled(
+                        format!("{:>5} {} ", self.ctx, fit(&self.bar, 8)),
+                        self.ctx_style,
+                    ));
+                    continue;
+                }
+                Col::Share => &self.share,
+                Col::Growth => &self.growth,
+                Col::State => &self.state,
+                Col::Cmp => &self.cmp,
+                Col::Model => &self.model,
+                Col::Ago => &self.ago,
+            };
+            v.push(Span::raw(Cols::cell(col, text)));
         }
-        if self.model {
-            v.push(Span::raw(format!(" {}", fit(&model, 9))));
-        }
-        v.push(Span::raw(format!(" {ago:>4}")));
-        if self.wait && !waiting.is_empty() {
-            v.push(Span::raw(format!(" {}", fit(&waiting, self.wait_w))));
-        }
+        v.extend(name);
         v
+    }
+}
+
+/// `434M`, `1.2G`, `980K`: memory as top prints it.
+fn mem(b: u64) -> String {
+    const K: f64 = 1024.0;
+    let b = b as f64;
+    if b >= K * K * K {
+        format!("{:.1}G", b / (K * K * K))
+    } else if b >= K * K {
+        format!("{:.0}M", b / (K * K))
+    } else {
+        format!("{:.0}K", b / K)
+    }
+}
+
+fn proc_cells(p: Option<&ProcStat>) -> (String, String) {
+    match p {
+        Some(p) => (p.cpu.map_or("…".into(), |c| format!("{c:.1}")), mem(p.rss)),
+        None => (String::new(), String::new()),
     }
 }
 
@@ -288,6 +360,56 @@ fn stat_cells(
     )
 }
 
+/// `12:04:31 · 7 sessions: 1 busy, 5 idle, 1 stalled · 3 agents running ·
+/// ctx 2.4M · cpu 33% · mem 2.1G`, the way top opens with its summary.
+fn summary(s: &TopScreen) -> String {
+    let live: Vec<&Shown> = s
+        .sessions
+        .iter()
+        .filter(|x| x.gone_since.is_none() && (s.show_service || !x.row.service))
+        .collect();
+    let count = |f: &dyn Fn(&SessionRow) -> bool| live.iter().filter(|x| f(&x.row)).count();
+    let busy = count(&|r| r.status.as_deref() == Some("busy"));
+    let idle = count(&|r| r.status.as_deref() == Some("idle"));
+    let stalled = count(&|r| r.stall.is_some());
+    let agents: usize = live.iter().map(|x| running(&x.row.agents)).sum();
+    let ctx: u64 = live
+        .iter()
+        .filter_map(|x| x.row.stats.ctx_tokens)
+        .map(u64::from)
+        .sum();
+    let stats: Vec<&ProcStat> = live
+        .iter()
+        .filter_map(|x| x.row.pid.and_then(|p| s.procs.get(&p)))
+        .collect();
+    let cpu: f32 = stats.iter().filter_map(|p| p.cpu).sum();
+    let rss: u64 = stats.iter().map(|p| p.rss).sum();
+    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+    let mut parts = vec![
+        s.now.with_timezone(&Local).format("%H:%M:%S").to_string(),
+        format!(
+            "{}: {busy} busy, {idle} idle, {stalled} stalled",
+            plural(live.len(), "session")
+        ),
+        format!("{} running", plural(agents, "agent")),
+        format!("ctx {}", tokens_big(ctx)),
+    ];
+    if !stats.is_empty() {
+        parts.push(format!("cpu {cpu:.0}%"));
+        parts.push(format!("mem {}", mem(rss)));
+    }
+    format!("agent-gc top · {}", parts.join(" · "))
+}
+
+/// `2.4M`, `713k`, `950`: a token count for the summary.
+fn tokens_big(n: u64) -> String {
+    match n {
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 1_000 => format!("{}k", (n + 500) / 1000),
+        n => n.to_string(),
+    }
+}
+
 pub fn draw(f: &mut Frame, s: &TopScreen) {
     let head_lines = 1 + s.limits.len() as u16;
     let [head, cols_area, list, foot] = Layout::vertical([
@@ -299,24 +421,24 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
     .areas(f.area());
     let dim = Style::new().add_modifier(Modifier::DIM);
     let bold = Style::new().add_modifier(Modifier::BOLD);
-    let live: Vec<&Shown> = s
-        .sessions
-        .iter()
-        .filter(|x| x.gone_since.is_none() && (s.show_service || !x.row.service))
-        .collect();
-    let agents: usize = live.iter().map(|x| running(&x.row.agents)).sum();
     let hidden = s.sessions.iter().filter(|x| x.row.service).count();
-    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
-    let title = format!(
-        "agent-gc top · {} · {} running",
-        plural(live.len(), "session"),
-        plural(agents, "agent")
-    );
-    let keys = if s.show_service || hidden == 0 {
-        "h service  q quit".to_string()
-    } else {
-        format!("h service ({hidden})  q quit")
-    };
+    let title = summary(s);
+    let mut right = Vec::new();
+    if s.sort != SortKey::Tree {
+        right.push(format!(
+            "sort {}{}",
+            s.sort.title(),
+            if s.reverse { "▲" } else { "▼" }
+        ));
+    }
+    if !s.filter.is_empty() && !s.filtering {
+        right.push(format!("filter \"{}\"", s.filter));
+    }
+    if !s.show_service && hidden > 0 {
+        right.push(format!("h service ({hidden})"));
+    }
+    right.push("? help  q quit".into());
+    let keys = right.join(" · ");
     let gap = usize::from(head.width).saturating_sub(title.chars().count() + keys.chars().count());
     let mut header = vec![Span::styled(title, bold)];
     if gap >= 2 {
@@ -326,18 +448,18 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
     head_text.extend(s.limits.iter().map(|a| Line::raw(limits_line(s, a))));
     f.render_widget(Paragraph::new(head_text), head);
 
-    // The selected session's diagnosis when WAITING ON does not fit.
+    // The selected session's diagnosis when its line cut it short.
     let mut diagnosis = None;
     if let Some((title, lines)) = &s.tail {
-        let mut text = vec![Line::styled(format!("tail of {title} · esc closes"), bold)];
+        let mut text = vec![Line::styled(format!("{title} · esc closes"), bold)];
         text.extend(lines.iter().map(|l| Line::raw(l.clone())));
         f.render_widget(Paragraph::new(text), cols_area.union(list));
     } else {
         diagnosis = draw_tree(f, s, cols_area, list);
     }
 
-    let status = match &s.input {
-        Some(i) => Line::from(vec![
+    let status = if let Some(i) = &s.input {
+        Line::from(vec![
             Span::styled(
                 format!(
                     "to {}: ",
@@ -349,17 +471,25 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
                 dim,
             ),
             Span::raw(format!("{}▏", i.buf)),
-        ]),
-        None => match diagnosis {
+        ])
+    } else if s.filtering {
+        Line::from(vec![
+            Span::styled("filter: ", dim),
+            Span::raw(format!("{}▏", s.filter)),
+        ])
+    } else {
+        match diagnosis {
             Some(d) if s.status.is_empty() => Line::raw(d),
             Some(d) => Line::raw(format!("{} · {d}", s.status)),
             None => Line::raw(s.status.clone()),
-        },
+        }
     };
     let help = if s.input.is_some() {
         "enter send · esc cancel"
+    } else if s.filtering {
+        "type to filter by name, folder or agent · enter keep · esc clear"
     } else {
-        "enter go to · s send · c /compact · ←/→ fold/unfold · ↑↓ move"
+        "enter go to · s send · c /compact · K end · / filter · < > sort · ←/→ fold · ? help"
     };
     f.render_widget(
         Paragraph::new(vec![
@@ -393,7 +523,7 @@ fn done_name(n: usize) -> String {
 }
 
 /// Draws the column titles and the tree. Returns the selected session's
-/// diagnosis when it is stalled and WAITING ON did not fit.
+/// diagnosis when it is stalled and its line was too narrow to show it.
 fn draw_tree(
     f: &mut Frame,
     s: &TopScreen,
@@ -402,52 +532,40 @@ fn draw_tree(
 ) -> Option<String> {
     let dim = Style::new().add_modifier(Modifier::DIM);
     let rows = s.rows();
-    let want_name = rows
-        .iter()
-        .map(|r| match &r.kind {
-            Kind::Session => {
-                let shown = &s.sessions[r.si];
-                let arrow = if s.folded.contains(&key_of(&shown.row)) {
-                    "▶"
+    let c = Cols::of(usize::from(list.width));
+    // Column titles; the sorted one stands out.
+    let mut titles: Vec<Span> =
+        c.on.iter()
+            .map(|&col| {
+                let text = if col == Col::Ctx {
+                    format!("{:>5} {:8} ", "CTX", "")
                 } else {
-                    "▼"
+                    Cols::cell(col, col.title())
                 };
-                session_name(s, shown, arrow).chars().count()
-            }
-            Kind::Agent(a, prefix) => agent_name(a, prefix).chars().count(),
-            Kind::Done(n) => done_name(*n).chars().count(),
-        })
-        .chain([HEADER.chars().count()])
-        .max()
-        .unwrap_or(0);
-    let stalled_row = |si: usize| {
-        let shown = &s.sessions[si];
-        shown.gone_since.is_none() && shown.row.stall.is_some()
+                if col.sort() == Some(s.sort) {
+                    Span::styled(
+                        text,
+                        Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED),
+                    )
+                } else {
+                    Span::styled(text, dim)
+                }
+            })
+            .collect();
+    let name_title = if s.sort == SortKey::Name {
+        Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        dim
     };
-    let stalled = rows
-        .iter()
-        .any(|r| matches!(r.kind, Kind::Session) && stalled_row(r.si));
-    let c = Cols::of(usize::from(list.width), want_name, stalled);
-    f.render_widget(
-        Paragraph::new(Line::from(c.line(
-            HEADER.into(),
-            "CTX".into(),
-            fit("", 8),
-            Style::new(),
-            "5h".into(),
-            "+10m".into(),
-            "STATE".into(),
-            "CMP".into(),
-            "MODEL".into(),
-            "AGO".into(),
-            "WAITING ON".into(),
-        )))
-        .style(dim),
-        cols_area,
-    );
+    titles.push(Span::styled(fit(HEADER, c.name), name_title));
+    f.render_widget(Paragraph::new(Line::from(titles)), cols_area);
+
+    let stalled_warn = Style::new().fg(Color::Yellow);
+    let mut cut = std::collections::HashSet::new();
     let items: Vec<ListItem> = rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
             let shown = &s.sessions[r.si];
             let line = match &r.kind {
                 Kind::Session => {
@@ -464,45 +582,56 @@ fn draw_tree(
                         row.status.clone().unwrap_or_else(|| "?".into())
                     };
                     let (ctx, bar, cmp, model, ago) = stat_cells(&row.stats, s.now);
-                    let growth = row.growth_10m.map_or("—".into(), signed);
+                    let (cpu, mem) = proc_cells(row.pid.and_then(|p| s.procs.get(&p)));
+                    let cells = Cells {
+                        pid: row.pid.map_or(String::new(), |p| p.to_string()),
+                        cpu,
+                        mem,
+                        ctx,
+                        bar,
+                        ctx_style: load_style(row.load),
+                        share: share_text(row.share_5h.as_ref()),
+                        growth: row.growth_10m.map_or("—".into(), signed),
+                        state,
+                        cmp,
+                        model,
+                        ago,
+                    };
                     let waiting = if shown.gone_since.is_some() {
                         String::new()
                     } else {
                         waiting_text(row)
                     };
-                    Line::from(c.line(
-                        name,
-                        ctx,
-                        bar,
-                        load_style(row.load),
-                        share_text(row.share_5h.as_ref()),
-                        growth,
-                        state,
-                        cmp,
-                        model,
-                        ago,
-                        waiting,
-                    ))
+                    let mut name_spans = vec![Span::raw(name.clone())];
+                    let used = name.chars().count();
+                    if !waiting.is_empty() {
+                        let tail = format!("  · {waiting}");
+                        if used + tail.chars().count() > c.name {
+                            cut.insert(i);
+                        }
+                        name_spans.push(Span::styled(tail, stalled_warn));
+                    }
+                    Line::from(cells.spans(&c, name_spans))
                 }
                 Kind::Agent(a, prefix) => {
-                    let name = agent_name(a, prefix);
                     let state = if a.finished { "done" } else { "running" };
                     let (ctx, bar, cmp, model, ago) = stat_cells(&a.stats, s.now);
-                    Line::from(c.line(
-                        name,
+                    let cells = Cells {
                         ctx,
                         bar,
-                        load_style(a.load),
-                        String::new(),
-                        "—".into(),
-                        state.into(),
+                        ctx_style: load_style(a.load),
+                        growth: "—".into(),
+                        state: state.into(),
                         cmp,
                         model,
                         ago,
-                        String::new(),
-                    ))
+                        ..Cells::default()
+                    };
+                    Line::from(cells.spans(&c, vec![Span::raw(agent_name(a, prefix))]))
                 }
-                Kind::Done(n) => Line::styled(done_name(*n), dim),
+                Kind::Done(n) => {
+                    Line::from(Cells::default().spans(&c, vec![Span::styled(done_name(*n), dim)]))
+                }
             };
             if shown.gone_since.is_some() {
                 ListItem::new(line).style(Style::new().fg(Color::DarkGray))
@@ -518,8 +647,9 @@ fn draw_tree(
         list,
         &mut state,
     );
-    let r = rows.get(cur?)?;
-    (!c.wait && matches!(r.kind, Kind::Session) && stalled_row(r.si)).then(|| {
+    let i = cur?;
+    let r = rows.get(i)?;
+    (cut.contains(&i) && matches!(r.kind, Kind::Session)).then(|| {
         let row = &s.sessions[r.si].row;
         format!("{}: {}", row.name, waiting_text(row))
     })
@@ -583,27 +713,6 @@ mod tests {
         let line = t.lines().find(|l| l.contains(line_has)).unwrap();
         let byte = line.find(val).unwrap_or_else(|| panic!("{val} in {line}"));
         line[..byte].chars().count()
-    }
-
-    #[test]
-    fn stats_sit_next_to_names_on_wide_terminal() {
-        let s = TopScreen::new(two(), t0());
-        let t = text_at(&s, 200);
-        assert!(col_of(&t, "blog-18", "712k") < 90, "{t}");
-    }
-
-    #[test]
-    fn long_names_capped_at_60() {
-        let desc = "x".repeat(120);
-        let rows = vec![session(
-            "blog-18",
-            11,
-            712_000,
-            "idle",
-            vec![agent("ac9ed17e", &desc, false)],
-        )];
-        let t = text_at(&TopScreen::new(rows, t0()), 200);
-        assert!(col_of(&t, "ac9ed17e", "130k") <= 61 + 1, "{t}");
     }
 
     #[test]
@@ -773,18 +882,104 @@ mod tests {
     }
 
     #[test]
-    fn waiting_on_shown_for_stalled_row_only() {
+    fn tree_fills_the_width_after_the_numbers() {
+        let desc = "x".repeat(120);
+        let rows = vec![session(
+            "blog-18",
+            11,
+            712_000,
+            "idle",
+            vec![agent("ac9ed17e", &desc, false)],
+        )];
+        let t = text_at(&TopScreen::new(rows, t0()), 260);
+        // Numbers first, the tree after them, like htop.
+        assert!(
+            col_of(&t, "blog-18", "712k") < col_of(&t, "blog-18", "blog-18"),
+            "{t}"
+        );
+        assert!(
+            col_of(&t, "SESSION", "PID") < col_of(&t, "SESSION", "SESSION"),
+            "{t}"
+        );
+        // A long description uses the whole width instead of a fixed cap.
+        let line = t.lines().find(|l| l.contains("ac9ed17e")).unwrap();
+        assert!(line.contains(&desc), "{line}");
+    }
+
+    #[test]
+    fn pid_cpu_and_memory_of_the_session_tree() {
+        let mut s = TopScreen::new(two(), t0());
+        s.procs.insert(
+            11,
+            crate::top::ProcStat {
+                cpu: Some(12.5),
+                rss: 434 * 1024 * 1024,
+                start_time: 1,
+            },
+        );
+        let t = text(&s);
+        let line = t.lines().find(|l| l.contains("blog-18")).unwrap();
+        for want in ["11", "12.5", "434M"] {
+            assert!(line.contains(want), "missing {want:?} in {line}");
+        }
+        // Not sampled twice yet: a placeholder, not 0.
+        s.procs.get_mut(&11).unwrap().cpu = None;
+        let t = text(&s);
+        assert!(t
+            .lines()
+            .find(|l| l.contains("blog-18"))
+            .unwrap()
+            .contains('…'));
+        // A subagent runs inside its session's process: no numbers of its own.
+        let agent = t.lines().find(|l| l.contains("ac9ed17e")).unwrap();
+        assert!(!agent.contains("434M"), "{agent}");
+    }
+
+    #[test]
+    fn header_summarises_like_top() {
         let mut rows = two();
         rows[1].stall = Some(Stall::NoLocalActivity { secs: 360 });
-        let t = text_at(&TopScreen::new(rows.clone(), t0()), 160);
-        let cols = t.lines().find(|l| l.contains("SESSION / AGENT")).unwrap();
-        assert!(cols.contains("WAITING ON"), "{cols}");
-        assert!(cols.contains("MODEL"), "{cols}");
+        let mut s = TopScreen::new(rows, t0());
+        s.procs.insert(
+            11,
+            crate::top::ProcStat {
+                cpu: Some(20.0),
+                rss: 1024 * 1024 * 1024,
+                start_time: 1,
+            },
+        );
+        s.procs.insert(
+            12,
+            crate::top::ProcStat {
+                cpu: Some(13.0),
+                rss: 1024 * 1024 * 1024,
+                start_time: 2,
+            },
+        );
+        let head = text(&s).lines().next().unwrap().to_string();
+        for want in [
+            "2 sessions: 1 busy, 1 idle, 1 stalled",
+            "1 agent running",
+            "ctx 892k",
+            "cpu 33%",
+            "mem 2.0G",
+            "? help",
+        ] {
+            assert!(head.contains(want), "missing {want:?} in {head}");
+        }
+    }
+
+    #[test]
+    fn waiting_on_follows_the_stalled_session_name() {
+        let mut rows = two();
+        rows[1].stall = Some(Stall::NoLocalActivity { secs: 360 });
+        let t = text_at(&TopScreen::new(rows.clone(), t0()), 200);
         let line = t.lines().find(|l| l.contains("notes-46")).unwrap();
         assert!(
-            line.contains("waiting on model/API, no local activity (6m)"),
+            line.contains("· waiting on model/API, no local activity (6m)"),
             "{line}"
         );
+        assert!(col_of(&t, "notes-46", "waiting") > col_of(&t, "notes-46", "notes-46"));
         let other = t.lines().find(|l| l.contains("blog-18")).unwrap();
         assert!(!other.contains("waiting"), "{other}");
         // Newlines in a tool summary never break the line.
@@ -794,37 +989,53 @@ mod tests {
             secs: 480,
             child: None,
         });
-        let t = text_at(&TopScreen::new(rows, t0()), 160);
+        let t = text_at(&TopScreen::new(rows, t0()), 200);
         let line = t.lines().find(|l| l.contains("notes-46")).unwrap();
         assert!(line.contains("Bash: cargo test --all (8m)"), "{line}");
-        // Without a stalled row there is no column.
-        let t = text_at(&TopScreen::new(two(), t0()), 160);
-        assert!(!t.contains("WAITING ON"), "{t}");
     }
 
     #[test]
-    fn narrow_terminal_moves_diagnosis_to_status_line() {
+    fn cut_diagnosis_of_the_selected_row_goes_to_the_status_line() {
         let mut rows = two();
         rows[1].stall = Some(Stall::NoLocalActivity { secs: 360 });
         let mut s = TopScreen::new(rows, t0());
-        // Medium: WAITING ON takes MODEL's place.
-        let t = text_at(&s, 100);
-        assert!(t.contains("WAITING ON"), "{t}");
-        assert!(!t.contains("MODEL"), "{t}");
-        // Narrow: no column; the selected stalled row's diagnosis is in the
-        // status line.
-        let t = text_at(&s, 70);
-        assert!(!t.contains("WAITING ON"), "{t}");
-        assert!(!t.contains("model/API"), "{t}");
         s.on_key(key(KeyCode::End));
-        let t = text_at(&s, 70);
+        // Narrow: the line cannot hold it, the status line does.
+        let t = text_at(&s, 100);
         let status = t.lines().rev().nth(1).unwrap();
         assert!(
             status.starts_with("notes-46: waiting on model/API, no local activity"),
             "{t}"
         );
-        // Wide enough again: not repeated in the status line.
-        let t = text_at(&s, 160);
+        // Wide: shown once, on its line.
+        let t = text_at(&s, 220);
         assert_eq!(t.matches("model/API").count(), 1, "{t}");
+    }
+
+    #[test]
+    fn sorted_column_is_named_in_the_header() {
+        let mut s = TopScreen::new(two(), t0());
+        assert!(!text(&s).lines().next().unwrap().contains("sort"));
+        s.on_key(key(KeyCode::Char('T')));
+        assert!(text(&s).lines().next().unwrap().contains("sort CTX▼"));
+        s.on_key(key(KeyCode::Char('R')));
+        assert!(text(&s).lines().next().unwrap().contains("sort CTX▲"));
+    }
+
+    #[test]
+    fn help_screen_lists_keys_and_closes() {
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('?')));
+        let t = text(&s);
+        for want in [
+            "keys · esc closes",
+            "K end the selected session",
+            "/ type to filter",
+            "P %CPU",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        s.on_key(key(KeyCode::Esc));
+        assert!(text(&s).contains("blog-18"));
     }
 }

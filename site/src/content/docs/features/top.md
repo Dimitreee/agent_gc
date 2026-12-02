@@ -7,23 +7,40 @@ description: "A live view of every running Claude Code session and its subagents
 Start cost is half the story; the other half is how much a session piles up as it goes. `agent-gc top` is a live view of every running Claude Code session and its subagents:
 
 ```
-agent-gc top · 3 sessions · 2 agents running                                             h service  q quit
+agent-gc top · 12:04:31 · 3 sessions: 2 busy, 1 idle, 1 stalled · 2 agents running · ctx 1.2M · cpu 41% · mem 2.3G   sort CTX▼ · ? help  q quit
 ~/.claude  5h 42% resets 17:00 · 7d 18% resets Thu · other ~8%
 ~/.claude-work  limits unknown: run agent-gc limits on · %u = share of usage, last 5h
-SESSION / AGENT                        CTX               5h   +10m STATE   CMP MODEL      AGO WAITING ON
-▼ blog-18      ~/blog                 712k ████████    ~12%   +40k busy      1 opus-5-5    4m subagent ac9ed17e (general-purpose): last write 10s ago
-    └ ac9ed17e general-purpose Fix bug 130k ██                   — running   0 opus-5-5   10s
-    +12 done
-▶ blog-7b      ~/blog                  23k ▍            ~1%      — idle      0 opus-5-5    2h
-▼ notes-46     ~/notes                415k ██████▌      31%u     — busy      0 opus-5-5    8m Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
+   PID  %CPU   MEM   CTX             5h   +10m STATE   CMP MODEL      AGO SESSION / AGENT
+ 41453  31.0  956M  712k ████████  ~12%   +40k busy      1 opus-5-5    4m ▼ blog-18      ~/blog  · subagent ac9ed17e (general-purpose): last write 10s ago
+                    130k ██                  — running   0 opus-5-5   10s     └ ac9ed17e general-purpose Fix bug
+                                                                              +12 done
+  8821   9.6  712M  415k ██████▌    31%u     — busy      0 opus-5-5    8m ▼ notes-46     ~/notes  · Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
+  7710   0.4  603M   23k ▍          ~1%      — idle      0 opus-5-5    2h ▶ blog-7b      ~/blog
 ```
 
+- Laid out like htop: the numbers on the left, the session / agent tree on the right, using the whole width of the terminal. The first line sums up like top's: the time, how many sessions are busy, idle and stalled, running agents, the context of all sessions together, and CPU and memory of all their processes.
+- **PID**, **%CPU** and **MEM** are the session's Claude Code process together with everything it started (MCP servers, shells, builds): CPU in percent of one core (`…` until it has been sampled twice), resident memory. Subagents run inside their session's process and have none of their own.
 - **CTX** is the context the last model reply carried (input + cache read + cache write tokens): yellow from 150k, red from 300k or after a compaction (`top_warn_tokens` / `top_alert_tokens` in the settings). **+10m** is how much it grew in the last 10 minutes, **CMP** how many times it was compacted (`…` while still counting).
 - Subagents hang under the session that started them; finished ones fold into one `+N done` line. Background sessions (`sdk-cli`, e.g. memory plugins' observers) are hidden until you press `h`. A session that exits stays grey for a minute.
-- It reads session files, the process list and transcripts: the ends of them while it runs, plus one full pass per transcript in the background to count compactions. To find and drive terminals it runs `ps`, `tmux` and `osascript` (each call is cut off after 10 s). It never ends a session.
+- It reads session files, the process list and transcripts: the ends of them while it runs, plus one full pass per transcript in the background to count compactions. To find and drive terminals it runs `ps`, `tmux` and `osascript` (each call is cut off after 10 s). It ends a session only when you press `K` on it and confirm with `y`.
 - Rows marked `≈` come from an older Claude Code without session files: the match to a transcript is a guess, so they are view-only (`enter` works, `s` and `c` don't).
 
-Keys: `↑↓` move, `←/→` fold and unfold, `enter` jumps to the session's tmux pane or iTerm2 tab (on a subagent it shows the last 30 events of its transcript), `s` types a line into the session (on a subagent, into the session that owns it), `c` sends `/compact`, `q` quits.
+Keys (`?` shows them all):
+
+| | |
+|---|---|
+| `↑↓` `j k` `g G` | move; first, last |
+| `←` `→` | fold, unfold (and show finished agents) |
+| `enter` | jump to the session's tmux pane or iTerm2 tab; on a subagent, the last 30 events of its transcript |
+| `s` / `c` | type a line into the session (on a subagent, into the session that owns it) / send `/compact` |
+| `<` `>` `R` | sort by the previous / next column, reverse; the sorted column is highlighted and named in the header |
+| `P` `M` `T` `N` | sort by %CPU, memory, context, pid (as in top) |
+| `/` | filter by session name, folder or agent while you type; `enter` keeps it, `esc` clears it |
+| `K` | end the selected session: asks first, `y` sends SIGTERM and, if it is still there after 5 s, SIGKILL. Only a Claude Code or Codex process, and only the exact one shown (pid and start time); recorded in the journal |
+| `h` | show background service sessions |
+| `q` | quit (`esc` clears a filter first) |
+
+Ended sessions stay at the bottom whatever the sort.
 
 Typing into a session:
 
@@ -33,7 +50,7 @@ Typing into a session:
 - A line must start with a letter or digit (any alphabet) or one of `" ' ( [ { < «`: `/` opens slash commands (`c` is the one exception, for `/compact`), and characters like `!`, `#` or `?` switch Claude Code's input mode or open a menu. A line whose last word starts with `@` is refused too, since Enter would pick a file from the completion list instead of sending.
 - tmux and iTerm2 only. The first time, macOS asks whether your terminal may control iTerm2 (Automation); if you said no, turn it on in System Settings → Privacy & Security → Automation. For sessions in other terminals `top` shows the tty and the folder. The tmux path is implemented and unit-tested but has not been tried against a live tmux yet (iTerm2 has).
 
-`agent-gc top --json` prints one snapshot as `{ "limits": [...], "sessions": [...] }`: one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall` (the diagnosis by kind, plus `"text"`: the line shown in WAITING ON). It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
+`agent-gc top --json` prints one snapshot as `{ "limits": [...], "sessions": [...] }`: one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall` (the diagnosis by kind, plus `"text"`: what the screen shows after the name). It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
 
 ## Limits
 
@@ -65,7 +82,7 @@ Without fresh numbers the header says `limits unknown: run agent-gc limits on` w
 
 ## Stalled sessions
 
-A session is stalled when it is `busy` and its own transcript has not been written for 2 minutes (`top_stall_secs` in the settings). For a stalled session the **WAITING ON** column says what it is waiting on; the first line that applies wins:
+A session is stalled when it is `busy` and its own transcript has not been written for 2 minutes (`top_stall_secs` in the settings). For a stalled session its line says, after the name, what it is waiting on; the first line that applies wins:
 
 - `subagent ac9ed17e (general-purpose): last write 10s ago`: a subagent of this session is still working (its own last write). `no writes yet` instead of the time: it started but has not written anything. `, also stalled: …` follows when the subagent itself has been silent past the threshold, with what that subagent is waiting on (a pending tool call, or `no local activity`).
 - `hook running: <command>` / `MCP <name> busy`: a child process of Claude Code that runs one of your configured hook commands (directly or as `sh -c <command>`) is using CPU, or an MCP server is using CPU while no tool call is pending or the pending call is to that server.
@@ -73,4 +90,4 @@ A session is stalled when it is `busy` and its own transcript has not been writt
 - `child sh running (started after last write, 1m) · <1% CPU`: no tool call is pending, but a process under Claude Code (other than an MCP server) started after the session's last write, so something local is still going on. agent-gc's own status line runs (`agent-gc statusline --install …`, started by Claude Code every 30 s when `limits` or `sched` is on) and the commands they wrap are ignored.
 - `waiting on model/API, no local activity (6m)`: none of the above. This is an inference by elimination: no process has started under Claude Code since the last write and no hook or MCP server is busy, so the session is presumably waiting on the model or the API (a long reply, a retry). Claude Code does not record API retries, so `top` cannot see them directly.
 
-On narrower terminals WAITING ON takes the place of MODEL, then of CMP; when even that does not fit, the column is hidden and the selected session's diagnosis appears in the status line at the bottom. Diagnosis only: `top` never interrupts or ends a stalled session or its processes; `enter` takes you there.
+On a narrow terminal the number columns go one by one (MODEL, CMP, +10m, MEM, %CPU, PID, 5h) so the tree keeps at least 24 characters; when a stalled session's line is still too short for its diagnosis, the full text of the selected one appears in the status line at the bottom. Diagnosis only: `top` never interrupts a stalled session on its own; `enter` takes you there and `K` ends it if you choose to.
