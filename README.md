@@ -13,7 +13,7 @@ Agent GC is a small tray app for macOS and Linux that
 - lets you **switch any of them off and back on**, or everything unused for 30 days at once — nothing is deleted, every config edit is backed up first. Once you turn on automatic mode, sources unused for 30 days are switched off for you, and each one can be brought back in one step;
 - **quietly cleans up** what agents leave behind: old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees. Everything it removes stays restorable for a while (temp files a day, the rest a week; orphaned processes are paused for an hour first).
 
-Nothing leaves your machine. No telemetry, no network calls. The only processes Agent GC starts are `git` and your own configured MCP servers (to count their tools).
+Nothing leaves your machine. No telemetry, no network calls of its own. To look around it runs `git`, `ps` and, to count their tools, your configured stdio MCP servers (a repository's `.mcp.json` servers only in folders you trusted in Claude Code; remote servers are never contacted). A server started through `npx`/`uvx` may download its package, as it would in your agent. Opt-in features also run your own status line command (`limits`), `osascript`/`tmux` to type into a session you chose (`top`), and `launchctl`/`systemctl` for the login service (`auto on`).
 
 Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`) and **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers). Cursor and Gemini CLI are next.
 
@@ -55,6 +55,8 @@ Every green build of `main` is published as a release; checksums are in `SHA256S
 The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee.github.io/agent_gc/features/cleaning/).
 
 ## Documentation
+
+`agent-gc --help` lists every command; `agent-gc <command> --help` explains one.
 
 **https://dimitreee.github.io/agent_gc/**
 

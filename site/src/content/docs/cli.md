@@ -7,6 +7,8 @@ description: "Every agent-gc command and flag."
 
 Installation ids look like `claude:~/.claude`; `agent-gc scan --json` lists them, and the ids of every source.
 
+`agent-gc --help` shows every command, `agent-gc <command> --help` one of them; `--help` never runs anything. An option a command does not know is an error, so a typo such as `clean --dryrun` stops instead of cleaning.
+
 ## agent-gc scan
 
 ```sh
@@ -14,13 +16,14 @@ agent-gc scan            # cost, top sources, cleanable items
 agent-gc scan --json
 ```
 
-Start cost per installation, the heaviest sources with notes, what could be cleaned, what was switched off automatically (with restore ids) and, inside a repository with a budget file, its repo budget line. Changes nothing.
+Start cost per installation, the heaviest sources with notes, what could be cleaned, what was switched off automatically (with restore ids) and, inside a repository with a budget file, its repo budget line. Changes no config and removes nothing. To size MCP servers it starts your configured stdio servers it has not counted in the last 24 hours; a repository's `.mcp.json` servers only in a folder you trusted in Claude Code.
 
 ## agent-gc clean
 
 ```sh
 agent-gc clean --dry-run   # what would be removed
 agent-gc clean --yes       # clean now, and confirm automatic mode
+agent-gc clean             # clean now, once automatic mode is confirmed
 ```
 
 Without `--yes` it refuses until automatic mode has been confirmed once. Everything removed stays restorable for a while. See [Automatic cleaning](/agent_gc/features/cleaning/).
@@ -31,6 +34,19 @@ Without `--yes` it refuses until automatic mode has been confirmed once. Everyth
 agent-gc restore         # what can be put back
 agent-gc restore <id>    # put one back
 ```
+
+## agent-gc log
+
+```sh
+agent-gc log                          # the newest 50 things Agent GC did
+agent-gc log --processes --since 1d -v  # every process stopped or ended today, full command lines
+agent-gc log --grep playwright        # anything mentioning it: path, label or command line
+agent-gc log -f                       # follow new entries
+agent-gc log --json                   # one JSON object per line
+agent-gc log --daemon                 # the background service's own log
+```
+
+Every entry has the time, the action (`stop`, `end`, `quarantine`, `trash`, `delete`, `reclaim`, `worktree`, `switch-off`, `restore`, …), what it was and, for processes, the full command line, why it was taken and how it ended (`ended (SIGTERM)`, `killed (SIGKILL after 5 s)`, `already gone`, `resumed by someone else; left running`). Filters: `--since 30m|2h|3d|1w|<date>`, `--processes`, `--files`, `--sources`, `--action <a,b>`, `--grep <text>`, `-n <count>`, `--all`. The journal is rotated at 4 MB, one older file is kept.
 
 ## agent-gc auto
 

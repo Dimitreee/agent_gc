@@ -58,7 +58,7 @@ agent-gc toggle claude:~/.claude mcp:global:meshy on
 agent-gc auto on
 ```
 
-This is the one-time confirmation for automatic mode: Agent GC then cleans up every hour and switches off sources unused for 30 days — always reversibly. [What it will and won't do](/agent_gc/features/cleaning/).
+This is the one-time confirmation for automatic mode: Agent GC then cleans up in the background as agents come and go and switches off sources unused for 30 days — always reversibly. [What it will and won't do](/agent_gc/features/cleaning/).
 
 Whatever automatic mode cleaned or switched off is listed by `restore`:
 
