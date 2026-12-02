@@ -10,6 +10,7 @@ pub mod live;
 pub mod mcp_probe;
 pub mod model;
 pub mod procs;
+pub mod progress;
 pub mod sched;
 pub mod store;
 #[cfg(test)]

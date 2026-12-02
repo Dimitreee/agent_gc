@@ -410,13 +410,55 @@ fn tokens_big(n: u64) -> String {
     }
 }
 
+/// Running commands shown one per line; more are counted on one line.
+const MAX_JOB_LINES: usize = 3;
+
+/// One line per running command (spinner, what, phase, time) and one per
+/// recent result (finish time, message), oldest first.
+fn activity(s: &TopScreen) -> Vec<Line<'static>> {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let jobs = s.jobs();
+    let shown = if jobs.len() > MAX_JOB_LINES {
+        MAX_JOB_LINES - 1
+    } else {
+        jobs.len()
+    };
+    let mut lines: Vec<Line> = s
+        .results
+        .iter()
+        .map(|(at, msg)| {
+            Line::from(vec![
+                Span::styled(format!("{} ", at.format("%H:%M:%S")), dim),
+                Span::raw(msg.clone()),
+            ])
+        })
+        .collect();
+    for (text, took) in &jobs[..shown] {
+        let frame = crate::progress::FRAMES
+            [(took.as_millis() / 100) as usize % crate::progress::FRAMES.len()];
+        lines.push(Line::from(vec![
+            Span::styled(format!("{frame} "), Style::new().fg(Color::Yellow)),
+            Span::raw(text.clone()),
+            Span::styled(format!(" · {}", short_duration(took.as_secs())), dim),
+        ]));
+    }
+    if shown < jobs.len() {
+        lines.push(Line::styled(
+            format!("  +{} more running", jobs.len() - shown),
+            dim,
+        ));
+    }
+    lines
+}
+
 pub fn draw(f: &mut Frame, s: &TopScreen) {
     let head_lines = 1 + s.limits.len() as u16;
+    let activity = activity(s);
     let [head, cols_area, list, foot] = Layout::vertical([
         Constraint::Length(head_lines),
         Constraint::Length(1),
         Constraint::Min(1),
-        Constraint::Length(3),
+        Constraint::Length(3 + activity.len() as u16),
     ])
     .areas(f.area());
     let dim = Style::new().add_modifier(Modifier::DIM);
@@ -491,14 +533,10 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
     } else {
         "enter go to · s send · c /compact · K end · / filter · < > sort · ←/→ fold · ? help"
     };
-    f.render_widget(
-        Paragraph::new(vec![
-            Line::styled("─".repeat(usize::from(foot.width)), dim),
-            status,
-            Line::styled(help, dim),
-        ]),
-        foot,
-    );
+    let mut lines = vec![Line::styled("─".repeat(usize::from(foot.width)), dim)];
+    lines.extend(activity);
+    lines.extend([status, Line::styled(help, dim)]);
+    f.render_widget(Paragraph::new(lines), foot);
 }
 
 const HEADER: &str = "SESSION / AGENT";
@@ -967,6 +1005,34 @@ mod tests {
         ] {
             assert!(head.contains(want), "missing {want:?} in {head}");
         }
+    }
+
+    #[test]
+    fn running_commands_and_results_sit_above_the_status_line() {
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
+        s.on_key(key(KeyCode::End));
+        assert_eq!(s.on_key(key(KeyCode::Enter)), TopAction::Focus(1));
+        let t = text(&s);
+        let bottom: Vec<&str> = t.lines().rev().take(4).collect();
+        assert!(bottom[3].contains("/compact → blog-18 · typing"), "{t}");
+        assert!(bottom[2].contains("switching to notes-46"), "{t}");
+        // Sorting leaves a hint on the status line; the commands stay.
+        s.on_key(key(KeyCode::Char('>')));
+        s.send_submitted(&crate::top::screen::key_of(&s.sessions[0].row));
+        let t = text(&s);
+        assert!(t.contains("/compact → blog-18 · compacting"), "{t}");
+        assert!(t.contains("sorted by"), "{t}");
+        s.focus_done(String::new());
+        s.send_done(
+            &crate::top::screen::key_of(&s.sessions[0].row),
+            "sent to blog-18".into(),
+        );
+        let t = text(&s);
+        assert!(!t.contains("/compact →"), "{t}");
+        let bottom: Vec<&str> = t.lines().rev().take(4).collect();
+        assert!(bottom[3].contains(" switched to notes-46"), "{t}");
+        assert!(bottom[2].contains(" sent to blog-18"), "{t}");
     }
 
     #[test]

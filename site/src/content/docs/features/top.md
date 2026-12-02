@@ -42,6 +42,8 @@ Keys (`?` shows them all):
 
 Ended sessions stay at the bottom whatever the sort.
 
+Commands run in the background, so the screen stays usable while they work. Above the status line, each running one has its own line with a spinner, what it is doing and for how long: `/compact → blog-18 · compacting; the draft comes back when it ends · 2m`, `switching to notes-46`, `ending blog-18 · SIGTERM, SIGKILL if still there after 5 s`. When it finishes, its line is replaced by the result and the time it finished (`12:41:07 sent to blog-18`); the last two results stay. Sorting, filtering or a refused key only change the status line under them.
+
 Typing into a session:
 
 - Only when the session is `idle` and not in the middle of a tool call (and its transcript was found, so that can be checked). A session waiting for a permission answer is never typed into, so a stray `1` can't approve anything.

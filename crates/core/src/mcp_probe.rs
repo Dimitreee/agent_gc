@@ -206,6 +206,8 @@ pub fn probe_many(configs: &[Value], dir: Option<&Path>, store: &Store) -> Vec<P
     let todo: Vec<usize> = (0..configs.len())
         .filter(|&i| results[i].is_none())
         .collect();
+    let started = std::sync::atomic::AtomicUsize::new(0);
+    let total = todo.len();
     let fresh: Vec<(usize, Probe)> = todo
         .chunks(PARALLEL)
         .flat_map(|batch| {
@@ -213,8 +215,14 @@ pub fn probe_many(configs: &[Value], dir: Option<&Path>, store: &Store) -> Vec<P
                 let handles: Vec<_> = batch
                     .iter()
                     .map(|&i| {
-                        let c = &configs[i];
-                        scope.spawn(move || (i, probe_uncached(c, dir)))
+                        let (c, started) = (&configs[i], &started);
+                        scope.spawn(move || {
+                            let n = started.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                            crate::progress::step(format!(
+                                "starting MCP servers to count their tools ({n}/{total})"
+                            ));
+                            (i, probe_uncached(c, dir))
+                        })
                     })
                     .collect();
                 handles

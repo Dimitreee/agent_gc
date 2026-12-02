@@ -210,13 +210,20 @@ impl Engine {
             .into_iter()
             .map(|(i, inst)| {
                 let agent = &self.agents[i];
+                crate::progress::step(format!("reading {} sessions", inst.label));
                 let ms = agent.measured(&inst);
                 let trend = measure::weekly_trend(&ms, now, TREND_WEEKS);
                 InstallReport {
                     headline: measure::headline(&ms, now),
                     week_ago: trend.get(TREND_WEEKS - 2).copied().flatten(),
                     trend,
-                    sources: agent.sources(&inst, &self.store),
+                    sources: {
+                        crate::progress::step(format!(
+                            "sizing {} plugins, skills, MCP servers",
+                            inst.label
+                        ));
+                        agent.sources(&inst, &self.store)
+                    },
                     install: inst,
                 }
             })
@@ -234,13 +241,19 @@ impl Engine {
             .and_then(|p| self.repo_budget_in(p, self.claude_installs(), Pass::Full(Some(&known))));
         let report = Report {
             installs,
-            garbage: self.garbage(),
+            garbage: {
+                crate::progress::step("looking for leftovers");
+                self.garbage()
+            },
             cleaned_today: self.cleaned_today(),
             auto_clean_confirmed: self.store.settings().auto_clean_confirmed,
             auto_switch_off_confirmed: self.store.settings().auto_switch_off_confirmed,
             clean_errors: self.store.last_clean_errors(),
             restorable: self.graveyard().list(),
-            repo_budgets: self.over_budget_repos(&known),
+            repo_budgets: {
+                crate::progress::step("checking repository budgets");
+                self.over_budget_repos(&known)
+            },
         };
         (report, here)
     }
@@ -341,6 +354,9 @@ impl Engine {
         pass: Pass,
     ) -> Option<RepoBudget> {
         let repo = budget::repo_root(path)?;
+        if matches!(pass, Pass::Full(_)) {
+            crate::progress::step(format!("sizing repository {}", repo.display()));
+        }
         let file = budget::read_budget(&repo);
         let limit = match file {
             budget::BudgetFile::Budget(n) => Some(n),
