@@ -461,7 +461,7 @@ impl Engine {
         let _ = self.store.save_registry(&registry);
         let mut s = Snapshot::empty(SystemTime::now());
         s.mcp_commands = mcp;
-        s.repos = worktrees::repos_from_installs(&installs);
+        s.repos = worktrees::repos_from_installs_cached(&installs);
         s.referenced = crate::gc::snapshot::referenced(&installs);
         s.installs = installs;
         s.registry = registry;
@@ -483,7 +483,8 @@ impl Engine {
     /// A cheap look at the processes: remember the helpers of running agents
     /// (so they are known once their agent dies) and return the agents' pids.
     pub fn observe(&self) -> Vec<u32> {
-        let table = self.procs.list();
+        // Every 10 s: the tree and command lines are enough, no cwds.
+        let table = self.procs.list_light();
         let mut registry = self.store.registry();
         let before = registry.clone();
         procs::update_registry(&table, &mut registry, &self.mcp_commands());
@@ -508,7 +509,7 @@ impl Engine {
         ];
         let installs = self.installs();
         let all: Vec<Installation> = installs.iter().map(|(_, i)| i.clone()).collect();
-        for repo in worktrees::repos_from_installs(&all) {
+        for repo in worktrees::repos_from_installs_cached(&all) {
             heaps.push(Box::new(WorktreeRecordsHeap { repo: repo.clone() }));
             heaps.push(Box::new(WorktreeHeap { repo }));
         }
@@ -620,9 +621,14 @@ impl Engine {
                 .map_or(now, |t| SystemTime::from(t) + pacer::OLD_EVERY),
             generation: Generation::Old,
         };
+        // Young heaps only: old objects are collected by the daily old
+        // pass (`old` above), and finding when one comes due means git and
+        // full size walks of every worktree, transcript and edit history.
+        // Doing that on every file change cost far more than an old object
+        // waiting a few hours longer.
         let objects = self
             .collector()
-            .next_due(&self.snapshot())
+            .next_due_in(&self.snapshot(), Some(Generation::Young))
             .map(|(at, generation)| Due { at, generation });
         let graveyard = self.graveyard().next_expiry().map(|t| Due {
             at: SystemTime::from(t),
@@ -663,14 +669,14 @@ impl Engine {
                 .expire(Utc::now(), self.disk_low(), free, self.procs.as_ref())
         {
             match result {
-                Ok(()) => {
-                    let _ = self.store.journal(&JournalEntry {
-                        at: Utc::now(),
-                        action: "reclaim".into(),
-                        target: e.original.clone(),
-                        bytes: e.bytes,
-                        tokens: 0,
-                    });
+                Ok(note) => {
+                    let action = if e.pid.is_some() { "end" } else { "reclaim" };
+                    let _ = self.store.journal(
+                        &JournalEntry::new(action, e.original.as_str())
+                            .bytes(e.bytes)
+                            .label(e.label.as_str())
+                            .detail(note),
+                    );
                 }
                 Err(err) => errors.push(format!("{}: {err:#}", e.label)),
             }
@@ -689,30 +695,27 @@ impl Engine {
             self.set_enabled(&src.install, &src.id, true)?;
         }
         let e = graveyard.restore(id, self.procs.as_ref())?;
-        self.store.journal(&JournalEntry {
-            at: Utc::now(),
-            action: "restore".into(),
-            target: e.original.clone(),
-            bytes: e.bytes,
-            tokens: 0,
-        })?;
+        self.store
+            .journal(&JournalEntry::new("restore", e.original.as_str()).bytes(e.bytes))?;
         Ok(e)
     }
 
     pub fn confirm_auto_clean(&self) -> Result<CleanedSummary> {
-        let mut settings = self.store.settings();
-        settings.auto_clean_confirmed = true;
-        settings.auto_switch_off_confirmed = true;
-        self.store.save_settings(&settings)?;
+        self.store.update_settings(|s| {
+            s.auto_clean_confirmed = true;
+            s.auto_switch_off_confirmed = true;
+            Ok(())
+        })?;
         self.clean_auto()
     }
 
     /// Consent to switching off unused context sources automatically, for
     /// people who confirmed automatic mode before that existed.
     pub fn confirm_auto_switch_off(&self) -> Result<()> {
-        let mut settings = self.store.settings();
-        settings.auto_switch_off_confirmed = true;
-        self.store.save_settings(&settings)
+        self.store.update_settings(|s| {
+            s.auto_switch_off_confirmed = true;
+            Ok(())
+        })
     }
 
     pub fn set_enabled(&self, install_id: &str, source_id: &str, on: bool) -> Result<()> {
@@ -733,12 +736,13 @@ impl Engine {
                 .any(|(_, inst)| inst.id == install_id),
             "no installation {install_id}"
         );
-        let mut settings = self.store.settings();
-        match tokens {
-            Some(t) => settings.max_start_tokens.insert(install_id.to_string(), t),
-            None => settings.max_start_tokens.remove(install_id),
-        };
-        self.store.save_settings(&settings)
+        self.store.update_settings(|s| {
+            match tokens {
+                Some(t) => s.max_start_tokens.insert(install_id.to_string(), t),
+                None => s.max_start_tokens.remove(install_id),
+            };
+            Ok(())
+        })
     }
 
     /// Switch off several sources of one installation, each on its own (every
@@ -759,16 +763,24 @@ impl Engine {
         self.kill(&format!("{pid}:{start_time}"), "end session")
     }
 
+    /// End an agent session by hand. Only an agent process: whatever asks
+    /// (the app's webview, a script) cannot end any other process with it.
     fn kill(&self, id: &str, action: &str) -> Result<()> {
         let (pid, start) = id.split_once(':').context("bad process id")?;
-        procs::terminate(self.procs.as_ref(), pid.parse()?, start.parse()?)?;
-        self.store.journal(&JournalEntry {
-            at: Utc::now(),
-            action: action.into(),
-            target: id.into(),
-            bytes: 0,
-            tokens: 0,
-        })
+        let (pid, start): (u32, u64) = (pid.parse()?, start.parse()?);
+        let p = self
+            .procs
+            .list_light()
+            .into_iter()
+            .find(|p| p.pid == pid && p.start_time == start)
+            .with_context(|| format!("process {pid} is no longer running"))?;
+        anyhow::ensure!(procs::is_agent(&p), "process {pid} is not an agent session");
+        let how = procs::terminate(self.procs.as_ref(), pid, start)?;
+        self.store.journal(
+            &JournalEntry::new(action, id)
+                .label(format!("agent session · {}", p.name))
+                .detail(format!("{how} · {}", p.cmdline)),
+        )
     }
 
     fn cleaned_today(&self) -> CleanedSummary {

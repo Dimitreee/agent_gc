@@ -10,17 +10,26 @@ pub fn is_agent_gc_command(command: &str, args: &str) -> bool {
     let Some(exe) = command.trim().strip_suffix(&format!(" {args}")) else {
         return false;
     };
-    let exe = exe.trim_matches(|c| c == '\'' || c == '"');
-    Path::new(exe).file_name().is_some_and(|n| n == "agent-gc")
+    let exe = exe.trim();
+    let exe = match exe.strip_prefix('\'').and_then(|e| e.strip_suffix('\'')) {
+        Some(inner) => inner.replace("'\\''", "'"),
+        None => exe.trim_matches('"').to_string(),
+    };
+    Path::new(&exe).file_name().is_some_and(|n| n == "agent-gc")
 }
 
-/// The hook command line: the binary path (quoted if it has spaces) and args.
+/// The hook command line: the binary path, quoted for `sh` when it holds
+/// anything but plain path characters (spaces, `$`, `;`, quotes…), and args.
 pub fn command_for(exe: &Path, args: &str) -> String {
     let p = exe.display().to_string();
-    if p.contains(char::is_whitespace) {
-        format!("'{p}' {args}")
-    } else {
+    let plain = !p.is_empty()
+        && p.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '~' | '+' | '-')
+        });
+    if plain {
         format!("{p} {args}")
+    } else {
+        format!("'{}' {args}", p.replace('\'', "'\\''"))
     }
 }
 
@@ -105,6 +114,31 @@ fn remove_ours(root: &mut Map<String, Value>, event: &str, is_ours: &dyn Fn(&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_for_quotes_shell_characters_and_is_recognised() {
+        for exe in [
+            "/opt/bin/agent-gc",
+            "/My Tools/agent-gc",
+            "/a$HOME;x/agent-gc",
+            "/o'brien/agent-gc",
+        ] {
+            let cmd = command_for(Path::new(exe), "sched --hook pre");
+            assert!(is_agent_gc_command(&cmd, "sched --hook pre"), "{cmd}");
+            let out = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    &format!("printf %s {}", cmd.trim_end_matches(" sched --hook pre")),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), exe);
+        }
+        assert_eq!(
+            command_for(Path::new("/opt/agent-gc"), "x"),
+            "/opt/agent-gc x"
+        );
+    }
 
     fn ours(c: &str) -> bool {
         is_agent_gc_command(c, "sched hook pre")

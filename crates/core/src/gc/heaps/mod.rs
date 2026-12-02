@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
-use chrono::Utc;
 
 use crate::cleanup::size_of;
 use crate::gc::graveyard::PutError;
@@ -48,13 +47,12 @@ pub(crate) fn quarantine(
         .put_path(obj.kind, path, &obj.label, ttl, repos)
     {
         Ok(e) => {
-            env.store.journal(&JournalEntry {
-                at: Utc::now(),
-                action: action.into(),
-                target: obj.id.clone(),
-                bytes: e.bytes,
-                tokens: 0,
-            })?;
+            env.store.journal(
+                &JournalEntry::new(action, obj.id.as_str())
+                    .bytes(e.bytes)
+                    .label(obj.label.as_str())
+                    .detail(format!("restore id {}", e.id)),
+            )?;
             Ok(Freed::held(e.bytes))
         }
         Err(PutError::CrossDevice) => fallback(),
@@ -76,12 +74,10 @@ pub(crate) fn trash_reclaim(obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
     }
     let bytes = size_of(path);
     env.trasher.trash(path)?;
-    env.store.journal(&JournalEntry {
-        at: Utc::now(),
-        action: "trash".into(),
-        target: obj.id.clone(),
-        bytes,
-        tokens: 0,
-    })?;
+    env.store.journal(
+        &JournalEntry::new("trash", obj.id.as_str())
+            .bytes(bytes)
+            .label(obj.label.as_str()),
+    )?;
     Ok(Freed::now(bytes))
 }

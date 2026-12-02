@@ -18,23 +18,33 @@ pub struct FileHistoryHeap {
 }
 
 impl FileHistoryHeap {
-    /// Whether any project still has this session's transcript.
-    fn has_transcript(&self, session: &str) -> bool {
+    /// Session ids that still have a transcript in some project: one
+    /// listing of the projects for all sessions, not one per session.
+    fn transcripts(&self) -> std::collections::HashSet<String> {
         children(&self.config_dir.join("projects"))
             .iter()
-            .any(|p| p.join(format!("{session}.jsonl")).exists())
+            .filter_map(|p| std::fs::read_dir(p).ok())
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.strip_suffix(".jsonl").map(String::from)
+            })
+            .collect()
     }
 
-    fn object(&self, dir: &Path) -> Object {
+    fn object(&self, dir: &Path, transcripts: &std::collections::HashSet<String>) -> Object {
         let session = dir.file_name().unwrap_or_default().to_string_lossy();
+        let live = transcripts.contains(session.as_ref());
         Object {
             kind: GarbageKind::FileHistory,
             id: dir.display().to_string(),
             label: format!("edit history of an ended session · {session}"),
-            bytes: size_of(dir),
+            // A history kept for its session is never sized.
+            bytes: if live { 0 } else { size_of(dir) },
             last_touch: newest_mtime(dir),
             anchors: vec![],
-            intrinsic: if self.has_transcript(&session) {
+            intrinsic: if live {
                 Intrinsic::Live("its session can still be resumed".into())
             } else {
                 Intrinsic::Garbage
@@ -57,14 +67,15 @@ impl Heap for FileHistoryHeap {
         }
     }
     fn enumerate(&self, _: &Snapshot) -> Vec<Object> {
+        let transcripts = self.transcripts();
         children(&self.config_dir.join("file-history"))
             .iter()
-            .map(|d| self.object(d))
+            .map(|d| self.object(d, &transcripts))
             .collect()
     }
     fn refresh(&self, obj: &Object, _: &Snapshot) -> Option<Object> {
         let p = Path::new(&obj.id);
-        p.is_dir().then(|| self.object(p))
+        p.is_dir().then(|| self.object(p, &self.transcripts()))
     }
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         quarantine_or_trash(obj, env, TTL_FILES)

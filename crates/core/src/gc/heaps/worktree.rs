@@ -2,9 +2,9 @@
 //! records of worktrees whose directory is already gone.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use anyhow::Result;
-use chrono::Utc;
 
 use crate::cleanup::size_of;
 use crate::gc::graveyard::TTL_FILES;
@@ -15,18 +15,14 @@ use crate::gc::{
 };
 use crate::model::GarbageKind;
 use crate::store::JournalEntry;
-use crate::worktrees::{
-    default_ref, git, is_disposable, last_activity, list, Worktree, WORKTREE_IDLE,
-};
+use crate::worktrees::{default_ref, is_disposable, last_activity, list, Worktree, WORKTREE_IDLE};
 
 fn journal(env: &ReclaimEnv, target: &str, bytes: u64) -> Result<()> {
-    env.store.journal(&JournalEntry {
-        at: Utc::now(),
-        action: "worktree".into(),
-        target: target.into(),
-        bytes,
-        tokens: 0,
-    })
+    env.store.journal(
+        &JournalEntry::new("worktree", target)
+            .bytes(bytes)
+            .label(format!("worktree · {target}")),
+    )
 }
 
 /// Linked worktrees that are clean, fully merged into the default branch and
@@ -41,18 +37,34 @@ impl WorktreeHeap {
     }
 
     fn object(&self, w: &Worktree, default: Option<&str>) -> Object {
+        // Three stats first. Used within `WORKTREE_IDLE`: kept on time alone,
+        // so `git status` over the whole checkout and a walk of every file
+        // for its size would go unused (the same as for temp dirs).
+        let last_touch = last_activity(&w.path);
+        let recent = last_touch.is_some_and(|t| {
+            SystemTime::now()
+                .duration_since(t)
+                .is_ok_and(|age| age < WORKTREE_IDLE)
+        });
+        let intrinsic = match default {
+            _ if recent => Intrinsic::Garbage, // judged "recently used"
+            None => Intrinsic::Unknown("no default branch".into()),
+            Some(d) if is_disposable(&w.path, d) => Intrinsic::Garbage,
+            Some(d) => Intrinsic::Live(format!("has work that is not in {d}")),
+        };
         Object {
             kind: GarbageKind::Worktree,
             id: w.path.display().to_string(),
             label: format!("merged worktree · {}", w.path.display()),
-            bytes: size_of(&w.path),
-            last_touch: last_activity(&w.path),
-            anchors: vec![Anchor::Path(w.path.clone())],
-            intrinsic: match default {
-                None => Intrinsic::Unknown("no default branch".into()),
-                Some(d) if is_disposable(&w.path, d) => Intrinsic::Garbage,
-                Some(d) => Intrinsic::Live(format!("has work that is not in {d}")),
+            // Sized only when it may go.
+            bytes: if !recent && intrinsic == Intrinsic::Garbage {
+                size_of(&w.path)
+            } else {
+                0
             },
+            last_touch,
+            anchors: vec![Anchor::Path(w.path.clone())],
+            intrinsic,
         }
     }
 
@@ -97,7 +109,7 @@ impl Heap for WorktreeHeap {
             let path = Path::new(&obj.id);
             let bytes = size_of(path);
             env.trasher.trash(path)?;
-            git(&repo, &["worktree", "prune"])?;
+            crate::worktrees::prune_records_under(&repo, path)?;
             journal(env, &obj.id, bytes)?;
             Ok(Freed::now(bytes))
         })
@@ -145,7 +157,7 @@ impl Heap for WorktreeRecordsHeap {
         self.object()
     }
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
-        git(Path::new(&obj.id), &["worktree", "prune"])?;
+        crate::worktrees::prune_deleted_records(Path::new(&obj.id))?;
         journal(env, &obj.id, 0)?;
         Ok(Freed::default())
     }

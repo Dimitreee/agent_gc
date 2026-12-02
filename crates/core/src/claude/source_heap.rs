@@ -336,13 +336,11 @@ impl Heap for ContextSourceHeap {
             return Err(e);
         }
         // Distinct from a manual toggle's "disable": counted in today's summary.
-        env.store.journal(&JournalEntry {
-            at: Utc::now(),
-            action: "switch-off".into(),
-            target: obj.id.clone(),
-            bytes: 0,
-            tokens,
-        })?;
+        env.store.journal(
+            &JournalEntry::new("switch-off", obj.id.as_str())
+                .tokens(tokens)
+                .label(obj.label.as_str()),
+        )?;
         Ok(Freed::switched_off(tokens))
     }
 }

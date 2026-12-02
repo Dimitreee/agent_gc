@@ -12,13 +12,20 @@ use crate::claude::sources::{claude_json, read_json};
 use crate::gc::canonical_lenient;
 use crate::model::Installation;
 
-pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("-C")
+/// `git -C dir`, never prompting and never taking optional locks: our
+/// `git status` must not grab `index.lock` from under the user's own git
+/// commands in the same checkout ("Unable to create index.lock").
+fn git_cmd(dir: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C")
         .arg(dir)
-        .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()?;
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    c
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = git_cmd(dir).args(args).output()?;
     if !out.status.success() {
         bail!(
             "git {}: {}",
@@ -72,6 +79,38 @@ pub fn repos_from_installs(installs: &[Installation]) -> Vec<PathBuf> {
     }
     out.sort();
     out
+}
+
+/// [`repos_from_installs`], remembered for 10 minutes while no
+/// installation's `.claude.json` changed: it runs `git rev-parse` once per
+/// project, and the collector asks for it on every pass.
+pub fn repos_from_installs_cached(installs: &[Installation]) -> Vec<PathBuf> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Key = Vec<(PathBuf, Option<SystemTime>, u64)>;
+    static CACHE: Mutex<Option<(Key, Instant, Vec<PathBuf>)>> = Mutex::new(None);
+    const KEEP: Duration = Duration::from_secs(600);
+    let key: Key = installs
+        .iter()
+        .map(|i| {
+            let f = claude_json(&i.config_dir);
+            let m = std::fs::metadata(&f).ok();
+            (
+                f,
+                m.as_ref().and_then(|m| m.modified().ok()),
+                m.map_or(0, |m| m.len()),
+            )
+        })
+        .collect();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((k, at, repos)) = cache.as_ref() {
+        if *k == key && at.elapsed() < KEEP {
+            return repos.clone();
+        }
+    }
+    let repos = repos_from_installs(installs);
+    *cache = Some((key, Instant::now(), repos.clone()));
+    repos
 }
 
 pub fn list(repo: &Path) -> Vec<Worktree> {
@@ -148,17 +187,14 @@ fn repo_holds_work(dir: &Path, linked: bool) -> bool {
         };
         !is_ancestor(dir, &default)
     } else {
-        // Commits that no remote-tracking branch has.
+        // Commits that no remote-tracking branch has (unknown: yes).
         git(dir, &["rev-list", "-n", "1", "HEAD", "--not", "--remotes"])
-            .is_ok_and(|out| !out.is_empty())
-            || git(dir, &["rev-list", "-n", "1", "HEAD", "--not", "--remotes"]).is_err()
+            .map_or(true, |out| !out.is_empty())
     }
 }
 
 fn is_ancestor(dir: &Path, default: &str) -> bool {
-    Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    git_cmd(dir)
         .args(["merge-base", "--is-ancestor", "HEAD", default])
         .status()
         .is_ok_and(|s| s.success())
@@ -199,13 +235,7 @@ pub(crate) fn is_disposable(worktree: &Path, default: &str) -> bool {
         &["status", "--porcelain", "--untracked-files=all"],
     )
     .is_ok_and(|s| s.is_empty());
-    clean
-        && Command::new("git")
-            .arg("-C")
-            .arg(worktree)
-            .args(["merge-base", "--is-ancestor", "HEAD", default])
-            .status()
-            .is_ok_and(|s| s.success())
+    clean && is_ancestor(worktree, default)
 }
 
 /// Worktrees that hold work not yet in the default branch; nothing that
@@ -229,16 +259,56 @@ pub fn protected_paths(repos: &[PathBuf]) -> Vec<PathBuf> {
 
 /// After deleting `path`, drop the git records of worktrees that lived inside it.
 pub fn prune_worktrees_under(path: &Path, repos: &[PathBuf]) -> Result<()> {
-    let base = canonical_lenient(path);
     for repo in repos {
-        if list(repo)
-            .iter()
-            .any(|w| !w.main && w.path.starts_with(&base))
-        {
-            git(repo, &["worktree", "prune"])?;
-        }
+        prune_records_under(repo, path)?;
     }
     Ok(())
+}
+
+/// Drop `repo`'s records of linked worktrees at or below `base` whose
+/// checkout is gone. Unlike `git worktree prune`, the records of other
+/// worktrees stay, also those only unreachable now (an unmounted disk).
+/// Locked records are kept. Returns how many were dropped.
+pub fn prune_records_under(repo: &Path, base: &Path) -> Result<usize> {
+    let base = canonical_lenient(base);
+    drop_records(repo, |wt| canonical_lenient(wt).starts_with(&base))
+}
+
+/// Drop `repo`'s records of worktrees whose checkout was deleted: gone, but
+/// the folder that held it is still there. A checkout whose parent is gone
+/// too may be on a disk that is not mounted; its record stays.
+pub fn prune_deleted_records(repo: &Path) -> Result<usize> {
+    drop_records(repo, |wt| wt.parent().is_some_and(|p| p.is_dir()))
+}
+
+fn drop_records(repo: &Path, pick: impl Fn(&Path) -> bool) -> Result<usize> {
+    let common = git(
+        repo,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let Ok(entries) = std::fs::read_dir(Path::new(&common).join("worktrees")) else {
+        return Ok(0);
+    };
+    let mut dropped = 0;
+    for admin in entries.flatten().map(|e| e.path()) {
+        if admin.join("locked").exists() {
+            continue;
+        }
+        let Ok(gitdir) = std::fs::read_to_string(admin.join("gitdir")) else {
+            continue;
+        };
+        // `gitdir` names the checkout's `.git` file.
+        let dot_git = PathBuf::from(gitdir.trim());
+        let Some(checkout) = dot_git.parent() else {
+            continue;
+        };
+        if std::fs::symlink_metadata(&dot_git).is_ok() || !pick(checkout) {
+            continue;
+        }
+        std::fs::remove_dir_all(&admin)?;
+        dropped += 1;
+    }
+    Ok(dropped)
 }
 
 #[cfg(test)]
@@ -283,6 +353,35 @@ pub(crate) mod tests {
     }
 
     /// A repo on main with one commit and a worktree on branch `wt` at `<tmp>/wt`.
+    #[test]
+    fn records_are_dropped_only_under_the_path_and_only_when_gone() {
+        let (d, repo, wt) = super::tests::repo();
+        let other = d.path().join("elsewhere/wt2");
+        run(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt2",
+                other.to_str().unwrap(),
+            ],
+        );
+        fs::remove_dir_all(&wt).unwrap();
+        fs::remove_dir_all(&other).unwrap();
+        // Only the record under `wt` goes; `wt2` (gone too) stays.
+        assert_eq!(prune_records_under(&repo, &wt).unwrap(), 1);
+        let left: Vec<_> = list(&repo).into_iter().filter(|w| !w.main).collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        // A gone checkout whose parent is gone too may be on an unmounted
+        // disk: kept. Once its parent exists, it is a deleted checkout.
+        fs::remove_dir_all(d.path().join("elsewhere")).unwrap();
+        assert_eq!(prune_deleted_records(&repo).unwrap(), 0);
+        fs::create_dir_all(d.path().join("elsewhere")).unwrap();
+        assert_eq!(prune_deleted_records(&repo).unwrap(), 1);
+    }
+
     pub(crate) fn repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let repo = d.path().join("repo");

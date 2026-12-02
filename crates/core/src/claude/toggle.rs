@@ -5,7 +5,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 use serde_json::{json, Value};
 
 use super::sources::{claude_json, settings_hook_groups};
@@ -56,13 +55,10 @@ pub fn set_enabled(inst: &Installation, store: &Store, source_id: &str, on: bool
     } else {
         bail!("{source_id} cannot be switched off");
     }
-    store.journal(&JournalEntry {
-        at: Utc::now(),
-        action: if on { "enable" } else { "disable" }.into(),
-        target: format!("{} {source_id}", inst.id),
-        bytes: 0,
-        tokens: 0,
-    })
+    store.journal(&JournalEntry::new(
+        if on { "enable" } else { "disable" },
+        format!("{} {source_id}", inst.id),
+    ))
 }
 
 fn ensure_object<'a>(v: &'a mut Value, key: &str) -> &'a mut Value {
@@ -293,7 +289,7 @@ mod tests {
         assert_eq!(fs::read_dir(f.store.backups_dir()).unwrap().count(), 1);
         let j = f
             .store
-            .journal_since(Utc::now() - chrono::Duration::minutes(1));
+            .journal_since(chrono::Utc::now() - chrono::Duration::minutes(1));
         assert_eq!(j.len(), 1);
         assert_eq!(j[0].action, "disable");
         assert_eq!(j[0].target, "claude:~/.claude-x plugin:tiny@m");

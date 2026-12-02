@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 /// Wall-clock limit for every `osascript`, `tmux` and `ps` call, so a hung
 /// child (e.g. osascript behind a stuck Automation prompt) can never hang `top`.
 pub const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+/// At most this much of a child's stdout and of its stderr is kept.
+pub const MAX_CAPTURE: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Key {
@@ -228,8 +230,11 @@ fn run_limited(
                     if n == 0 {
                         break;
                     }
+                    // Keep reading (a full pipe would stall the child) but
+                    // stop keeping: a runaway command must not eat memory.
                     if let Ok(mut v) = b.lock() {
-                        v.extend_from_slice(&chunk[..n]);
+                        let room = MAX_CAPTURE.saturating_sub(v.len());
+                        v.extend_from_slice(&chunk[..n.min(room)]);
                     }
                 }
             }

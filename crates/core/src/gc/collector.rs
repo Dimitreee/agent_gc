@@ -68,7 +68,16 @@ impl<'a> Collector<'a> {
     /// The next moment an object of an automatic heap stops being kept
     /// alive by time alone (`min_idle` or `tenure`).
     pub fn next_due(&self, snap: &Snapshot) -> Option<(SystemTime, Generation)> {
-        self.marked(snap, None)
+        self.next_due_in(snap, None)
+    }
+
+    /// [`Collector::next_due`] over one generation's heaps only.
+    pub fn next_due_in(
+        &self,
+        snap: &Snapshot,
+        gen: Option<Generation>,
+    ) -> Option<(SystemTime, Generation)> {
+        self.marked(snap, gen)
             .into_iter()
             .filter(|(i, _, _, _)| self.heaps[*i].policy().auto)
             .filter_map(|(i, o, v, dead_since)| {
