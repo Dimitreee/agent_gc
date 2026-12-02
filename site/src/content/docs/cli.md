@@ -88,7 +88,7 @@ agent-gc notify off
 ## agent-gc top
 
 ```sh
-agent-gc top             # live view of running Claude Code sessions and subagents
+agent-gc top             # live view like htop: sessions and subagents, CPU, memory, context; sort, filter, end
 agent-gc top --json      # one snapshot: account limits and the session tree
 ```
 
