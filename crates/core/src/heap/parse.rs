@@ -90,6 +90,8 @@ struct Reader {
     delta_at: BTreeMap<String, Option<DateTime<Utc>>>,
     /// `message.id` of the reply being read and where its entries start.
     reply: Option<(String, usize)>,
+    /// Conversation indices of the reply's own entries.
+    reply_own: Vec<usize>,
     /// `message.id` of the last recorded call.
     call_id: Option<String>,
 }
@@ -97,8 +99,15 @@ struct Reader {
 /// Read a transcript once. A half-written last line is skipped.
 pub fn read(path: &Path) -> std::io::Result<Parsed> {
     let mut r = Reader::default();
-    for line in BufReader::new(File::open(path)?).lines() {
-        let Ok(line) = line else { break };
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        // A line with invalid UTF-8 is read lossily, never ends the read.
+        let line = String::from_utf8_lossy(&buf);
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -125,6 +134,7 @@ impl Reader {
                     self.out.conversation.clear();
                     self.out.calls.clear();
                     self.reply = None;
+                    self.reply_own.clear();
                     self.call_id = None;
                     self.out.compacted_at = at;
                 }
@@ -236,8 +246,11 @@ impl Reader {
         let id = msg["id"].as_str().unwrap_or_default().to_string();
         if self.reply.as_ref().is_none_or(|(r, _)| *r != id) {
             self.reply = Some((id.clone(), self.out.conversation.len()));
+            self.reply_own.clear();
         }
+        let before = self.out.conversation.len();
         self.blocks(v, at);
+        self.reply_own.extend(before..self.out.conversation.len());
         let u = &msg["usage"];
         if u.is_object() {
             let f = |k: &str| u[k].as_u64().unwrap_or(0) as u32;
@@ -249,11 +262,13 @@ impl Reader {
                 (true, Some(c)) => {
                     c.ctx = ctx;
                     c.output = output;
+                    c.own = self.reply_own.clone();
                 }
                 _ => {
                     let after = self.reply.as_ref().map_or(0, |(_, a)| *a);
                     self.out.calls.push(Call {
                         after,
+                        own: self.reply_own.clone(),
                         at: at.unwrap_or_default(),
                         ctx,
                         output,
@@ -775,6 +790,40 @@ pub(crate) mod tests {
         assert_eq!(p.calls[0].after, 1);
         assert_eq!(p.calls[0].ctx, 1000);
         assert_eq!(p.calls[0].output, 40);
+    }
+
+    #[test]
+    fn reply_split_by_a_result_keeps_both_calls_as_its_own() {
+        let u = json!({"input_tokens":0,"cache_creation_input_tokens":0,
+            "cache_read_input_tokens":1000,"output_tokens":90});
+        let p = parse_lines(&[
+            assistant(
+                "m1",
+                json!([{"type":"tool_use","id":"a","name":"Bash","input":{"command":"ls"}}]),
+                Some(u.clone()),
+            ),
+            tool_result("a", json!("r1")),
+            assistant(
+                "m1",
+                json!([{"type":"tool_use","id":"b","name":"Bash","input":{"command":"pwd"}}]),
+                Some(u),
+            ),
+            tool_result("b", json!("r2")),
+        ]);
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].own, vec![0, 2]);
+    }
+
+    #[test]
+    fn invalid_utf8_line_does_not_stop_the_read() {
+        let mut bytes = format!("{}\n", user(json!("first"))).into_bytes();
+        bytes.extend_from_slice(b"{\"type\":\"user\",\"x\":\"\xff\xfe\"}\n");
+        bytes.extend_from_slice(format!("{}\n", user(json!("after"))).as_bytes());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        std::fs::write(&path, bytes).unwrap();
+        let p = read(&path).unwrap();
+        assert_eq!(p.conversation.last().unwrap().label, "after");
     }
 
     #[test]

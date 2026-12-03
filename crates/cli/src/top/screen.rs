@@ -585,7 +585,28 @@ impl TopScreen {
                     self.heap = None;
                     TopAction::None
                 }
-                HeapKey::Refresh => TopAction::HeapRefresh(v.row),
+                HeapKey::Refresh => {
+                    // Rows are rebuilt on every snapshot: find the session again.
+                    let key = v.key.clone();
+                    match self
+                        .sessions
+                        .iter()
+                        .position(|s| s.gone_since.is_none() && key_of(&s.row) == key)
+                    {
+                        Some(i) => {
+                            if let Some(v) = &mut self.heap {
+                                v.row = i;
+                            }
+                            TopAction::HeapRefresh(i)
+                        }
+                        None => {
+                            if let Some(v) = &mut self.heap {
+                                v.loaded(Err("the session has ended".into()));
+                            }
+                            TopAction::None
+                        }
+                    }
+                }
             };
         }
         if self.tail.is_some() {
@@ -934,6 +955,29 @@ mod tests {
         // On a subagent row: the session it belongs to.
         s.on_key(key(KeyCode::Down));
         assert_eq!(s.on_key(key(KeyCode::Char('H'))), TopAction::Heap(0));
+    }
+
+    #[test]
+    fn refresh_follows_the_session_not_the_row_index() {
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('H')));
+        // The session list is rebuilt with the viewed session second.
+        let mut rows = two();
+        rows.reverse();
+        s.update(rows, t0());
+        let want = s
+            .sessions
+            .iter()
+            .position(|x| x.row.name == "blog-18")
+            .unwrap();
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('r'))),
+            TopAction::HeapRefresh(want)
+        );
+        // Gone: no refresh, the view says so instead of waiting forever.
+        s.update(vec![], t0() + Duration::minutes(1));
+        assert_eq!(s.on_key(key(KeyCode::Char('r'))), TopAction::None);
+        assert!(s.heap.as_ref().unwrap().state.is_err());
     }
 
     #[test]

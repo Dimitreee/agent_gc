@@ -55,6 +55,9 @@ pub struct Entry {
 pub struct Call {
     /// Conversation entries seen before this reply's own entries.
     pub after: usize,
+    /// Conversation indices of this reply's own entries (text, tool calls),
+    /// which may be interleaved with results of its earlier calls.
+    pub own: Vec<usize>,
     pub at: DateTime<Utc>,
     /// Exact context of the request: input + cache creation + cache read.
     pub ctx: u32,

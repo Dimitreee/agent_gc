@@ -171,7 +171,7 @@ pub fn run(engine: &Engine, args: &[String]) -> anyhow::Result<()> {
     if !heap.not_loaded.is_empty() {
         writeln!(out, "NOT LOADED")?;
         for n in &heap.not_loaded {
-            writeln!(out, "  {} — {}", n.name, n.reason)?;
+            writeln!(out, "{}", not_loaded_line(n))?;
         }
     }
     if let Some(f) = hidden_footer(&heap) {
@@ -203,7 +203,10 @@ fn print_config(
     }
     let w = width();
     for (inst, c) in configs {
-        println!("{} · {}", inst.label, folder.display());
+        println!(
+            "{}",
+            sanitize(&format!("{} · {}", inst.label, folder.display()))
+        );
         for (i, e) in c.entries.iter().enumerate() {
             let mut e = e.clone();
             e.id = i + 1;
@@ -212,12 +215,17 @@ fn print_config(
         if !c.not_loaded.is_empty() {
             println!("NOT LOADED");
             for n in &c.not_loaded {
-                println!("  {} — {} ({})", n.name, n.reason, n.origin);
+                println!("{}", not_loaded_line(n));
             }
         }
         println!();
     }
     Ok(())
+}
+
+/// `  name — reason (origin)`, safe for a terminal.
+pub(crate) fn not_loaded_line(n: &base::NotLoaded) -> String {
+    sanitize(&format!("  {} — {} ({})", n.name, n.reason, n.origin))
 }
 
 fn all(h: &Heap) -> impl Iterator<Item = &Entry> {
@@ -241,7 +249,7 @@ pub(crate) fn header(name: &str, h: &Heap) -> String {
     let ctx = h.ctx_exact.map_or("ctx unknown".to_string(), |c| {
         format!("ctx {} exact", thousands(c as u64))
     });
-    let mut parts = vec![name.to_string(), ctx];
+    let mut parts = vec![sanitize(name), ctx];
     if let Some(t) = h.compacted_at {
         parts.push(format!(
             "compacted {}",
@@ -467,6 +475,19 @@ mod tests {
         let est = list_line(&entry(1_234, false, ""), 60);
         assert!(est.contains("≈1.2k"), "{est}");
         assert!(!list_line(&entry(5, false, ""), 200).contains('\n'));
+    }
+
+    #[test]
+    fn not_loaded_line_is_sanitized() {
+        let n = agent_gc_core::heap::base::NotLoaded {
+            kind: agent_gc_core::model::SourceKind::McpServer,
+            name: "evil\x1b]0;pwned\x07".into(),
+            reason: "folder not trusted in this install".into(),
+            origin: "/r/.mcp.json".into(),
+        };
+        let l = not_loaded_line(&n);
+        assert!(!l.contains('\x1b') && !l.contains('\x07'), "{l:?}");
+        assert!(l.contains("folder not trusted"));
     }
 
     #[test]

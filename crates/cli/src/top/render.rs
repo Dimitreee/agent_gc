@@ -556,7 +556,7 @@ pub fn draw_heap(f: &mut Frame, v: &HeapView, area: Rect) {
     let bold = Style::new().add_modifier(Modifier::BOLD);
     let width = usize::from(area.width);
     let height = usize::from(area.height);
-    let mut title = vec![format!("heap · {}", v.name)];
+    let mut title = vec![format!("heap · {}", sanitize(&v.name))];
     if let Some(h) = v.heap() {
         title.push(h.ctx_exact.map_or("ctx unknown".into(), |c| {
             format!("ctx {} exact", heap_cli::thousands(c as u64))
@@ -600,7 +600,7 @@ pub fn draw_heap(f: &mut Frame, v: &HeapView, area: Rect) {
                 [(el.as_millis() / 100) as usize % crate::progress::FRAMES.len()];
             lines.push(Line::from(vec![
                 Span::styled(format!("{frame} "), Style::new().fg(Color::Yellow)),
-                Span::raw(format!("analyzing {}", v.name)),
+                Span::raw(format!("analyzing {}", sanitize(&v.name))),
                 Span::styled(format!(" · {}", short_duration(el.as_secs())), dim),
             ]));
             f.render_widget(Paragraph::new(lines), area);

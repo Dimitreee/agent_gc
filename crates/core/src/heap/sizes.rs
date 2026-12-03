@@ -12,20 +12,22 @@ use super::{Call, Entry, Kind, Turn};
 ///   entries after the last reply have no turn yet.
 pub fn assign(conversation: &mut [Entry], calls: &[Call]) -> Vec<Turn> {
     let n = conversation.len();
-    // End (exclusive) of each reply's own entries.
-    let ends: Vec<usize> = calls
+    // Each call's own entries: as recorded, or (for calls built without that
+    // record) the run of assistant entries from where the reply started.
+    let own: Vec<Vec<usize>> = calls
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let limit = calls.get(i + 1).map_or(n, |d| d.after.min(n));
-            let mut end = c.after.min(n);
-            while end < limit && matches!(conversation[end].kind, Kind::Assistant | Kind::ToolCall)
-            {
-                end += 1;
+            if !c.own.is_empty() {
+                return c.own.iter().copied().filter(|k| *k < n).collect();
             }
-            end
+            let limit = calls.get(i + 1).map_or(n, |d| d.after.min(n));
+            (c.after.min(n)..limit)
+                .take_while(|k| matches!(conversation[*k].kind, Kind::Assistant | Kind::ToolCall))
+                .collect()
         })
         .collect();
+    let owned: std::collections::HashSet<usize> = own.iter().flatten().copied().collect();
     let mut turns = Vec::with_capacity(calls.len());
     for (i, c) in calls.iter().enumerate() {
         let index = i as u32 + 1;
@@ -34,45 +36,52 @@ pub fn assign(conversation: &mut [Entry], calls: &[Call]) -> Vec<Turn> {
         } else {
             let prev = &calls[i - 1];
             let added = c.ctx as i64 - prev.ctx as i64 - prev.output as i64;
-            (ends[i - 1], Some(added))
+            (prev.after.min(n), Some(added))
         };
-        let inbound = start..c.after.min(n).max(start);
-        for e in &mut conversation[inbound.clone()] {
-            e.turn = Some(index);
+        // What arrived before this reply: entries since the previous reply
+        // started that no reply produced.
+        let inbound: Vec<usize> = (start..c.after.min(n).max(start))
+            .filter(|k| !owned.contains(k))
+            .collect();
+        for k in &inbound {
+            conversation[*k].turn = Some(index);
         }
         if let Some(a) = added.filter(|a| *a >= 0) {
-            share(&mut conversation[inbound.clone()], a as u32);
+            share(conversation, &inbound, a as u32);
         }
-        let own = c.after.min(n)..ends[i];
-        for e in &mut conversation[own.clone()] {
-            e.turn = Some(index);
+        for k in &own[i] {
+            conversation[*k].turn = Some(index);
         }
-        share(&mut conversation[own.clone()], c.output);
+        share(conversation, &own[i], c.output);
+        let mut entries = inbound;
+        entries.extend(&own[i]);
+        entries.sort_unstable();
         turns.push(Turn {
             index,
             at: c.at,
             ctx_exact: c.ctx,
             added,
-            entries: inbound.chain(own).collect(),
+            entries,
         });
     }
     turns
 }
 
-/// Split `total` over `es` in proportion to their estimates; exact when
-/// there is a single entry.
-fn share(es: &mut [Entry], total: u32) {
-    match es.len() {
-        0 => {}
-        1 => {
-            es[0].size = total;
-            es[0].size_exact = true;
+/// Split `total` over the entries at `idx` in proportion to their
+/// estimates; exact when there is a single entry.
+fn share(es: &mut [Entry], idx: &[usize], total: u32) {
+    match idx {
+        [] => {}
+        [one] => {
+            es[*one].size = total;
+            es[*one].size_exact = true;
         }
-        len => {
-            let weight: u64 = es.iter().map(|e| e.size.max(1) as u64).sum();
+        _ => {
+            let weight: u64 = idx.iter().map(|k| es[*k].size.max(1) as u64).sum();
             let mut left = total;
-            for (k, e) in es.iter_mut().enumerate() {
-                let part = if k + 1 == len {
+            for (j, k) in idx.iter().enumerate() {
+                let e = &mut es[*k];
+                let part = if j + 1 == idx.len() {
                     left
                 } else {
                     ((total as u64 * e.size.max(1) as u64) / weight) as u32
@@ -108,6 +117,7 @@ mod tests {
     fn call(after: usize, ctx: u32, output: u32) -> Call {
         Call {
             after,
+            own: vec![],
             at: Utc.timestamp_opt(1_800_000_000 + after as i64, 0).unwrap(),
             ctx,
             output,
@@ -174,6 +184,30 @@ mod tests {
         let mut one = vec![e(Kind::User, 10), e(Kind::Assistant, 30)];
         assign(&mut one, &[call(1, 1000, 90)]);
         assert_eq!((one[1].size, one[1].size_exact), (90, true));
+    }
+
+    #[test]
+    fn interleaved_reply_is_not_exact() {
+        // TC1, TR1, TC2 (same reply as TC1), TR2, then reply 2.
+        let mut c = vec![
+            e(Kind::ToolCall, 10),
+            e(Kind::ToolResult, 100),
+            e(Kind::ToolCall, 10),
+            e(Kind::ToolResult, 300),
+            e(Kind::Assistant, 3),
+        ];
+        let mut c1 = call(0, 1000, 90);
+        c1.own = vec![0, 2];
+        let mut c2 = call(4, 2000, 5);
+        c2.own = vec![4];
+        let turns = assign(&mut c, &[c1, c2]);
+        assert_eq!(c[0].size + c[2].size, 90);
+        assert!(!c[0].size_exact && !c[2].size_exact);
+        assert_eq!((c[0].turn, c[2].turn), (Some(1), Some(1)));
+        assert_eq!((c[1].turn, c[3].turn), (Some(2), Some(2)));
+        assert_eq!(c[1].size + c[3].size, 910);
+        assert!(!c[1].size_exact);
+        assert_eq!(turns[1].added, Some(910));
     }
 
     #[test]
