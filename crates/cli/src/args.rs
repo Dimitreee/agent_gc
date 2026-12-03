@@ -112,13 +112,19 @@ Examples:
     (
         "heap",
         "\
-Usage: agent-gc heap [<session>]               one line per entry of the context
-       agent-gc heap [<session>] --raw         every entry with its raw text
-       agent-gc heap [<session>] --show <id>   one entry raw
-       agent-gc heap [<session>] --grep <text> entries whose raw text contains text
-       agent-gc heap [<session>] --jumps       the 10 turns that added the most
-       agent-gc heap --config [<path>]         what a new session in a folder loads
-       any form with --json                    the same as JSON
+Usage: agent-gc heap [<session>] [--raw | --show <id> | --grep <text> |
+                                  --jumps] [--json]
+       agent-gc heap --config [<path>] [--json]
+
+What is in one session's context right now, one line per entry.
+
+Options:
+  --raw            every entry with its raw text
+  --show <id>      one entry raw
+  --grep <text>    entries whose raw text contains text
+  --jumps          the 10 turns that added the most
+  --config [path]  what a new session in a folder loads
+  --json           the same as JSON
 
 <session> is a name as in `agent-gc top`, a session id prefix (4+ chars), a
 pid, or a transcript path. Without one: the most recently active session in
