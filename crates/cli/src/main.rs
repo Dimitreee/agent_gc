@@ -332,8 +332,11 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
 fn build_cache_announcement(
     items: &[agent_gc_core::model::GarbageItem],
     announced: bool,
+    interactive: bool,
 ) -> Option<String> {
-    if announced {
+    // Said only to someone who is reading: a script's or an agent's `scan`
+    // must not count as the person having been told.
+    if announced || !interactive {
         return None;
     }
     let caches: Vec<_> = items
@@ -350,7 +353,7 @@ fn build_cache_announcement(
         )
     };
     Some(format!(
-        "New: build caches (CACHEDIR.TAG) made by agent sessions that have ended are now quarantined for 24 hours, then deleted{now}. A cache comes back by itself when its session returns; agent-gc restore brings one back by hand. Caches in a repository's main checkout are only listed."
+        "New: build caches (CACHEDIR.TAG) made by agent sessions that have ended are now quarantined for 24 hours (sooner if they would take more than a tenth of the free disk space), then deleted{now}. A cache comes back by itself when its session returns; agent-gc restore brings one back by hand. Caches in a repository's main checkout are only listed."
     ))
 }
 
@@ -359,7 +362,8 @@ fn build_cache_announcement(
 /// nothing is collected before a person has seen the line.
 fn announce_build_caches(engine: &Engine, items: &[agent_gc_core::model::GarbageItem]) {
     let announced = engine.store.settings().build_cache_announced;
-    if let Some(text) = build_cache_announcement(items, announced) {
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if let Some(text) = build_cache_announcement(items, announced, interactive) {
         println!("{text}");
         let _ = engine.store.update_settings(|s| {
             s.build_cache_announced = true;
@@ -870,15 +874,18 @@ mod tests {
             item(GarbageKind::BuildCache, 1_500_000_000),
             item(GarbageKind::TmpDir, 9_000_000_000),
         ];
-        let text = build_cache_announcement(&items, false).unwrap();
+        let text = build_cache_announcement(&items, false, true).unwrap();
         assert!(text.starts_with("New: build caches"), "{text}");
         assert!(text.contains("2 caches, 4.5 GB now"), "{text}");
         assert!(text.contains("24 hours"), "{text}");
         assert!(text.contains("agent-gc restore"), "{text}");
         assert!(text.contains("main checkout are only listed"), "{text}");
-        assert_eq!(build_cache_announcement(&items, true), None);
+        assert_eq!(build_cache_announcement(&items, true, true), None);
+        // Nobody is reading: not said, and so not counted as said.
+        assert_eq!(build_cache_announcement(&items, false, false), None);
+        assert!(text.contains("sooner"), "{text}");
         // Nothing to collect yet: still said once, without numbers.
-        let none = build_cache_announcement(&[], false).unwrap();
+        let none = build_cache_announcement(&[], false, true).unwrap();
         assert!(!none.contains("caches,"), "{none}");
         assert!(none.contains("24 hours"), "{none}");
     }

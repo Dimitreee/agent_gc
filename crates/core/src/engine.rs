@@ -548,16 +548,18 @@ impl Engine {
             .filter(|i| i.agent == AgentKind::Claude)
             .map(|i| i.config_dir.clone())
             .collect();
-        // Caches in main checkouts are only listed: people build there by hand.
-        for (main_checkout, auto) in [(false, settings.build_cache_announced), (true, false)] {
+        // Only caches in linked worktrees and sessions' temp directories may
+        // go by themselves; the rest is listed: people build there by hand.
+        for (listed_only, auto) in [(false, settings.build_cache_announced), (true, false)] {
             heaps.push(Box::new(BuildCacheHeap {
                 config_dirs: claude_dirs.clone(),
                 tmp_root: self.tmp_root(),
                 home: self.home.clone(),
-                main_checkout,
+                listed_only,
                 auto,
                 born: crate::artifacts::birth_time,
                 index_path: Some(self.store.root().join("session_dirs.json")),
+                memo: Default::default(),
             }));
         }
         let may_switch_off = settings.auto_switch_off_confirmed;
@@ -724,12 +726,17 @@ impl Engine {
             .filter(|(_, i)| i.agent == AgentKind::Claude)
             .map(|(_, i)| i.config_dir)
             .collect();
-        let (ids, cwds, _) =
+        let live =
             crate::gc::heaps::build_cache::live_sessions(&config_dirs, &self.procs.list_light());
         let mut back = Vec::new();
         for e in held {
             let original = Path::new(&e.original);
-            if !crate::gc::heaps::build_cache::wanted(original, &e.sessions, &ids, &cwds)
+            let wanted =
+                crate::gc::heaps::build_cache::wanted(original, &e.sessions, &live.ids, &live.cwds);
+            // Not into a directory that is gone (its worktree may be in the
+            // graveyard too), and not over a cache that was rebuilt.
+            if !wanted
+                || !original.parent().is_some_and(|p| p.is_dir())
                 || std::fs::symlink_metadata(original).is_ok()
             {
                 continue;
@@ -1594,7 +1601,7 @@ mod tests {
         let config = e.scan().installs[0].install.config_dir.clone();
         let wt = home.join("wt");
         fs::create_dir_all(wt.join("target")).unwrap();
-        fs::write(wt.join(".git"), "gitdir: /x\n").unwrap();
+        fs::write(wt.join(".git"), "gitdir: /r/.git/worktrees/wt\n").unwrap();
         fs::write(
             wt.join("target/CACHEDIR.TAG"),
             format!("{}\n", crate::artifacts::CACHE_SIGNATURE),
@@ -1605,10 +1612,12 @@ mod tests {
         fs::create_dir_all(config.join("projects/p")).unwrap();
         fs::write(
             config.join("projects/p/s1.jsonl"),
+            // It started an hour ago and was at work until just now.
             format!(
-                "{{\"cwd\":\"{}\",\"timestamp\":\"{}\"}}\n",
+                "{{\"cwd\":\"{0}\",\"timestamp\":\"{1}\"}}\n{{\"cwd\":\"{0}\",\"timestamp\":\"{2}\"}}\n",
                 wt.display(),
-                started.to_rfc3339()
+                started.to_rfc3339(),
+                chrono::Utc::now().to_rfc3339()
             ),
         )
         .unwrap();
@@ -1726,6 +1735,17 @@ mod tests {
         assert!(e.restore_returned().is_empty());
         assert!(cache.join("new").exists());
         assert!(!cache.join("blob").exists());
+        assert_eq!(e.graveyard().list().len(), 1);
+    }
+
+    #[test]
+    fn a_cache_whose_directory_is_gone_is_not_restored() {
+        let f = build();
+        let (e, config, cache) = with_quarantined_cache(f._home.path());
+        session_file(&config, 77, "s1", Path::new("/elsewhere"));
+        fs::remove_dir_all(cache.parent().unwrap()).unwrap();
+        assert!(e.restore_returned().is_empty());
+        assert!(!cache.parent().unwrap().exists());
         assert_eq!(e.graveyard().list().len(), 1);
     }
 

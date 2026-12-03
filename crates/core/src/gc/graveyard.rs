@@ -268,6 +268,14 @@ impl Graveyard {
         self.save(&e)
     }
 
+    /// Record a quarantined build cache's sessions and what it takes on disk.
+    pub fn tag_cache(&self, id: &str, sessions: &[String], bytes: u64) -> Result<()> {
+        let mut e = self.load(id)?;
+        e.sessions = sessions.to_vec();
+        e.bytes = bytes;
+        self.save(&e)
+    }
+
     /// Suspend a process; it is ended once the entry expires.
     pub fn put_process(
         &self,

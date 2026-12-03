@@ -54,7 +54,9 @@ fn look(
         .filter_map(|t| Some((t.clone(), with_scratchpad(state.index.get(t)?, tmp_root))))
         .collect();
     let dirs: Vec<SessionDirs> = sessions.iter().map(|(_, s)| s.clone()).collect();
-    let found = attribute(&dirs, home, &born);
+    // Every session asked about is a live one: what is made now is its.
+    let open = dirs.iter().map(|s| s.session_id.clone()).collect();
+    let found = attribute(&dirs, home, &born, &open);
     let now = Instant::now();
     state
         .sizes

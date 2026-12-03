@@ -154,3 +154,24 @@ session end without changing the source of truth.
   Hermes can be added; verify whether their session records carry `cwd`.
 - Tests: the collector over a fake session + cache (born before / after,
   shared, live cwd, return, cap order), and a `top` render test for `DISK`.
+
+## Amendments after the whole-branch review (2026-12-04)
+
+- **Automatic only in agents' own places.** A positive test replaces "not a
+  main checkout": automatic collection needs a linked git worktree (`.git`
+  file pointing into `worktrees/`) or the session's temp directory. A
+  submodule or a directory outside any repository is report-only.
+- **Upper bound on attribution.** A session that has ended owns only what
+  was born between its first line and five minutes after its last; a session
+  that runs (or may run) still owns what is made now.
+- **Liveness fails closed.** A Claude Code process that no readable session
+  file accounts for makes every session's caches "unknown", which is kept.
+- **In use = someone in the cache's checkout**, not only in the directory it
+  sits in (a nested `app/src-tauri/target` is kept by a shell at the
+  worktree root).
+- A virtual environment (`pyvenv.cfg`) is never a cache, tagged or not.
+- The announcement counts only when printed to a terminal.
+- Automatic restore never recreates a directory that is gone.
+- Sizes are allocated blocks with hard links counted once; the graveyard's
+  share of free space is counted from them. When caches exceed that share,
+  the oldest are deleted before 24 hours: the notice and the docs say so.
