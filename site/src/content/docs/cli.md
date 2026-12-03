@@ -48,7 +48,7 @@ agent-gc log --json                   # one JSON object per line
 agent-gc log --daemon                 # the background service's own log
 ```
 
-Every entry has the time, the action (`stop`, `end`, `quarantine`, `trash`, `delete`, `reclaim`, `worktree`, `switch-off`, `restore`, …), what it was and, for processes, the full command line, why it was taken and how it ended (`ended (SIGTERM)`, `killed (SIGKILL after 5 s)`, `already gone`, `resumed by someone else; left running`). Filters: `--since 30m|2h|3d|1w|<date>`, `--processes`, `--files`, `--sources`, `--action <a,b>`, `--grep <text>`, `-n <count>`, `--all`. The journal is rotated at 4 MB, one older file is kept.
+Every entry has the time, the action (`stop`, `end`, `quarantine`, `trash`, `delete`, `reclaim`, `worktree`, `switch-off`, `restore`, `restore-cache`, …), what it was and, for processes, the full command line, why it was taken and how it ended (`ended (SIGTERM)`, `killed (SIGKILL after 5 s)`, `already gone`, `resumed by someone else; left running`). Filters: `--since 30m|2h|3d|1w|<date>`, `--processes`, `--files`, `--sources`, `--action <a,b>`, `--grep <text>`, `-n <count>`, `--all`. The journal is rotated at 4 MB, one older file is kept.
 
 ## agent-gc auto
 
@@ -90,8 +90,8 @@ agent-gc notify off
 ## agent-gc top
 
 ```sh
-agent-gc top             # live view like htop: sessions and subagents, CPU, memory, context; sort, filter, end
-agent-gc top --json      # one snapshot: account limits and the session tree
+agent-gc top             # live view like htop: sessions and subagents, CPU, memory, disk, context; sort, filter, end
+agent-gc top --json      # one snapshot: account limits, build caches held, and the session tree
 ```
 
 See [agent-gc top](/agent_gc/features/top/).

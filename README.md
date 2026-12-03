@@ -11,7 +11,7 @@ Agent GC is a small tray app for macOS and Linux that
 - **measures** what a session start really costs, from your agent's own transcripts;
 - **shows where it goes**: every plugin, skill, MCP server and hook, heaviest first, with notes like *duplicate*, *not connecting*, *unused 30 days*, *loaded while disabled*;
 - lets you **switch any of them off and back on**, or everything unused for 30 days at once — nothing is deleted, every config edit is backed up first. Once you turn on automatic mode, sources unused for 30 days are switched off for you, and each one can be brought back in one step;
-- **quietly cleans up** what agents leave behind: old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees. Everything it removes stays restorable for a while (temp files a day, the rest a week; orphaned processes are paused for an hour first).
+- **quietly cleans up** what agents leave behind: old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees, and the build caches (a cargo `target/`, say) of agent sessions that have ended. Everything it removes stays restorable for a while (temp files and build caches a day, the rest a week; orphaned processes are paused for an hour first).
 
 Nothing leaves your machine. No telemetry, no network calls of its own. To look around it runs `git`, `ps` and, to count their tools, your configured stdio MCP servers (a repository's `.mcp.json` servers only in folders you trusted in Claude Code; remote servers are never contacted). A server started through `npx`/`uvx` may download its package, as it would in your agent. Opt-in features also run your own status line command (`limits`), `osascript`/`tmux` to type into a session you chose (`top`), and `launchctl`/`systemctl` for the login service (`auto on`).
 
@@ -49,7 +49,7 @@ Every green build of `main` is published as a release; checksums are in `SHA256S
 ## What it won't do without asking
 
 - **Nothing is removed or switched off** until you confirm automatic mode once (**Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`).
-- **Everything is reversible**: removed items stay restorable for a while (temp files a day, the rest a week), and a switched-off source can be switched back on at any time.
+- **Everything is reversible**: removed items stay restorable for a while (temp files and build caches a day, the rest a week), and a switched-off source can be switched back on at any time.
 - **It never kills an agent session**, never touches agent memory and never deletes a config.
 
 The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee.github.io/agent_gc/features/cleaning/).
@@ -63,7 +63,7 @@ The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee
 - [Quick start](https://dimitreee.github.io/agent_gc/quick-start/) — install, see your own start cost, switch something off, in five minutes
 - [Start cost & context sources](https://dimitreee.github.io/agent_gc/features/start-cost/) — what the notes mean, switching off and back on, per-installation budget
 - [Repository budget](https://dimitreee.github.io/agent_gc/features/repo-budget/) — `.agent-gc.toml`: how many tokens a session in this repo should cost
-- [agent-gc top](https://dimitreee.github.io/agent_gc/features/top/) — live view of running Claude Code sessions and subagents, plan limits per session, why a stalled session is stuck
+- [agent-gc top](https://dimitreee.github.io/agent_gc/features/top/) — live view of running Claude Code sessions and subagents, what each holds on disk in build caches, plan limits per session, why a stalled session is stuck
 - [agent-gc sched](https://dimitreee.github.io/agent_gc/features/sched/) — warn and stop stuck or runaway agents
 - [CLI reference](https://dimitreee.github.io/agent_gc/cli/) — every command and flag
 - [How it works](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's design, safety argument and evaluation

@@ -30,7 +30,7 @@ agent-gc scan
 
 - The first line is what every new session costs before you type anything, measured from your agent's own transcripts.
 - Each line below is one context source — a plugin, skill, MCP server or hook — heaviest first, with notes like *unused 30 days* or *duplicate*. [What the notes mean](/agent_gc/features/start-cost/#see-where-it-goes).
-- The last line is what Agent GC could clean up: old temp dirs, interrupted plugin installs, orphaned processes, merged worktrees.
+- The last line is what Agent GC could clean up: old temp dirs, interrupted plugin installs, orphaned processes, merged worktrees, build caches of sessions that have ended.
 
 Nothing has been changed yet. `scan` only looks.
 
