@@ -71,9 +71,8 @@ fn end_session(pid: u32, start_time: u64) -> String {
         .find(|p| p.pid == pid && p.start_time == start_time);
     match alive {
         None => "the session had already ended".into(),
-        Some(p) if !agent_gc_core::procs::is_agent(&p) => {
-            format!("pid {pid} is not an agent session; left alone")
-        }
+        // The engine checks again: an agent process, or a Hermes process that
+        // runs this one session only.
         Some(_) => match Engine::system().and_then(|e| e.terminate_session(pid, start_time)) {
             Ok(()) => format!("ended pid {pid}"),
             Err(e) => format!("could not end pid {pid}: {e:#}"),
@@ -415,11 +414,19 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
         "agent-gc top needs a terminal; use agent-gc top --json"
     );
     let mut src = sources(engine);
-    src.installs.retain(|i| i.agent == AgentKind::Claude);
+    src.installs
+        .retain(|i| matches!(i.agent, AgentKind::Claude | AgentKind::Hermes));
     let installs = src.installs.clone();
     let watched: Vec<PathBuf> = installs
         .iter()
-        .flat_map(|i| [i.config_dir.join("sessions"), i.config_dir.join("projects")])
+        .flat_map(|i| match i.agent {
+            // Session leases, and state.db's write-ahead log (titles, turns).
+            AgentKind::Hermes => [
+                i.config_dir.join("runtime"),
+                i.config_dir.join("state.db-wal"),
+            ],
+            _ => [i.config_dir.join("sessions"), i.config_dir.join("projects")],
+        })
         .collect();
     let watcher = FsWatcher::new(&watched).ok();
     let mut top = Top::new();
@@ -663,7 +670,9 @@ pub(crate) mod fixtures {
     ) -> SessionRow {
         SessionRow {
             install_id: "claude:~/.claude".into(),
+            agent: AgentKind::Claude,
             pid: Some(pid),
+            shared_pid: false,
             tty: Some(format!("ttys0{pid}")),
             session_id: Some(format!("sid-{pid}")),
             name: name.into(),

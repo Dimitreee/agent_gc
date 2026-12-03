@@ -405,6 +405,8 @@ mod tests {
     fn row(status: &str, silent_secs: i64, pending: Option<PendingTool>) -> SessionRow {
         SessionRow {
             install_id: "i".into(),
+            agent: crate::model::AgentKind::Claude,
+            shared_pid: false,
             pid: Some(100),
             tty: None,
             session_id: Some("s".into()),
