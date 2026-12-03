@@ -17,7 +17,7 @@ Nothing leaves your machine. No telemetry, no network calls of its own. To look 
 
 Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`), **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers) and **Hermes Agent** (`$HERMES_HOME`: start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, live sessions in `agent-gc top`). Cursor and Gemini CLI are next.
 
-**How it works:** [Agent GC: a garbage collector for what coding agents leave behind](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's model (roots, one mark function, a barrier, generations, a pacer), the restorable quarantine, live mode, and how it is tested.
+**How it works:** [Agent GC: a garbage collector for what coding agents leave behind](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's model (roots, one mark function, a re-check before every action), the restorable quarantine that makes it safe, live mode, how it is tested, and which runtime GC terms it borrows and how loosely.
 
 **Read the write-up on dev.to:** [I wrote a garbage collector for what my coding agents leave behind](https://dev.to/dimitreee/i-wrote-a-garbage-collector-for-what-my-coding-agents-leave-behind-45ak) — the shorter, story-style version.
 

@@ -10,9 +10,11 @@ People who use coding agents such as Claude Code every day build up two kinds of
 - **Context.** Every session starts by loading plugins, skills, MCP tool definitions, hooks and instruction files. On the author's machine, the first reply of a session cost about 55k tokens before the user typed a word. Much of that came from duplicates, servers that never connect, and tools that had not been called for a month.
 - **Leftovers on the machine.** Temp directories, interrupted plugin installs, superseded plugin versions, old transcripts, merged git worktrees, and MCP server processes that outlive the agent that started them.
 
-Agent GC treats the second problem as garbage collection in the runtime sense:
-- there is a root set, a mark phase with a single set of rules, a write barrier, generations and a pacer;
-- unlike a language runtime, nothing is freed immediately. Everything goes through a quarantine from which it can be restored.
+Agent GC treats the second problem as garbage collection, with vocabulary borrowed from language runtimes: a root set, a mark phase with a single set of rules, and collection paced by time and disk pressure. The analogy has a limit, and the design is built around it:
+- a runtime's mutator cooperates with its collector (barriers run on every pointer write); coding agents do not, so Agent GC can only observe them from outside and re-check its facts right before acting;
+- that cannot close every race, so the real safety guarantee is elsewhere: nothing is freed immediately. Everything goes through a quarantine from which it can be restored. A language runtime has no equivalent of an undoable free.
+
+§11 maps each borrowed term to the mechanism it stands for here.
 
 For the first problem it measures the real start cost of each session from the agent's own transcripts, and offers a reversible switch for every source of that context.
 
@@ -54,7 +56,7 @@ flowchart TB
     Roots --> M{mark}
     Heaps -- "objects + facts" --> M
     M -- dead --> PL[plan: budget, order]
-    PL --> B{{"barrier: refresh + mark again"}}
+    PL --> B{{"revalidate: refresh + mark again"}}
     B -- still dead --> Q[("graveyard<br/>(quarantine)")]
     Q -- TTL --> X[reclaim]
     Q -- user --> U[restore]
@@ -71,7 +73,7 @@ The collector is a pipeline:
   A heap never decides that something should be removed.
 - **Mark.** One function judges every object against the snapshot (§4).
 - **Plan.** Dead objects are ordered by benefit (processes first, then by size) within a per-tick budget of 200 objects, and 5 s for young collections.
-- **Barrier.** Right before acting, the heap re-reads the object's facts, the process table is refreshed, and mark runs again (§5).
+- **Revalidation.** Right before acting, the heap re-reads the object's facts, the process table is refreshed, and mark runs again (§5).
 - **Quarantine and reclaim.** The object moves to the graveyard, and is finally deleted when its time is up (§6).
 
 Adding support for another agent means adding heaps; the core does not change.
@@ -101,10 +103,12 @@ flowchart TD
    - `Key(k)` is reachable if a configuration file references `k`. If any such file could not be read, every key counts as referenced.
    - `Process{pid, start}` means there is nothing to collect if no process with that pid *and* start time exists. The start time guards against pid reuse.
 3. **Idle time.** The object must be untouched for the heap's `min_idle`. If there is no `last_touch`, the object is alive.
-4. **Agent epoch.** This is the equivalent of snapshot-at-the-beginning. Let `quiescent = max(last_touch, dead_since)`. If any running agent started at or before `quiescent`, the object stays alive, because that agent may have started using it before it went quiet. This one rule covers three cases:
+4. **Agent epoch.** Let `quiescent = max(last_touch, dead_since)`. If any running agent started at or before `quiescent`, the object stays alive, because that agent may have started using it before it went quiet. This one rule covers three cases:
    - a temp directory of a running session;
    - a transcript it may still append to;
    - a plugin version it loaded before an update.
+
+   The rule is deliberately conservative. It does not know *which* agent uses an object, so any agent that started early enough keeps it, much like ambiguous roots in a conservative runtime collector. A session left open for a week therefore keeps the temp directories of sessions that ended during that week. Measured on the author's machine (5 running sessions, the oldest 3.5 days old), the rule kept 3 empty temp directories alive that would otherwise be dead, one of them correctly. Temp directories, transcripts and edit history carry their session's id, so they could be held by their own session alone; that is a possible refinement, not a current problem.
 5. **Tenure.** Some heaps require an object to *look* dead continuously for a period. `dead_since` is stored per object, and it resets as soon as the object looks alive again.
 
 The heaps and their policies:
@@ -135,7 +139,7 @@ What each heap collects, and when it counts as garbage:
 - **worktree**: `Garbage` only if clean **and** HEAD is an ancestor of the default branch
 - **worktree records**: `git worktree prune` for records whose directory is gone
 
-## 5. The barrier
+## 5. Revalidation before acting
 
 Agents keep working while the collector runs. Between mark and action:
 - a worktree may get a new commit;
@@ -149,6 +153,8 @@ Before every action, the heap's `refresh` re-reads the object's facts. Examples:
 
 The process table is refreshed at most once a second, and `mark` runs again with the stored `dead_since`. If anything changed, the object is skipped silently. Ending up alive is not an error.
 
+This is not a write barrier in the runtime sense: agents run no code for the collector, so a short window remains between the re-check and the action (a rename, a `SIGSTOP`). The quarantine of §6 is what makes an action taken in that window recoverable.
+
 ## 6. The graveyard: quarantine before reclaim
 
 Nothing Agent GC collects automatically is freed right away.
@@ -158,7 +164,7 @@ stateDiagram-v2
     [*] --> Alive
     Alive --> Dead: mark
     Dead --> Alive: facts change
-    Dead --> Quarantined: barrier passes
+    Dead --> Quarantined: revalidation passes
     Quarantined --> Alive: restore
     Quarantined --> Reclaimed: TTL expires / disk pressure / size cap
     Reclaimed --> [*]
@@ -175,13 +181,13 @@ stateDiagram-v2
 
 The cost is that disk space is freed later. Reports therefore count *freed* bytes and *held* bytes separately.
 
-## 7. Generations, the pacer and live mode
+## 7. Two cadences and live mode
 
 Garbage dies at different speeds.
 - **Young garbage** (temp directories, orphaned helpers) is cheap to find and appears with every session.
 - **Old garbage** (transcripts, plugin versions, worktrees) needs more work to judge (`git`, sizes) and appears slowly.
 
-The pacer collects young garbage every 15 minutes and old garbage daily, and does an extra old collection when the home volume has less than 10 % or 5 GB free.
+Without live mode, young garbage is collected every 15 minutes and old garbage daily, with an extra old collection when the home volume has less than 10 % or 5 GB free. "Young" and "old" name these two cadences, chosen per heap; unlike a generational runtime collector, objects are never promoted from one to the other. The disk trigger is closer to a memory limit (Go's `GOMEMLIMIT`) than to a pacer with feedback.
 
 **Live mode** (`agent-gc auto on`) replaces the timer with events. It runs as a login service (a LaunchAgent on macOS, a systemd user unit on Linux) and inside the menu bar app.
 
@@ -195,7 +201,7 @@ sequenceDiagram
     K-->>L: agent pid exited
     L->>L: wait 2 s (helpers get re-parented)
     L->>E: collect(young)
-    E->>E: snapshot, mark, barrier
+    E->>E: snapshot, mark, revalidate
     E->>G: SIGSTOP orphaned helper, write manifest
     L->>E: next_due()
     E-->>L: earliest deadline and its generation
@@ -296,7 +302,7 @@ The result is a warning, never a lever: it appears in `scan`, in the tray (repos
 
 Agent GC differs in five ways:
 - **Identity, not names.** A process is an orphan only if Agent GC saw it as a direct child of an agent, or its command line equals a configured MCP server exactly. Name patterns such as "anything with `mcp` in its arguments" also match a user's own detached servers.
-- **One decision point with a barrier.** Every fact is re-read right before acting.
+- **One decision point with revalidation.** Every fact is re-read right before acting.
 - **The agent epoch.** A file a running session may still use is kept even when it looks old.
 - **Restorable quarantine for processes and worktrees, not only files.** A suspended process can be resumed; a worktree comes back whole because its git record is locked while it is away.
 - **Event-driven.** Helpers are suspended seconds after their agent exits, not on the next timer.
@@ -315,14 +321,20 @@ Agent GC works one level earlier: what gets *loaded* before the conversation sta
 
 **Agent memory.** The [wGrow field note](https://wgrow.com/field-notes/agent-memory-needs-garbage-collection-jobs/) argues for deterministic retention classes and keep-newer deduplication rather than LLM judgment. This is the direction we expect to take for memory files, which v1 deliberately leaves alone.
 
-**Runtime garbage collectors.** The vocabulary and much of the structure come from tracing collectors:
-- roots and reachability;
-- snapshot-at-the-beginning marking with a write barrier;
-- generational collection;
-- Go's pacer;
-- G1's benefit-first ordering.
+**Runtime garbage collectors.** The vocabulary comes from tracing collectors. Some terms carry over closely, others only loosely:
 
-The main departure is that "free" means "quarantine" here, because a mistaken free deletes a person's work, not a few bytes of heap.
+| Term | In a language runtime | In Agent GC | How close |
+|---|---|---|---|
+| Roots, reachability | Trace the object graph from roots | Check each object's anchors directly against the snapshot (depth 1, no graph) | Close |
+| Mark | Trace and mark live objects | One function judges each object | Close in role: the single decision point |
+| Revalidation (§5) | A write or load barrier, run by the mutator on every pointer access | The collector re-reads facts before acting; agents run nothing | Different mechanism, same purpose |
+| Agent epoch (§4) | Snapshot-at-the-beginning keeps what was reachable when marking started | Any agent started early enough keeps an object | Closer to conservative (ambiguous) roots |
+| Young / old (§7) | Generations, promotion, remembered sets | Two collection cadences per heap, no promotion | Loose |
+| Disk trigger (§7) | A pacer with feedback (Go), or a memory limit (`GOMEMLIMIT`) | Collect old garbage early when disk is low | Like a memory limit |
+| Plan order (§3) | G1 collects the regions with the most garbage first, within a pause budget | Processes first, then by size, within 200 objects and 5 s | Close |
+| Unused for 30 days (§8) | Soft references, cleared by age under pressure | Context sources switched off after 30 days unused | An eviction policy, not reachability |
+
+The main departure is that "free" means "quarantine" here, because a mistaken free deletes a person's work, not a few bytes of heap. That quarantine, not the re-check, is the core of the safety argument.
 
 ## 12. Source
 
