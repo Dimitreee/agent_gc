@@ -1,6 +1,7 @@
 //! `agent-gc top`: live tree of Claude Code sessions and their subagents, with
 //! keys to jump to a session's terminal and to type into it.
 
+mod heap_view;
 mod render;
 mod screen;
 mod tail;
