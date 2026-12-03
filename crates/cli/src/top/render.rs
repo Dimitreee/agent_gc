@@ -73,6 +73,7 @@ enum Col {
     Pid,
     Cpu,
     Mem,
+    Disk,
     Ctx,
     Share,
     Growth,
@@ -83,10 +84,11 @@ enum Col {
 }
 
 impl Col {
-    const ALL: [Col; 10] = [
+    const ALL: [Col; 11] = [
         Col::Pid,
         Col::Cpu,
         Col::Mem,
+        Col::Disk,
         Col::Ctx,
         Col::Share,
         Col::Growth,
@@ -96,9 +98,10 @@ impl Col {
         Col::Ago,
     ];
     /// Dropped first to last when the terminal is narrow.
-    const DROP: [Col; 7] = [
+    const DROP: [Col; 8] = [
         Col::Model,
         Col::Cmp,
+        Col::Disk,
         Col::Growth,
         Col::Mem,
         Col::Cpu,
@@ -111,6 +114,7 @@ impl Col {
             Col::Pid => "PID",
             Col::Cpu => "%CPU",
             Col::Mem => "MEM",
+            Col::Disk => "DISK",
             Col::Ctx => "CTX",
             Col::Share => "5h",
             Col::Growth => "+10m",
@@ -126,6 +130,7 @@ impl Col {
             Col::Pid => 6,
             Col::Cpu => 5,
             Col::Mem => 5,
+            Col::Disk => 5,
             Col::Ctx => 14, // "713k ████████"
             Col::Share => 5,
             Col::Growth => 6,
@@ -146,6 +151,7 @@ impl Col {
             Col::Pid => SortKey::Pid,
             Col::Cpu => SortKey::Cpu,
             Col::Mem => SortKey::Mem,
+            Col::Disk => SortKey::Disk,
             Col::Ctx => SortKey::Ctx,
             Col::Share => SortKey::Share,
             Col::Growth => SortKey::Growth,
@@ -194,6 +200,7 @@ struct Cells {
     pid: String,
     cpu: String,
     mem: String,
+    disk: String,
     ctx: String,
     bar: String,
     ctx_style: Style,
@@ -213,6 +220,7 @@ impl Cells {
                 Col::Pid => &self.pid,
                 Col::Cpu => &self.cpu,
                 Col::Mem => &self.mem,
+                Col::Disk => &self.disk,
                 Col::Ctx => {
                     v.push(Span::styled(
                         format!("{:>5} {} ", self.ctx, fit(&self.bar, 8)),
@@ -244,6 +252,17 @@ fn mem(b: u64) -> String {
         format!("{:.0}M", b / (K * K))
     } else {
         format!("{:.0}K", b / K)
+    }
+}
+
+/// What the session holds in build caches: `4.9G`, blank for nothing or a
+/// session whose transcript is unknown, `…` until it is measured.
+fn disk_cell(row: &SessionRow, gone: bool) -> String {
+    match row.disk {
+        Some(0) => String::new(),
+        Some(b) => mem(b),
+        None if row.transcript_known && !gone => "…".into(),
+        None => String::new(),
     }
 }
 
@@ -400,6 +419,9 @@ fn summary(s: &TopScreen) -> String {
     if !stats.is_empty() {
         parts.push(format!("cpu {cpu:.0}%"));
         parts.push(format!("mem {}", mem(rss)));
+    }
+    if let Some(d) = s.disk_total.filter(|d| *d > 0) {
+        parts.push(format!("disk {}", mem(d)));
     }
     format!("agent-gc top · {}", parts.join(" · "))
 }
@@ -819,6 +841,7 @@ fn draw_tree(
                         pid: row.pid.map_or(String::new(), |p| p.to_string()),
                         cpu,
                         mem,
+                        disk: disk_cell(row, shown.gone_since.is_some()),
                         ctx,
                         bar,
                         ctx_style: load_style(row.load),
@@ -1113,6 +1136,42 @@ mod tests {
         let head = t.lines().position(|l| l.contains("~/.claude-work"));
         let cols = t.lines().position(|l| l.contains("SESSION / AGENT"));
         assert!(head < cols, "{t}");
+    }
+
+    #[test]
+    fn disk_column_is_shown() {
+        let mut s = TopScreen::new(two(), t0());
+        s.sessions[0].row.disk = Some(5_261_334_938);
+        s.sessions[0].row.transcript_known = true;
+        s.sessions[1].row.disk = None;
+        s.sessions[1].row.transcript_known = true;
+        let t = text(&s);
+        let titles = t.lines().find(|l| l.contains("SESSION / AGENT")).expect(&t);
+        let (mem, disk, ctx) = (
+            titles.find("MEM").unwrap(),
+            titles.find("DISK").expect(titles),
+            titles.find("CTX").unwrap(),
+        );
+        assert!(mem < disk && disk < ctx, "{titles}");
+        assert!(t.contains(" 4.9G "), "{t}");
+        // Not measured yet: the same mark as an unsampled CPU.
+        let other = t.lines().find(|l| l.contains("notes-46")).expect(&t);
+        assert!(other.contains(" …  180k"), "{other}");
+    }
+
+    #[test]
+    fn header_sums_disk() {
+        let mut s = TopScreen::new(two(), t0());
+        assert!(!text(&s).lines().next().unwrap().contains("disk"));
+        s.disk_total = Some(12 * 1024 * 1024 * 1024);
+        let t = text(&s);
+        assert!(t.lines().next().unwrap().contains("disk 12.0G"), "{t}");
+    }
+
+    #[test]
+    fn disk_can_be_sorted_by() {
+        assert!(SortKey::ALL.contains(&SortKey::Disk));
+        assert_eq!(SortKey::Disk.title(), "DISK");
     }
 
     #[test]

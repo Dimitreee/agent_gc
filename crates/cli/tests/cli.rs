@@ -469,6 +469,10 @@ fn top_json_has_limits_and_sessions() {
     assert_eq!(s["name"], "fixture-name");
     assert_eq!(s["stats"]["ctx_tokens"], 1234);
     assert_eq!(s["stats"]["compactions"], 0);
+    // The fixture transcript names no directory: what it holds is unknown;
+    // the total is measured, and nothing is held.
+    assert!(s["disk"].is_null() && s.get("disk").is_some(), "{stdout}");
+    assert_eq!(v["disk_total"], 0, "{stdout}");
     // No limits snapshot: the share is relative to local usage.
     assert_eq!(s["share_5h"]["Relative"], 100.0, "{s}");
     assert!(s.get("stall").is_some(), "{s}");
