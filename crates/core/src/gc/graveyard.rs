@@ -22,6 +22,8 @@ use crate::procs::ProcessTable;
 /// Temp files are garbage by nature: keep them a day.
 pub const TTL_TEMP: Duration = Duration::from_secs(86400);
 pub const TTL_FILES: Duration = Duration::from_secs(7 * 86400);
+/// A build cache can be rebuilt: a day is for the session that comes back.
+pub const TTL_CACHE: Duration = Duration::from_secs(24 * 3600);
 pub const TTL_PROCESS: Duration = Duration::from_secs(3600);
 /// A switched-off context source can be switched back on for a month.
 pub const TTL_SOURCE: Duration = Duration::from_secs(30 * 86400);
@@ -54,6 +56,9 @@ pub struct Entry {
     /// the entry is the record that lets the user switch it back on.
     #[serde(default)]
     pub source: Option<SourceRef>,
+    /// For a build cache: ids of the sessions it was made in.
+    #[serde(default)]
+    pub sessions: Vec<String>,
 }
 
 /// A context source (plugin, skill, MCP server, hook) in an installation.
@@ -226,6 +231,7 @@ impl Graveyard {
             spared: false,
             pid: None,
             source: None,
+            sessions: vec![],
         };
         let mut e = e;
         e.locks = lock_under(path, repos);
@@ -255,6 +261,13 @@ impl Graveyard {
         Ok(e)
     }
 
+    /// Record the sessions a quarantined build cache belongs to.
+    pub fn tag_sessions(&self, id: &str, sessions: &[String]) -> Result<()> {
+        let mut e = self.load(id)?;
+        e.sessions = sessions.to_vec();
+        self.save(&e)
+    }
+
     /// Suspend a process; it is ended once the entry expires.
     pub fn put_process(
         &self,
@@ -278,6 +291,7 @@ impl Graveyard {
             spared: false,
             pid: Some((pid, start_time)),
             source: None,
+            sessions: vec![],
         };
         fs::create_dir_all(self.dir(&e.id))?;
         self.save(&e)?;
@@ -304,6 +318,7 @@ impl Graveyard {
             spared: false,
             pid: None,
             source: Some(r),
+            sessions: vec![],
         };
         fs::create_dir_all(self.dir(&e.id))?;
         self.save(&e)?;

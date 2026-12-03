@@ -39,6 +39,7 @@ struct Line {
     timestamp: Option<String>,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Seen {
     len: u64,
     mtime: Option<SystemTime>,
@@ -50,9 +51,11 @@ struct Seen {
 
 /// Sessions' directories, read from transcripts a tail at a time: a
 /// transcript that grew is read from where the last read stopped.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct DirsIndex {
     seen: HashMap<PathBuf, Seen>,
+    #[serde(skip)]
+    dirty: bool,
 }
 
 impl DirsIndex {
@@ -81,6 +84,7 @@ impl DirsIndex {
         }
         if seen.len != len || seen.mtime != mtime || seen.offset == 0 {
             read_tail(transcript, seen);
+            self.dirty = true;
             seen.len = len;
             seen.mtime = mtime;
         }
@@ -93,6 +97,31 @@ impl DirsIndex {
             started,
             dirs: seen.dirs.iter().cloned().collect(),
         })
+    }
+
+    /// The index saved at `path`; empty when there is none or it is unreadable.
+    pub fn load(path: &Path) -> DirsIndex {
+        fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    /// Save to `path` when something was read since `load`. Best effort.
+    pub fn save(&mut self, path: &Path) {
+        if !std::mem::take(&mut self.dirty) {
+            return;
+        }
+        if let Ok(bytes) = serde_json::to_vec(self) {
+            let _ = crate::config_edit::write_atomic(path, &bytes);
+        }
+    }
+
+    /// Forget transcripts that are not in `keep`.
+    pub fn retain(&mut self, keep: &std::collections::HashSet<PathBuf>) {
+        let before = self.seen.len();
+        self.seen.retain(|p, _| keep.contains(p));
+        self.dirty |= self.seen.len() != before;
     }
 
     /// How far the transcript has been read.
@@ -350,6 +379,25 @@ mod tests {
         assert_eq!(s.dirs, vec![a, b]);
         assert_eq!(s.started, at(T0));
         assert!(ix.offset(&t) > first_offset);
+    }
+
+    #[test]
+    fn index_survives_a_save_and_forgets_missing_transcripts() {
+        let d = tempfile::tempdir().unwrap();
+        let root = canon(d.path());
+        let a = root.join("a");
+        let t = root.join("s.jsonl");
+        fs::write(&t, line(&a, T0)).unwrap();
+        let file = root.join("index.json");
+        let mut ix = DirsIndex::default();
+        ix.get(&t).unwrap();
+        ix.save(&file);
+        let mut again = DirsIndex::load(&file);
+        assert_eq!(again.offset(&t), ix.offset(&t));
+        assert_eq!(again.get(&t).unwrap().dirs, vec![a]);
+        again.retain(&Default::default());
+        assert_eq!(again.offset(&t), 0);
+        assert_eq!(DirsIndex::load(&root.join("none.json")).offset(&t), 0);
     }
 
     #[test]

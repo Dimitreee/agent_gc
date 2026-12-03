@@ -859,6 +859,7 @@ mod tests {
             locks: vec![],
             spared: false,
             pid: None,
+            sessions: vec![],
             source: None,
         };
         s.report.restorable = vec![entry("new"), entry("old")];
@@ -888,6 +889,7 @@ mod tests {
             locks: vec![],
             spared: false,
             pid: None,
+            sessions: vec![],
             source: Some(agent_gc_core::gc::graveyard::SourceRef {
                 install: "claude:~/.claude-personal".into(),
                 id: "meshy".into(),
@@ -922,6 +924,7 @@ mod tests {
             locks: vec![],
             spared: false,
             pid: None,
+            sessions: vec![],
             source: tokens.map(|t| agent_gc_core::gc::graveyard::SourceRef {
                 install: "claude:~/.claude".into(),
                 id: format!("plugin:{id}"),

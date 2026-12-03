@@ -1,0 +1,436 @@
+//! Build caches a session made: garbage once every session that made them
+//! has ended. What was there before a session is never listed.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Result;
+
+use crate::artifacts::{attribute, with_scratchpad, Artifact, DirsIndex, SessionDirs};
+use crate::cleanup::size_of;
+use crate::gc::graveyard::TTL_CACHE;
+use crate::gc::heaps::quarantine_or_trash;
+use crate::gc::{Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
+use crate::model::GarbageKind;
+use crate::procs::is_agent;
+use crate::top::sessions::read_sessions;
+
+/// The first characters of a session id, as shown to people.
+pub fn short_id(id: &str) -> &str {
+    id.char_indices().nth(8).map_or(id, |(i, _)| &id[..i])
+}
+
+/// Indexes kept for the life of the process, by the file they are saved in:
+/// transcripts are read once, then only their new tails.
+fn indexes() -> &'static Mutex<HashMap<PathBuf, DirsIndex>> {
+    static ALL: OnceLock<Mutex<HashMap<PathBuf, DirsIndex>>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+}
+
+/// Every Claude Code session of these installations with its directories.
+pub fn sessions_of(
+    config_dirs: &[PathBuf],
+    tmp_root: &Path,
+    index_path: Option<&Path>,
+) -> Vec<(usize, SessionDirs)> {
+    let read = |ix: &mut DirsIndex| {
+        let mut out = Vec::new();
+        let mut live = HashSet::new();
+        for (i, dir) in config_dirs.iter().enumerate() {
+            for t in crate::claude::measure::transcripts(dir) {
+                if let Some(s) = ix.get(&t) {
+                    out.push((i, with_scratchpad(s, tmp_root)));
+                }
+                live.insert(t);
+            }
+        }
+        ix.retain(&live);
+        out
+    };
+    match index_path {
+        None => read(&mut DirsIndex::default()),
+        Some(path) => {
+            let mut all = indexes().lock().unwrap_or_else(|e| e.into_inner());
+            let ix = all
+                .entry(path.to_path_buf())
+                .or_insert_with(|| DirsIndex::load(path));
+            let out = read(ix);
+            ix.save(path);
+            out
+        }
+    }
+}
+
+/// Build caches born in agent sessions. One heap owns the caches in main
+/// checkouts (`main_checkout: true`), another the rest.
+pub struct BuildCacheHeap {
+    /// Claude Code installations.
+    pub config_dirs: Vec<PathBuf>,
+    pub tmp_root: PathBuf,
+    pub home: PathBuf,
+    pub main_checkout: bool,
+    pub auto: bool,
+    pub born: fn(&Path) -> Option<SystemTime>,
+    /// Where the sessions' directories are remembered between runs.
+    pub index_path: Option<PathBuf>,
+}
+
+/// Which sessions run, as far as it can be known.
+struct Running {
+    ids: HashSet<String>,
+    /// Sessions of installations that keep no session files while some
+    /// agent runs: any of them may be that agent's.
+    unknown: HashSet<String>,
+}
+
+impl BuildCacheHeap {
+    fn artifacts(&self, snap: &Snapshot) -> (Vec<Artifact>, Running) {
+        let sessions = sessions_of(
+            &self.config_dirs,
+            &self.tmp_root,
+            self.index_path.as_deref(),
+        );
+        let agent_runs = snap.procs.iter().any(is_agent);
+        let mut running = Running {
+            ids: HashSet::new(),
+            unknown: HashSet::new(),
+        };
+        for (i, dir) in self.config_dirs.iter().enumerate() {
+            match read_sessions(dir, &snap.procs) {
+                Some(live) => running.ids.extend(live.into_iter().map(|l| l.session_id)),
+                None if agent_runs => running.unknown.extend(
+                    sessions
+                        .iter()
+                        .filter(|(j, _)| *j == i)
+                        .map(|(_, s)| s.session_id.clone()),
+                ),
+                None => {}
+            }
+        }
+        let dirs: Vec<SessionDirs> = sessions.into_iter().map(|(_, s)| s).collect();
+        let mut found = attribute(&dirs, &self.home, &self.born);
+        found.retain(|a| a.main_checkout == self.main_checkout);
+        (found, running)
+    }
+
+    fn object(a: &Artifact, running: &Running) -> Object {
+        let short: Vec<&str> = a.sessions.iter().map(|s| short_id(s)).collect();
+        let intrinsic = if let Some(s) = a.sessions.iter().find(|s| running.ids.contains(*s)) {
+            Intrinsic::Live(format!("session {} is running", short_id(s)))
+        } else if a.sessions.iter().any(|s| running.unknown.contains(s)) {
+            Intrinsic::Unknown("an agent runs and its session cannot be told".into())
+        } else {
+            Intrinsic::Garbage
+        };
+        Object {
+            kind: GarbageKind::BuildCache,
+            id: a.path.display().to_string(),
+            label: format!(
+                "build cache · {} · session {}",
+                a.path.display(),
+                short.join(", ")
+            ),
+            // Sized only when it may go.
+            bytes: if intrinsic == Intrinsic::Garbage {
+                size_of(&a.path)
+            } else {
+                0
+            },
+            last_touch: None,
+            anchors: a
+                .path
+                .parent()
+                .map(|p| Anchor::Path(p.to_path_buf()))
+                .into_iter()
+                .collect(),
+            intrinsic,
+        }
+    }
+}
+
+impl Heap for BuildCacheHeap {
+    fn kind(&self) -> GarbageKind {
+        GarbageKind::BuildCache
+    }
+    fn generation(&self) -> Generation {
+        Generation::Young
+    }
+    fn policy(&self) -> Policy {
+        Policy {
+            auto: self.auto,
+            ..Policy::new(Duration::ZERO)
+        }
+    }
+    fn enumerate(&self, snap: &Snapshot) -> Vec<Object> {
+        let (found, running) = self.artifacts(snap);
+        found.iter().map(|a| Self::object(a, &running)).collect()
+    }
+    fn refresh(&self, obj: &Object, snap: &Snapshot) -> Option<Object> {
+        let (found, running) = self.artifacts(snap);
+        found
+            .iter()
+            .find(|a| a.path.display().to_string() == obj.id)
+            .map(|a| Self::object(a, &running))
+    }
+    fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
+        let (found, _) = self.artifacts(env.snap);
+        let freed = quarantine_or_trash(obj, env, TTL_CACHE)?;
+        if freed.held {
+            let sessions = found
+                .iter()
+                .find(|a| a.path.display().to_string() == obj.id)
+                .map(|a| a.sessions.clone())
+                .unwrap_or_default();
+            if let Some(e) = env.graveyard.list().iter().find(|e| e.original == obj.id) {
+                env.graveyard.tag_sessions(&e.id, &sessions)?;
+            }
+        }
+        Ok(freed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::{CACHE_SIGNATURE, CACHE_TAG};
+    use crate::gc::graveyard::TTL_CACHE;
+    use crate::gc::testkit::*;
+    use crate::gc::Collector;
+    use crate::procs::Proc;
+    use std::fs;
+
+    fn born_now(_: &Path) -> Option<SystemTime> {
+        Some(SystemTime::now())
+    }
+    /// Directories named `old…` were there before any session.
+    fn born_by_name(p: &Path) -> Option<SystemTime> {
+        let old = p
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("old"));
+        Some(if old {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1)
+        } else {
+            SystemTime::now()
+        })
+    }
+
+    struct World {
+        _d: tempfile::TempDir,
+        root: PathBuf,
+    }
+
+    impl World {
+        fn new() -> World {
+            let d = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(d.path()).unwrap();
+            fs::create_dir_all(root.join("cfg/projects/p")).unwrap();
+            fs::create_dir_all(root.join("cfg/sessions")).unwrap();
+            fs::create_dir_all(root.join("home")).unwrap();
+            fs::create_dir_all(root.join("tmp")).unwrap();
+            World { _d: d, root }
+        }
+        /// A linked worktree (`.git` is a file) the session worked in.
+        fn worktree(&self, name: &str) -> PathBuf {
+            let w = self.root.join(name);
+            fs::create_dir_all(&w).unwrap();
+            fs::write(w.join(".git"), "gitdir: /x\n").unwrap();
+            w
+        }
+        fn main_checkout(&self, name: &str) -> PathBuf {
+            let w = self.root.join(name);
+            fs::create_dir_all(w.join(".git")).unwrap();
+            w
+        }
+        fn cache(&self, dir: &Path) -> PathBuf {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join(CACHE_TAG), format!("{CACHE_SIGNATURE}\n")).unwrap();
+            fs::write(dir.join("blob"), vec![0u8; 1000]).unwrap();
+            dir.to_path_buf()
+        }
+        /// A session that started an hour ago and worked in `cwd`.
+        fn session(&self, id: &str, cwd: &Path) {
+            let started: chrono::DateTime<chrono::Utc> =
+                (SystemTime::now() - Duration::from_secs(3600)).into();
+            fs::write(
+                self.root.join(format!("cfg/projects/p/{id}.jsonl")),
+                format!(
+                    "{{\"cwd\":\"{}\",\"timestamp\":\"{}\"}}\n",
+                    cwd.display(),
+                    started.to_rfc3339()
+                ),
+            )
+            .unwrap();
+        }
+        /// The session runs: a session file and its process.
+        fn running(&self, id: &str, pid: u32) -> Proc {
+            fs::write(
+                self.root.join(format!("cfg/sessions/{pid}.json")),
+                format!("{{\"pid\":{pid},\"sessionId\":\"{id}\",\"cwd\":\"/elsewhere\"}}"),
+            )
+            .unwrap();
+            Proc {
+                pid,
+                ppid: 1,
+                name: "claude".into(),
+                cmdline: "claude".into(),
+                start_time: 1,
+                cwd: None,
+                rss: 0,
+                stopped: false,
+            }
+        }
+        fn heap(
+            &self,
+            main_checkout: bool,
+            born: fn(&Path) -> Option<SystemTime>,
+        ) -> BuildCacheHeap {
+            BuildCacheHeap {
+                config_dirs: vec![self.root.join("cfg")],
+                tmp_root: self.root.join("tmp"),
+                home: self.root.join("home"),
+                main_checkout,
+                auto: !main_checkout,
+                born,
+                index_path: None,
+            }
+        }
+    }
+
+    #[test]
+    fn cache_of_an_ended_session_is_garbage() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        let c = w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        let items = garbage_of(w.heap(false, born_now), snap(vec![]));
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].kind, GarbageKind::BuildCache);
+        assert_eq!(items[0].id, c.display().to_string());
+        assert!(items[0].auto);
+        assert!(items[0].bytes >= 1000);
+        assert!(
+            items[0].label.starts_with("build cache · "),
+            "{}",
+            items[0].label
+        );
+        assert!(items[0].label.ends_with("session s1"), "{}", items[0].label);
+    }
+
+    #[test]
+    fn cache_of_a_running_session_is_kept() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        let mut s = snap(vec![]);
+        s.procs = vec![w.running("s1", 4242)];
+        assert!(garbage_of(w.heap(false, born_now), s).is_empty());
+    }
+
+    #[test]
+    fn shared_cache_lives_until_the_last_session_ends() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        w.session("s2", &wt);
+        let mut s = snap(vec![]);
+        s.procs = vec![w.running("s2", 4242)];
+        assert!(garbage_of(w.heap(false, born_now), s).is_empty());
+        fs::remove_file(w.root.join("cfg/sessions/4242.json")).unwrap();
+        assert_eq!(garbage_of(w.heap(false, born_now), snap(vec![])).len(), 1);
+    }
+
+    #[test]
+    fn cache_from_before_the_session_is_never_listed() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        w.cache(&wt.join("old-target"));
+        w.session("s1", &wt);
+        let heap = w.heap(false, born_by_name);
+        assert!(heap.enumerate(&snap(vec![])).is_empty());
+    }
+
+    #[test]
+    fn a_shell_left_in_the_directory_keeps_the_cache() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        assert!(garbage_of(w.heap(false, born_now), snap(vec![wt.join("src")])).is_empty());
+    }
+
+    #[test]
+    fn without_session_files_a_running_agent_keeps_every_cache() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        fs::remove_dir_all(w.root.join("cfg/sessions")).unwrap();
+        let mut s = snap(vec![]);
+        s.procs = vec![Proc {
+            pid: 7,
+            ppid: 1,
+            name: "claude".into(),
+            cmdline: "claude".into(),
+            start_time: 1,
+            cwd: None,
+            rss: 0,
+            stopped: false,
+        }];
+        assert!(garbage_of(w.heap(false, born_now), s).is_empty());
+        // Nobody runs: the sessions are over.
+        assert_eq!(garbage_of(w.heap(false, born_now), snap(vec![])).len(), 1);
+    }
+
+    #[test]
+    fn main_checkout_cache_is_listed_but_not_automatic() {
+        let w = World::new();
+        let repo = w.main_checkout("repo");
+        w.cache(&repo.join("target"));
+        w.session("s1", &repo);
+        let items = garbage_of(w.heap(true, born_now), snap(vec![]));
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].auto);
+        assert!(garbage_of(w.heap(false, born_now), snap(vec![])).is_empty());
+    }
+
+    #[test]
+    fn scratchpad_cache_is_the_sessions() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        w.session("s1", &wt);
+        let c = w.cache(&w.root.join("tmp/proj/s1/scratchpad/target"));
+        let items = garbage_of(w.heap(false, born_now), snap(vec![]));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, c.display().to_string());
+    }
+
+    #[test]
+    fn reclaim_quarantines_for_a_day_and_records_the_sessions() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        let c = w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        let (store, trash) = store_and_trash(&w.root);
+        let g = graveyard(&w.root);
+        let collector = Collector {
+            heaps: vec![Box::new(w.heap(false, born_now))],
+            store: &store,
+        };
+        let s = snap(vec![]);
+        let summary = collector.collect(None, s, &trash, &NoProcs, &g);
+        assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+        assert!(!c.exists());
+        let entries = g.list();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(e.kind, GarbageKind::BuildCache);
+        assert_eq!(e.original, c.display().to_string());
+        assert_eq!(e.sessions, vec!["s1".to_string()]);
+        assert_eq!((e.expires - e.at).to_std().unwrap(), TTL_CACHE);
+        assert_eq!(TTL_CACHE, Duration::from_secs(24 * 3600));
+    }
+}

@@ -16,7 +16,9 @@ use crate::claude::sources::{claude_json, mcp_command_line, mcp_scopes, read_jso
 use crate::claude::{measure, sources};
 use crate::cleanup::{self, Trasher};
 use crate::gc::graveyard::{disk_space, Entry, Graveyard};
-use crate::gc::heaps::{IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap};
+use crate::gc::heaps::{
+    BuildCacheHeap, IdleSessionHeap, OrphanHeap, TmpHeap, WorktreeHeap, WorktreeRecordsHeap,
+};
 use crate::gc::pacer::{self, PacerState};
 use crate::gc::{Collector, Generation, Heap, Snapshot};
 use crate::mcp_probe::Probing;
@@ -540,7 +542,25 @@ impl Engine {
             heaps.push(Box::new(WorktreeRecordsHeap { repo: repo.clone() }));
             heaps.push(Box::new(WorktreeHeap { repo }));
         }
-        let may_switch_off = self.store.settings().auto_switch_off_confirmed;
+        let settings = self.store.settings();
+        let claude_dirs: Vec<PathBuf> = all
+            .iter()
+            .filter(|i| i.agent == AgentKind::Claude)
+            .map(|i| i.config_dir.clone())
+            .collect();
+        // Caches in main checkouts are only listed: people build there by hand.
+        for (main_checkout, auto) in [(false, settings.build_cache_announced), (true, false)] {
+            heaps.push(Box::new(BuildCacheHeap {
+                config_dirs: claude_dirs.clone(),
+                tmp_root: self.tmp_root(),
+                home: self.home.clone(),
+                main_checkout,
+                auto,
+                born: crate::artifacts::birth_time,
+                index_path: Some(self.store.root().join("session_dirs.json")),
+            }));
+        }
+        let may_switch_off = settings.auto_switch_off_confirmed;
         for (i, inst) in installs {
             heaps.extend(self.agents[i].heaps(&inst));
             if may_switch_off && inst.agent == AgentKind::Claude {
@@ -1516,6 +1536,50 @@ mod tests {
         e.set_budget(&inst, None).unwrap();
         assert!(e.store.settings().max_start_tokens.is_empty());
         assert!(e.set_budget("claude:nope", Some(1)).is_err());
+    }
+
+    #[test]
+    fn build_caches_are_automatic_only_after_the_announcement() {
+        let f = build();
+        let home = f._home.path();
+        let e = engine(home);
+        let config = e.scan().installs[0].install.config_dir.clone();
+        let wt = home.join("wt");
+        fs::create_dir_all(wt.join("target")).unwrap();
+        fs::write(wt.join(".git"), "gitdir: /x\n").unwrap();
+        fs::write(
+            wt.join("target/CACHEDIR.TAG"),
+            format!("{}\n", crate::artifacts::CACHE_SIGNATURE),
+        )
+        .unwrap();
+        let started: chrono::DateTime<chrono::Utc> =
+            (SystemTime::now() - std::time::Duration::from_secs(3600)).into();
+        fs::create_dir_all(config.join("projects/p")).unwrap();
+        fs::write(
+            config.join("projects/p/s1.jsonl"),
+            format!(
+                "{{\"cwd\":\"{}\",\"timestamp\":\"{}\"}}\n",
+                wt.display(),
+                started.to_rfc3339()
+            ),
+        )
+        .unwrap();
+        let caches = |e: &Engine| -> Vec<GarbageItem> {
+            e.garbage()
+                .into_iter()
+                .filter(|g| g.kind == GarbageKind::BuildCache)
+                .collect()
+        };
+        let before = caches(&e);
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert!(!before[0].auto);
+        e.store
+            .update_settings(|s| {
+                s.build_cache_announced = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(caches(&e)[0].auto);
     }
 
     #[test]
