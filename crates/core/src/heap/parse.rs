@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use super::{Entry, Kind, Parsed};
+use super::{Call, Entry, Kind, Parsed};
 use crate::claude::measure::hook_output_of;
 use crate::tokens::estimate_tokens;
 
@@ -88,6 +88,10 @@ struct Reader {
     standing: BTreeMap<(String, String), Entry>,
     deltas: BTreeMap<String, Delta>,
     delta_at: BTreeMap<String, Option<DateTime<Utc>>>,
+    /// `message.id` of the reply being read and where its entries start.
+    reply: Option<(String, usize)>,
+    /// `message.id` of the last recorded call.
+    call_id: Option<String>,
 }
 
 /// Read a transcript once. A half-written last line is skipped.
@@ -120,6 +124,8 @@ impl Reader {
                 if v["subtype"].as_str().is_some_and(|s| s.contains("compact")) {
                     self.out.conversation.clear();
                     self.out.calls.clear();
+                    self.reply = None;
+                    self.call_id = None;
                     self.out.compacted_at = at;
                 }
             }
@@ -226,6 +232,39 @@ impl Reader {
     }
 
     fn assistant(&mut self, v: &Value, at: Option<DateTime<Utc>>) {
+        let msg = &v["message"];
+        let id = msg["id"].as_str().unwrap_or_default().to_string();
+        if self.reply.as_ref().is_none_or(|(r, _)| *r != id) {
+            self.reply = Some((id.clone(), self.out.conversation.len()));
+        }
+        self.blocks(v, at);
+        let u = &msg["usage"];
+        if u.is_object() {
+            let f = |k: &str| u[k].as_u64().unwrap_or(0) as u32;
+            let ctx =
+                f("input_tokens") + f("cache_creation_input_tokens") + f("cache_read_input_tokens");
+            let output = f("output_tokens");
+            let same = self.call_id.as_deref() == Some(id.as_str()) && !id.is_empty();
+            match (same, self.out.calls.last_mut()) {
+                (true, Some(c)) => {
+                    c.ctx = ctx;
+                    c.output = output;
+                }
+                _ => {
+                    let after = self.reply.as_ref().map_or(0, |(_, a)| *a);
+                    self.out.calls.push(Call {
+                        after,
+                        at: at.unwrap_or_default(),
+                        ctx,
+                        output,
+                    });
+                    self.call_id = Some(id);
+                }
+            }
+        }
+    }
+
+    fn blocks(&mut self, v: &Value, at: Option<DateTime<Utc>>) {
         for b in v["message"]["content"].as_array().into_iter().flatten() {
             match b["type"].as_str() {
                 Some("text") => {
@@ -715,6 +754,27 @@ pub(crate) mod tests {
         assert!(find("session context").raw.contains("userEmail"));
         assert_eq!(b.len(), 7);
         assert!(p.conversation.is_empty());
+    }
+
+    #[test]
+    fn one_reply_over_many_lines_is_one_call() {
+        let u1 = json!({"input_tokens":10,"cache_creation_input_tokens":100,
+            "cache_read_input_tokens":890,"output_tokens":5});
+        let u2 = json!({"input_tokens":10,"cache_creation_input_tokens":100,
+            "cache_read_input_tokens":890,"output_tokens":40});
+        let p = parse_lines(&[
+            user(json!("hi")),
+            assistant("m1", json!([{"type":"text","text":"ok"}]), Some(u1)),
+            assistant(
+                "m1",
+                json!([{"type":"tool_use","id":"t","name":"Bash","input":{"command":"ls"}}]),
+                Some(u2),
+            ),
+        ]);
+        assert_eq!(p.calls.len(), 1);
+        assert_eq!(p.calls[0].after, 1);
+        assert_eq!(p.calls[0].ctx, 1000);
+        assert_eq!(p.calls[0].output, 40);
     }
 
     #[test]

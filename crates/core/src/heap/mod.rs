@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 pub mod parse;
+pub mod sizes;
 
 /// What an entry is.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -57,6 +58,20 @@ pub struct Call {
     /// Exact context of the request: input + cache creation + cache read.
     pub ctx: u32,
     pub output: u32,
+}
+
+/// One reply of the main thread, with what arrived before it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Turn {
+    /// 1-based, after the last compaction.
+    pub index: u32,
+    pub at: DateTime<Utc>,
+    pub ctx_exact: u32,
+    /// Context added since the previous reply (minus its output); negative
+    /// when the context shrank (rewind, model switch). `None` for the first.
+    pub added: Option<i64>,
+    /// Conversation entries of this turn (indices until ids are assigned).
+    pub entries: Vec<usize>,
 }
 
 /// A transcript read once.
