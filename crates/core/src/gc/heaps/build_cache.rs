@@ -77,9 +77,48 @@ pub struct BuildCacheHeap {
     pub index_path: Option<PathBuf>,
 }
 
+/// Live Claude Code sessions of these installations: their ids and the
+/// directories they are in now. `None` in the second place for an
+/// installation that keeps no session files.
+pub fn live_sessions(
+    config_dirs: &[PathBuf],
+    procs: &[crate::procs::Proc],
+) -> (HashSet<String>, Vec<PathBuf>, Vec<bool>) {
+    let mut ids = HashSet::new();
+    let mut cwds = Vec::new();
+    let mut known = Vec::new();
+    for dir in config_dirs {
+        let live = read_sessions(dir, procs);
+        known.push(live.is_some());
+        for l in live.into_iter().flatten() {
+            ids.insert(l.session_id);
+            if l.cwd.is_absolute() {
+                cwds.push(crate::gc::canonical_lenient(&l.cwd));
+            }
+        }
+    }
+    (ids, cwds, known)
+}
+
+/// Whether someone is there for the cache at `path`: one of the sessions
+/// that made it runs, or a live session is in the directory it sits in.
+pub fn wanted(
+    path: &Path,
+    sessions: &[String],
+    live_ids: &HashSet<String>,
+    live_cwds: &[PathBuf],
+) -> bool {
+    sessions.iter().any(|s| live_ids.contains(s))
+        || path
+            .parent()
+            .is_some_and(|dir| live_cwds.iter().any(|c| c.starts_with(dir)))
+}
+
 /// Which sessions run, as far as it can be known.
 struct Running {
     ids: HashSet<String>,
+    /// Where live sessions are now.
+    cwds: Vec<PathBuf>,
     /// Sessions of installations that keep no session files while some
     /// agent runs: any of them may be that agent's.
     unknown: HashSet<String>,
@@ -93,20 +132,20 @@ impl BuildCacheHeap {
             self.index_path.as_deref(),
         );
         let agent_runs = snap.procs.iter().any(is_agent);
+        let (ids, cwds, known) = live_sessions(&self.config_dirs, &snap.procs);
         let mut running = Running {
-            ids: HashSet::new(),
+            ids,
+            cwds,
             unknown: HashSet::new(),
         };
-        for (i, dir) in self.config_dirs.iter().enumerate() {
-            match read_sessions(dir, &snap.procs) {
-                Some(live) => running.ids.extend(live.into_iter().map(|l| l.session_id)),
-                None if agent_runs => running.unknown.extend(
+        for (i, _) in known.iter().enumerate().filter(|(_, k)| !**k) {
+            if agent_runs {
+                running.unknown.extend(
                     sessions
                         .iter()
                         .filter(|(j, _)| *j == i)
                         .map(|(_, s)| s.session_id.clone()),
-                ),
-                None => {}
+                );
             }
         }
         let dirs: Vec<SessionDirs> = sessions.into_iter().map(|(_, s)| s).collect();
@@ -117,8 +156,8 @@ impl BuildCacheHeap {
 
     fn object(a: &Artifact, running: &Running) -> Object {
         let short: Vec<&str> = a.sessions.iter().map(|s| short_id(s)).collect();
-        let intrinsic = if let Some(s) = a.sessions.iter().find(|s| running.ids.contains(*s)) {
-            Intrinsic::Live(format!("session {} is running", short_id(s)))
+        let intrinsic = if wanted(&a.path, &a.sessions, &running.ids, &running.cwds) {
+            Intrinsic::Live("its session runs or an agent works beside it".into())
         } else if a.sessions.iter().any(|s| running.unknown.contains(s)) {
             Intrinsic::Unknown("an agent runs and its session cannot be told".into())
         } else {
@@ -360,6 +399,26 @@ mod tests {
         w.cache(&wt.join("target"));
         w.session("s1", &wt);
         assert!(garbage_of(w.heap(false, born_now), snap(vec![wt.join("src")])).is_empty());
+    }
+
+    #[test]
+    fn a_live_session_in_the_directory_keeps_the_cache() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        let mut s = snap(vec![]);
+        let p = w.running("another", 4242);
+        fs::write(
+            w.root.join("cfg/sessions/4242.json"),
+            format!(
+                "{{\"pid\":4242,\"sessionId\":\"another\",\"cwd\":\"{}\"}}",
+                wt.join("src").display()
+            ),
+        )
+        .unwrap();
+        s.procs = vec![p];
+        assert!(garbage_of(w.heap(false, born_now), s).is_empty());
     }
 
     #[test]

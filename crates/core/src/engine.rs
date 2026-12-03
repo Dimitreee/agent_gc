@@ -700,6 +700,54 @@ impl Engine {
         Graveyard::new(self.store.root().join("graveyard"))
     }
 
+    /// Put quarantined build caches back for whoever returned: a session
+    /// that made the cache runs again, or a live session is in the
+    /// directory it came from. A cache that was rebuilt in the meantime is
+    /// left in the graveyard. Cheap when no cache is held.
+    pub fn restore_returned(&self) -> Vec<Entry> {
+        let graveyard = self.graveyard();
+        let held: Vec<Entry> = graveyard
+            .list()
+            .into_iter()
+            .filter(|e| {
+                e.kind == crate::model::GarbageKind::BuildCache
+                    && e.pid.is_none()
+                    && e.source.is_none()
+            })
+            .collect();
+        if held.is_empty() {
+            return vec![];
+        }
+        let config_dirs: Vec<PathBuf> = self
+            .installs()
+            .into_iter()
+            .filter(|(_, i)| i.agent == AgentKind::Claude)
+            .map(|(_, i)| i.config_dir)
+            .collect();
+        let (ids, cwds, _) =
+            crate::gc::heaps::build_cache::live_sessions(&config_dirs, &self.procs.list_light());
+        let mut back = Vec::new();
+        for e in held {
+            let original = Path::new(&e.original);
+            if !crate::gc::heaps::build_cache::wanted(original, &e.sessions, &ids, &cwds)
+                || std::fs::symlink_metadata(original).is_ok()
+            {
+                continue;
+            }
+            let Ok(e) = graveyard.restore(&e.id, self.procs.as_ref()) else {
+                continue;
+            };
+            let _ = self.store.journal(
+                &JournalEntry::new("restore-cache", e.original.as_str())
+                    .bytes(e.bytes)
+                    .label(e.label.as_str())
+                    .detail("its session is back"),
+            );
+            back.push(e);
+        }
+        back
+    }
+
     /// Less than 10 % or 5 GB free on the home volume.
     pub fn disk_low(&self) -> bool {
         disk_space(&self.home).is_some_and(|(free, total)| {
@@ -1580,6 +1628,130 @@ mod tests {
             })
             .unwrap();
         assert!(caches(&e)[0].auto);
+    }
+
+    struct OneAgent(u32);
+    impl ProcessTable for OneAgent {
+        fn list(&self) -> Vec<procs::Proc> {
+            vec![procs::Proc {
+                pid: self.0,
+                ppid: 1,
+                name: "claude".into(),
+                cmdline: "claude".into(),
+                start_time: 1,
+                cwd: None,
+                rss: 0,
+                stopped: false,
+            }]
+        }
+    }
+
+    /// An engine with a quarantined build cache of session `s1` that came
+    /// from `<home>/wt/target`, and one running agent (pid 77).
+    fn with_quarantined_cache(home: &Path) -> (Engine, PathBuf, PathBuf) {
+        let mut e = engine(home);
+        e.procs = Box::new(OneAgent(77));
+        let config = e.scan().installs[0].install.config_dir.clone();
+        let cache = fs::canonicalize(home).unwrap().join("wt/target");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("blob"), "x".repeat(100)).unwrap();
+        let g = e.graveyard();
+        let entry = g
+            .put_path(
+                GarbageKind::BuildCache,
+                &cache,
+                "build cache",
+                crate::gc::graveyard::TTL_CACHE,
+                &[],
+            )
+            .unwrap();
+        g.tag_sessions(&entry.id, &["s1".to_string()]).unwrap();
+        assert!(!cache.exists());
+        (e, config, cache)
+    }
+
+    fn session_file(config: &Path, pid: u32, id: &str, cwd: &Path) {
+        fs::create_dir_all(config.join("sessions")).unwrap();
+        fs::write(
+            config.join(format!("sessions/{pid}.json")),
+            format!(
+                "{{\"pid\":{pid},\"sessionId\":\"{id}\",\"cwd\":\"{}\"}}",
+                cwd.display()
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn returning_session_gets_its_cache_back() {
+        let f = build();
+        let (e, config, cache) = with_quarantined_cache(f._home.path());
+        session_file(&config, 77, "s1", Path::new("/elsewhere"));
+        let back = e.restore_returned();
+        assert_eq!(back.len(), 1);
+        assert!(cache.join("blob").exists());
+        assert!(e.graveyard().list().is_empty());
+        let journal = e.store.journal_since(chrono::DateTime::UNIX_EPOCH);
+        assert!(journal
+            .iter()
+            .any(|j| j.action == "restore-cache" && j.target == cache.display().to_string()));
+    }
+
+    #[test]
+    fn an_agent_in_the_directory_gets_the_cache_back() {
+        let f = build();
+        let (e, config, cache) = with_quarantined_cache(f._home.path());
+        session_file(&config, 77, "another", &cache.parent().unwrap().join("src"));
+        assert_eq!(e.restore_returned().len(), 1);
+        assert!(cache.exists());
+    }
+
+    #[test]
+    fn nobody_returned_nothing_is_restored() {
+        let f = build();
+        let (e, config, cache) = with_quarantined_cache(f._home.path());
+        session_file(&config, 77, "another", Path::new("/elsewhere"));
+        assert!(e.restore_returned().is_empty());
+        assert!(!cache.exists());
+        assert_eq!(e.graveyard().list().len(), 1);
+    }
+
+    #[test]
+    fn a_rebuilt_cache_is_left_alone() {
+        let f = build();
+        let (e, config, cache) = with_quarantined_cache(f._home.path());
+        session_file(&config, 77, "s1", Path::new("/elsewhere"));
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("new"), "n").unwrap();
+        assert!(e.restore_returned().is_empty());
+        assert!(cache.join("new").exists());
+        assert!(!cache.join("blob").exists());
+        assert_eq!(e.graveyard().list().len(), 1);
+    }
+
+    #[test]
+    fn other_kinds_are_never_auto_restored() {
+        let f = build();
+        let home = f._home.path();
+        let mut e = engine(home);
+        e.procs = Box::new(OneAgent(77));
+        let config = e.scan().installs[0].install.config_dir.clone();
+        let dir = fs::canonicalize(home).unwrap().join("wt/thing");
+        fs::create_dir_all(&dir).unwrap();
+        let g = e.graveyard();
+        let entry = g
+            .put_path(
+                GarbageKind::TmpDir,
+                &dir,
+                "t",
+                crate::gc::graveyard::TTL_TEMP,
+                &[],
+            )
+            .unwrap();
+        g.tag_sessions(&entry.id, &["s1".to_string()]).unwrap();
+        session_file(&config, 77, "s1", dir.parent().unwrap());
+        assert!(e.restore_returned().is_empty());
+        assert!(!dir.exists());
     }
 
     #[test]
