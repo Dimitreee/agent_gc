@@ -179,6 +179,7 @@ impl Engine {
             agents: vec![
                 Box::new(crate::claude::ClaudeAgent),
                 Box::new(crate::codex::CodexAgent),
+                Box::new(crate::hermes::HermesAgent),
             ],
             procs: Box::new(procs::SystemProcesses),
             trasher: Box::new(cleanup::SystemTrash),
