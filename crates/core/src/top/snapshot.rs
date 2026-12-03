@@ -1113,7 +1113,9 @@ mod tests {
         write_transcript(d.path(), "a", &[use_msg(t, "a1", 100)]);
         write_transcript(d.path(), "closed", &[use_msg(t, "c1", 100)]);
         let old = write_transcript(d.path(), "ancient", &[use_msg(t, "o1", 900)]);
-        let long_ago = SystemTime::now() - StdDuration::from_secs(40 * 3600);
+        // Relative to the fixed test clock, not the wall clock: a wall-clock
+        // offset drifts into the window as real days pass.
+        let long_ago = SystemTime::from(now() - Duration::hours(40));
         fs::File::options()
             .write(true)
             .open(&old)
