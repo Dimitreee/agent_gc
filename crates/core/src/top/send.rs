@@ -316,6 +316,8 @@ mod tests {
     fn row(status: Option<&str>) -> SessionRow {
         SessionRow {
             install_id: "i".into(),
+            agent: crate::model::AgentKind::Claude,
+            shared_pid: false,
             pid: Some(1),
             tty: Some("ttys001".into()),
             session_id: Some("s".into()),

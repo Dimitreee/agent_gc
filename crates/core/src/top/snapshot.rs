@@ -58,7 +58,12 @@ pub struct AgentRow {
 #[derive(Serialize, Clone, Debug)]
 pub struct SessionRow {
     pub install_id: String,
+    /// The agent this session belongs to.
+    pub agent: AgentKind,
     pub pid: Option<u32>,
+    /// Other sessions run in the same process (the Hermes gateway): ending
+    /// the process would end them all.
+    pub shared_pid: bool,
     pub tty: Option<String>,
     pub session_id: Option<String>,
     pub name: String,
@@ -342,7 +347,10 @@ impl Top {
         let kids: Vec<Vec<&ProcInfo>> = rows
             .iter()
             .map(|r| match r.pid {
-                Some(p) if r.status.as_deref() == Some("busy") => descendants(i.procs, p),
+                // Hermes rows have no transcript to diagnose a stall from.
+                Some(p) if r.status.as_deref() == Some("busy") && r.agent == AgentKind::Claude => {
+                    descendants(i.procs, p)
+                }
                 _ => Vec::new(),
             })
             .collect();
@@ -359,7 +367,7 @@ impl Top {
             .map(|(r, k)| diagnose_with(r, k, &cfg, i.stall_after, now, &self.idle))
             .collect();
         for (r, s) in rows.iter_mut().zip(stalls) {
-            r.stall = s;
+            r.stall = s.filter(|_| r.agent == AgentKind::Claude);
         }
         rows
     }
@@ -445,7 +453,9 @@ impl Top {
         self.drain_counts();
         let blank = |pid: u32, name: String, cwd: PathBuf| SessionRow {
             install_id: String::new(),
+            agent: AgentKind::Claude,
             pid: Some(pid),
+            shared_pid: false,
             tty: ttys.get(&pid).cloned(),
             session_id: None,
             name,
@@ -514,6 +524,7 @@ impl Top {
                 used_paths.insert(transcript);
             }
         }
+        rows.extend(hermes_rows(installs, procs, ttys, now));
         rows.sort_by_key(|r| std::cmp::Reverse(r.stats.ctx_tokens));
         // Forget readers of transcripts that dropped out of the view.
         let mut keep: HashSet<PathBuf> = used_paths;
@@ -523,6 +534,80 @@ impl Top {
         self.readers.retain(|p, _| keep.contains(p));
         rows
     }
+}
+
+/// Live Hermes sessions: one row per lease in `runtime/active_sessions.json`,
+/// named and placed from `state.db`. Hermes keeps no per-request context
+/// size, so `ctx` stays unknown; `busy` is an unexpired turn lease.
+fn hermes_rows(
+    installs: &[Installation],
+    procs: &[Proc],
+    ttys: &HashMap<u32, String>,
+    now: DateTime<Utc>,
+) -> Vec<SessionRow> {
+    use crate::hermes::{db, live};
+    let mut rows = Vec::new();
+    for inst in installs.iter().filter(|i| i.agent == AgentKind::Hermes) {
+        let Some(sessions) = live::read(&inst.config_dir, procs) else {
+            continue;
+        };
+        let keys: Vec<String> = sessions.iter().map(|s| s.session_id.clone()).collect();
+        let ts = now.timestamp_millis() as f64 / 1000.0;
+        let infos = db::sessions(&inst.config_dir, &keys, ts);
+        for s in sessions {
+            let info = infos
+                .iter()
+                .find(|i| i.id == s.session_id || i.session_key.as_deref() == Some(&s.session_id));
+            let proc_cwd = procs
+                .iter()
+                .find(|p| p.pid == s.pid)
+                .and_then(|p| p.cwd.clone());
+            let cwd = info
+                .and_then(|i| i.cwd.clone())
+                .map(PathBuf::from)
+                .or(proc_cwd)
+                .unwrap_or_default();
+            let name = info
+                .and_then(|i| i.title.clone())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| format!("hermes {}", s.surface));
+            rows.push(SessionRow {
+                install_id: inst.id.clone(),
+                agent: AgentKind::Hermes,
+                pid: Some(s.pid),
+                shared_pid: s.shared_pid,
+                tty: ttys.get(&s.pid).cloned(),
+                session_id: Some(info.map_or(s.session_id.clone(), |i| i.id.clone())),
+                name,
+                cwd,
+                status: Some(
+                    if info.is_some_and(|i| i.busy) {
+                        "busy"
+                    } else {
+                        "idle"
+                    }
+                    .into(),
+                ),
+                service: false,
+                approximate: false,
+                transcript_known: false,
+                stats: TranscriptStatsView {
+                    model: info.and_then(|i| i.model.clone()),
+                    last_activity: info
+                        .and_then(|i| i.last_activity)
+                        .and_then(|t| DateTime::<Utc>::from_timestamp(t as i64, 0)),
+                    ..Default::default()
+                },
+                load: Load::Normal,
+                growth_10m: None,
+                agents: Vec::new(),
+                share_5h: None,
+                transcript: None,
+                stall: None,
+            });
+        }
+    }
+    rows
 }
 
 /// Transcripts (sessions and subagents) of all live rows.
@@ -739,6 +824,74 @@ mod tests {
             config_dir: dir.to_path_buf(),
             label: "~/.claude".into(),
         }
+    }
+
+    #[test]
+    fn hermes_sessions_become_rows_from_leases_and_state_db() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join(".hermes");
+        fs::create_dir_all(home.join("runtime")).unwrap();
+        fs::write(
+            home.join("runtime/active_sessions.json"),
+            r#"{"entries": [
+              {"pid": 7, "process_start_time": 1795000000.0, "session_id": "agent:main:1", "surface": "gateway:local"},
+              {"pid": 8, "process_start_time": 1795000000.0, "session_id": "cli-2", "surface": "cli"}
+            ]}"#,
+        )
+        .unwrap();
+        crate::hermes::db::tests::make_db(
+            &home,
+            "INSERT INTO sessions(id, session_key, title, cwd, model, last_activity_at)
+               VALUES ('local-1','agent:main:1','ping','/w','m',1796000000.0);
+             INSERT INTO session_turn_leases VALUES ('agent:main:1','h',0,99999999999.0);",
+        );
+        let inst = Installation {
+            agent: AgentKind::Hermes,
+            id: "hermes:~/.hermes".into(),
+            config_dir: home,
+            label: "~/.hermes".into(),
+        };
+        let mut gw = proc(7, Some("/srv"));
+        gw.name = "python3".into();
+        let mut cli = proc(8, Some("/cli"));
+        cli.name = "python3".into();
+        let rows = Top::new().snapshot(&[inst], &[gw, cli], &HashMap::new(), TH, now());
+        let view: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.name.as_str(),
+                    r.session_id.as_deref(),
+                    r.cwd.to_string_lossy().to_string(),
+                    r.status.as_deref(),
+                    r.shared_pid,
+                    r.agent,
+                )
+            })
+            .collect();
+        assert_eq!(
+            view,
+            [
+                (
+                    "ping",
+                    Some("local-1"),
+                    "/w".into(),
+                    Some("busy"),
+                    true,
+                    AgentKind::Hermes
+                ),
+                (
+                    "hermes cli",
+                    Some("cli-2"),
+                    "/cli".into(),
+                    Some("idle"),
+                    false,
+                    AgentKind::Hermes
+                ),
+            ]
+        );
+        assert_eq!(rows[0].stats.model.as_deref(), Some("m"));
+        assert!(rows[0].stats.ctx_tokens.is_none());
     }
 
     fn proc(pid: u32, cwd: Option<&str>) -> Proc {

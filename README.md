@@ -15,7 +15,7 @@ Agent GC is a small tray app for macOS and Linux that
 
 Nothing leaves your machine. No telemetry, no network calls of its own. To look around it runs `git`, `ps` and, to count their tools, your configured stdio MCP servers (a repository's `.mcp.json` servers only in folders you trusted in Claude Code; remote servers are never contacted). A server started through `npx`/`uvx` may download its package, as it would in your agent. Opt-in features also run your own status line command (`limits`), `osascript`/`tmux` to type into a session you chose (`top`), and `launchctl`/`systemctl` for the login service (`auto on`).
 
-Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`) and **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers). Cursor and Gemini CLI are next.
+Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`), **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers) and **Hermes Agent** (`$HERMES_HOME`: start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, live sessions in `agent-gc top`). Cursor and Gemini CLI are next.
 
 **How it works:** [Agent GC: a garbage collector for what coding agents leave behind](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's model (roots, one mark function, a barrier, generations, a pacer), the restorable quarantine, live mode, and how it is tested.
 

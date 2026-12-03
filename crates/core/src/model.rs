@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum AgentKind {
     Claude,
     Codex,
+    Hermes,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -41,6 +41,9 @@ pub struct Config {
     pub recheck: Duration,
     /// How often new agents (and their helpers) are looked for.
     pub agent_poll: Duration,
+    /// Start costs are sampled on file changes, at most this often (a
+    /// Hermes session's first request is only visible until its second).
+    pub sample_every: Duration,
 }
 
 impl Default for Config {
@@ -56,6 +59,7 @@ impl Default for Config {
             more_wait: Duration::from_secs(5),
             recheck: Duration::from_secs(60),
             agent_poll: Duration::from_secs(10),
+            sample_every: Duration::from_secs(1),
         }
     }
 }
@@ -70,6 +74,9 @@ pub trait Host {
     fn collect(&self, generation: Generation) -> Result<CleanedSummary>;
     /// The generation the pacer says is due (disk pressure included).
     fn pending(&self) -> Option<Generation>;
+    /// Record what can only be seen now (Hermes sessions at their first
+    /// request). Cheap; called after file changes.
+    fn sample(&self) {}
 }
 
 impl Host for Engine {
@@ -90,6 +97,9 @@ impl Host for Engine {
     fn pending(&self) -> Option<Generation> {
         Engine::pending(self)
     }
+    fn sample(&self) {
+        Engine::sample_starts(self);
+    }
 }
 
 /// An engine shared with others (the tray app): locked per call.
@@ -108,6 +118,9 @@ impl<H: Host> Host for std::sync::Mutex<H> {
     }
     fn pending(&self) -> Option<Generation> {
         lock(self).pending()
+    }
+    fn sample(&self) {
+        lock(self).sample()
     }
 }
 
@@ -194,6 +207,8 @@ pub fn run(
     let mut fs_dirty: Option<Instant> = None;
     let mut next_disk = Instant::now() + cfg.disk_every;
     let mut next_poll = Instant::now() + cfg.agent_poll;
+    let mut sample_due = true;
+    let mut last_sample: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
         let wait = sleep_for(
             cfg,
@@ -212,8 +227,14 @@ pub fn run(
         }
         if fs.changed() {
             fs_dirty = Some(Instant::now());
+            sample_due = true;
         }
         let now = Instant::now();
+        if sample_due && last_sample.is_none_or(|t| now.duration_since(t) >= cfg.sample_every) {
+            sample_due = false;
+            last_sample = Some(now);
+            host.sample();
+        }
         let mut recompute = false;
         let mut not_before = SystemTime::now();
         if ready(agent_exit, cfg.grace, now) {
@@ -243,6 +264,7 @@ pub fn run(
         }
         if now >= next_poll {
             next_poll = now + cfg.agent_poll;
+            sample_due = true;
             if !recompute {
                 exits.set(&host.observe());
             }
@@ -277,6 +299,7 @@ mod tests {
             more_wait: Duration::from_millis(50),
             recheck: Duration::from_millis(100),
             agent_poll: Duration::from_millis(100),
+            sample_every: Duration::from_millis(50),
         }
     }
 
@@ -328,6 +351,8 @@ mod tests {
         /// Like the engine: collecting a generation whose deadline has
         /// passed moves that deadline far ahead.
         advance_due: bool,
+        watch: Vec<PathBuf>,
+        samples: Mutex<u32>,
     }
     impl Fake {
         fn new(due: Option<Due>) -> Arc<Fake> {
@@ -338,6 +363,8 @@ mod tests {
                 more: Mutex::new(0),
                 confirmed: true,
                 advance_due: false,
+                watch: vec![],
+                samples: Mutex::new(0),
             })
         }
         fn log(&self) -> Vec<String> {
@@ -352,7 +379,10 @@ mod tests {
             self.agents.lock().unwrap().clone()
         }
         fn watch_paths(&self) -> Vec<PathBuf> {
-            vec![]
+            self.watch.clone()
+        }
+        fn sample(&self) {
+            *self.samples.lock().unwrap() += 1;
         }
         fn collect(&self, g: Generation) -> Result<CleanedSummary> {
             if !self.confirmed {
@@ -392,6 +422,39 @@ mod tests {
         std::thread::sleep(how_long);
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn samples_at_start_and_after_file_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(d.path()).unwrap();
+        let host = Arc::new(Fake {
+            watch: vec![dir.clone()],
+            // no polling: only file changes bring a sample
+            ..Arc::try_unwrap(Fake::new(far())).ok().unwrap()
+        });
+        let mut cfg = fast();
+        cfg.agent_poll = Duration::from_secs(3600);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s) = (host.clone(), stop.clone());
+        let t = std::thread::spawn(move || run(h.as_ref(), &cfg, &s, &|_, _| {}).unwrap());
+        std::thread::sleep(Duration::from_millis(400));
+        // At least the catch-up sample (FSEvents may also report the temp
+        // dir's own creation late, which is one more).
+        let before = *host.samples.lock().unwrap();
+        assert!(before >= 1, "a catch-up sample");
+        std::fs::write(dir.join("state.db-wal"), "x").unwrap();
+        let mut seen = false;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if *host.samples.lock().unwrap() > before {
+                seen = true;
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert!(seen, "a file change brings a sample");
     }
 
     #[test]

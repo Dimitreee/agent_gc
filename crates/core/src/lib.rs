@@ -6,6 +6,7 @@ pub mod codex;
 pub mod config_edit;
 pub mod engine;
 pub mod gc;
+pub mod hermes;
 pub mod live;
 pub mod mcp_probe;
 pub mod model;

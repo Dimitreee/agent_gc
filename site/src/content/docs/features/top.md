@@ -1,6 +1,6 @@
 ---
 title: "agent-gc top"
-description: "A live view of every running Claude Code session and its subagents."
+description: "A live view of every running Claude Code and Hermes Agent session, and Claude Code's subagents."
 ---
 
 
@@ -23,6 +23,7 @@ agent-gc top · 12:04:31 · 3 sessions: 2 busy, 1 idle, 1 stalled · 2 agents ru
 - **CTX** is the context the last model reply carried (input + cache read + cache write tokens): yellow from 150k, red from 300k or after a compaction (`top_warn_tokens` / `top_alert_tokens` in the settings). **+10m** is how much it grew in the last 10 minutes, **CMP** how many times it was compacted (`…` while still counting).
 - Subagents hang under the session that started them; finished ones fold into one `+N done` line. Background sessions (`sdk-cli`, e.g. memory plugins' observers) are hidden until you press `h`. A session that exits stays grey for a minute.
 - It reads session files, the process list and transcripts: the ends of them while it runs, plus one full pass per transcript in the background to count compactions. To find and drive terminals it runs `ps`, `tmux` and `osascript` (each call is cut off after 10 s). It ends a session only when you press `K` on it and confirm with `y`.
+- Hermes Agent sessions are marked `[hermes]`: title, folder, model, last activity and busy/idle come from Hermes' `state.db` and `runtime/active_sessions.json`. Hermes keeps no per-request context size, so CTX, +10m and CMP stay empty, and no stall is diagnosed. `s` and `c` are for Claude Code only; `K` ends a Hermes chat process but refuses a gateway session, whose process runs other sessions too.
 - Rows marked `≈` come from an older Claude Code without session files: the match to a transcript is a guess, so they are view-only (`enter` works, `s` and `c` don't).
 
 Keys (`?` shows them all):
@@ -36,7 +37,7 @@ Keys (`?` shows them all):
 | `<` `>` `R` | sort by the previous / next column, reverse; the sorted column is highlighted and named in the header |
 | `P` `M` `T` `N` | sort by %CPU, memory, context, pid (as in top) |
 | `/` | filter by session name, folder or agent while you type; `enter` keeps it, `esc` clears it |
-| `K` | end the selected session: asks first, `y` sends SIGTERM and, if it is still there after 5 s, SIGKILL. Only a Claude Code or Codex process, and only the exact one shown (pid and start time); recorded in the journal |
+| `K` | end the selected session: asks first, `y` sends SIGTERM and, if it is still there after 5 s, SIGKILL. Only a Claude Code or Codex process, or a Hermes process that runs this one session only (per Hermes' own session leases), and only the exact one shown (pid and start time); recorded in the journal |
 | `h` | show background service sessions |
 | `q` | quit (`esc` clears a filter first) |
 

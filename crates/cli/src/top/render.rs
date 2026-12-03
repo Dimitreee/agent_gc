@@ -544,8 +544,13 @@ const HEADER: &str = "SESSION / AGENT";
 fn session_name(s: &TopScreen, shown: &Shown, arrow: &str) -> String {
     let row = &shown.row;
     let mark = if row.approximate { "≈" } else { "" };
+    let tag = match row.agent {
+        agent_gc_core::model::AgentKind::Claude => "",
+        agent_gc_core::model::AgentKind::Codex => "[codex] ",
+        agent_gc_core::model::AgentKind::Hermes => "[hermes] ",
+    };
     format!(
-        "{arrow} {mark}{:<12} {}",
+        "{arrow} {mark}{tag}{:<12} {}",
         row.name,
         tilde(&row.cwd, &s.home)
     )

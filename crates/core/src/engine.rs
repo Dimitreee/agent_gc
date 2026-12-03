@@ -175,10 +175,11 @@ impl Engine {
         Ok(Engine {
             home,
             env,
-            store: Store::open(data)?,
+            store: Store::open(data.clone())?,
             agents: vec![
                 Box::new(crate::claude::ClaudeAgent),
                 Box::new(crate::codex::CodexAgent),
+                Box::new(crate::hermes::HermesAgent { data }),
             ],
             procs: Box::new(procs::SystemProcesses),
             trasher: Box::new(cleanup::SystemTrash),
@@ -496,6 +497,16 @@ impl Engine {
             .collect()
     }
 
+    /// Catch Hermes sessions at their first request (only visible until their
+    /// second): one indexed read of each Hermes `state.db`.
+    pub fn sample_starts(&self) -> usize {
+        self.installs()
+            .into_iter()
+            .filter(|(_, i)| i.agent == AgentKind::Hermes)
+            .map(|(_, i)| crate::hermes::starts::record(self.store.root(), &i.id, &i.config_dir))
+            .sum()
+    }
+
     /// A cheap look at the processes: remember the helpers of running agents
     /// (so they are known once their agent dies) and return the agents' pids.
     pub fn observe(&self) -> Vec<u32> {
@@ -779,6 +790,19 @@ impl Engine {
         self.kill(&format!("{pid}:{start_time}"), "end session")
     }
 
+    /// A Hermes process that holds exactly one live session lease (a `hermes`
+    /// chat, not the gateway, whose sessions share its process), as Hermes'
+    /// own `runtime/active_sessions.json` says, pid and start time checked.
+    fn is_own_hermes_session(&self, p: &procs::Proc) -> bool {
+        self.installs()
+            .into_iter()
+            .filter(|(_, i)| i.agent == AgentKind::Hermes)
+            .any(|(_, i)| {
+                crate::hermes::live::read(&i.config_dir, std::slice::from_ref(p))
+                    .is_some_and(|v| v.iter().any(|s| s.pid == p.pid && !s.shared_pid))
+            })
+    }
+
     /// End an agent session by hand. Only an agent process: whatever asks
     /// (the app's webview, a script) cannot end any other process with it.
     fn kill(&self, id: &str, action: &str) -> Result<()> {
@@ -790,7 +814,10 @@ impl Engine {
             .into_iter()
             .find(|p| p.pid == pid && p.start_time == start)
             .with_context(|| format!("process {pid} is no longer running"))?;
-        anyhow::ensure!(procs::is_agent(&p), "process {pid} is not an agent session");
+        anyhow::ensure!(
+            procs::is_agent(&p) || self.is_own_hermes_session(&p),
+            "process {pid} is not an agent session"
+        );
         let how = procs::terminate(self.procs.as_ref(), pid, start)?;
         self.store.journal(
             &JournalEntry::new(action, id)

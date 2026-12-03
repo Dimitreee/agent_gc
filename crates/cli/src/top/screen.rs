@@ -13,6 +13,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 const KEEP_GONE: i64 = 60;
 const IN_PROGRESS: &str = "a send to this session is already in progress";
 const ENDED: &str = "session has ended";
+const NOT_CLAUDE: &str = "send and /compact work in Claude Code sessions only";
 /// Finished commands kept for the bottom of the screen.
 const KEEP_RESULTS: usize = 2;
 
@@ -754,6 +755,15 @@ impl TopScreen {
                 self.status = ENDED.into();
                 TopAction::None
             }
+            (KeyCode::Char('K'), _) if self.sessions[si].row.shared_pid => {
+                let row = &self.sessions[si].row;
+                self.status = format!(
+                    "{} shares its process (pid {}) with other sessions; end it from Hermes",
+                    row.name,
+                    row.pid.unwrap_or_default()
+                );
+                TopAction::None
+            }
             (KeyCode::Char('K'), _) => {
                 let row = &self.sessions[si].row;
                 self.status = match row.pid {
@@ -770,6 +780,12 @@ impl TopScreen {
             }
             (KeyCode::Enter | KeyCode::Char('s' | 'c'), _) if gone => {
                 self.status = ENDED.into();
+                TopAction::None
+            }
+            (KeyCode::Char('s' | 'c'), _)
+                if self.sessions[si].row.agent != agent_gc_core::model::AgentKind::Claude =>
+            {
+                self.status = NOT_CLAUDE.into();
                 TopAction::None
             }
             (KeyCode::Enter, Sel::Session(_)) if self.focusing.is_some() => TopAction::None,
@@ -942,6 +958,31 @@ mod tests {
         assert_eq!(s.on_key(key(KeyCode::Esc)), TopAction::None);
         assert!(s.input.is_none());
         assert!(s.sending.is_empty());
+    }
+
+    fn hermes(shared: bool) -> SessionRow {
+        let mut r = session("ping", 92, 0, "idle", vec![]);
+        r.agent = agent_gc_core::model::AgentKind::Hermes;
+        r.shared_pid = shared;
+        r
+    }
+
+    #[test]
+    fn hermes_rows_refuse_send_compact_and_shared_kill() {
+        let mut s = TopScreen::new(vec![hermes(true)], t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::None);
+        assert_eq!(s.status, NOT_CLAUDE);
+        assert!(s.input.is_none());
+        assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::None);
+        assert!(s.sending.is_empty());
+        assert_eq!(s.on_key(key(KeyCode::Char('K'))), TopAction::None);
+        assert!(s.confirm_kill.is_none(), "{}", s.status);
+        assert!(s.status.contains("shares its process"));
+        // a Hermes chat with its own process can be ended
+        let mut s = TopScreen::new(vec![hermes(false)], t0());
+        s.on_key(key(KeyCode::Char('K')));
+        assert!(s.confirm_kill.is_some());
+        assert_eq!(s.on_key(key(KeyCode::Char('y'))), TopAction::Kill(0));
     }
 
     #[test]
