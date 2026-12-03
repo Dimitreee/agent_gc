@@ -5,11 +5,14 @@
 use super::screen::{key_of, running, Kind, ProcStat, Shown, SortKey, TopScreen};
 use std::path::Path;
 
+use super::heap_view::{HeapView, Tab};
+use crate::heap as heap_cli;
 use agent_gc_core::chrono::{DateTime, Local, Utc};
+use agent_gc_core::heap::sanitize;
 use agent_gc_core::top::limits::{AccountLimits, Share};
 use agent_gc_core::top::snapshot::{Load, SessionRow};
 use agent_gc_core::top::stall::short_duration;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
@@ -492,7 +495,9 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
 
     // The selected session's diagnosis when its line cut it short.
     let mut diagnosis = None;
-    if let Some((title, lines)) = &s.tail {
+    if let Some(v) = &s.heap {
+        draw_heap(f, v, cols_area.union(list));
+    } else if let Some((title, lines)) = &s.tail {
         let mut text = vec![Line::styled(format!("{title} · esc closes"), bold)];
         text.extend(lines.iter().map(|l| Line::raw(l.clone())));
         f.render_widget(Paragraph::new(text), cols_area.union(list));
@@ -526,7 +531,13 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
             None => Line::raw(s.status.clone()),
         }
     };
-    let help = if s.input.is_some() {
+    let help = if s.heap.as_ref().is_some_and(|v| v.open.is_some()) {
+        "↑↓ PgUp PgDn scroll · esc back to the list"
+    } else if s.heap.as_ref().is_some_and(|v| v.filtering) {
+        "type to filter by text · enter keep · esc clear"
+    } else if s.heap.is_some() {
+        "enter open · / filter · f kind · s by size · n N big entries · tab list/jumps/config · r again · esc close"
+    } else if s.input.is_some() {
         "enter send · esc cancel"
     } else if s.filtering {
         "type to filter by name, folder or agent · enter keep · esc clear"
@@ -537,6 +548,184 @@ pub fn draw(f: &mut Frame, s: &TopScreen) {
     lines.extend(activity);
     lines.extend([status, Line::styled(help, dim)]);
     f.render_widget(Paragraph::new(lines), foot);
+}
+
+/// The `H` overlay over the session list.
+pub fn draw_heap(f: &mut Frame, v: &HeapView, area: Rect) {
+    let dim = Style::new().add_modifier(Modifier::DIM);
+    let bold = Style::new().add_modifier(Modifier::BOLD);
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    let mut title = vec![format!("heap · {}", v.name)];
+    if let Some(h) = v.heap() {
+        title.push(h.ctx_exact.map_or("ctx unknown".into(), |c| {
+            format!("ctx {} exact", heap_cli::thousands(c as u64))
+        }));
+        let base: u32 = h.base.iter().map(|e| e.size).sum();
+        title.push(format!("base {}", heap_cli::size_text(base, false)));
+    }
+    let tab = match v.tab {
+        Tab::List => "list",
+        Tab::Jumps => "jumps",
+        Tab::Config => "config",
+    };
+    title.push(format!("tab {tab}"));
+    if !v.filter.is_empty() {
+        title.push(format!("filter \"{}\"", v.filter));
+    }
+    if let Some(k) = v.kind {
+        title.push(format!(
+            "kind {}",
+            serde_json::to_value(k)
+                .ok()
+                .and_then(|x| x.as_str().map(String::from))
+                .unwrap_or_default()
+        ));
+    }
+    if v.by_size {
+        title.push("by size".into());
+    }
+    title.push("esc closes".into());
+    let mut lines = vec![Line::styled(title.join(" · "), bold)];
+    let room = height.saturating_sub(1);
+    let h = match &v.state {
+        Err(e) => {
+            lines.push(Line::raw(sanitize(e)));
+            f.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+        Ok(None) => {
+            let el = v.since.elapsed();
+            let frame = crate::progress::FRAMES
+                [(el.as_millis() / 100) as usize % crate::progress::FRAMES.len()];
+            lines.push(Line::from(vec![
+                Span::styled(format!("{frame} "), Style::new().fg(Color::Yellow)),
+                Span::raw(format!("analyzing {}", v.name)),
+                Span::styled(format!(" · {}", short_duration(el.as_secs())), dim),
+            ]));
+            f.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+        Ok(Some(h)) => h,
+    };
+    if let Some((id, scroll)) = v.open {
+        if let Some(e) = h.entry(id) {
+            let rule = heap_cli::raw_block(&agent_gc_core::heap::Entry {
+                raw: String::new(),
+                ..e.clone()
+            });
+            lines.push(Line::styled(
+                rule.lines().next().unwrap_or_default().to_string(),
+                dim,
+            ));
+            lines.extend(
+                wrapped(&e.raw, width)
+                    .skip(scroll)
+                    .take(room.saturating_sub(1))
+                    .map(|l| Line::raw(sanitize(&l))),
+            );
+        }
+        f.render_widget(Paragraph::new(lines), area);
+        return;
+    }
+    let mut body: Vec<Line> = vec![];
+    match v.tab {
+        Tab::List => {
+            let shown = v.visible();
+            let is_base = |e: &agent_gc_core::heap::Entry| e.id <= h.base.len();
+            let mut rows: Vec<(Option<usize>, Line)> = vec![];
+            let mut section = None;
+            for (i, e) in shown.iter().enumerate() {
+                if !v.by_size && section != Some(is_base(e)) {
+                    section = Some(is_base(e));
+                    let name = if is_base(e) { "BASE" } else { "CONVERSATION" };
+                    rows.push((None, Line::styled(name, dim)));
+                }
+                let text = heap_cli::list_line(e, width);
+                let line = if i == v.sel {
+                    Line::styled(text, Style::new().add_modifier(Modifier::REVERSED))
+                } else {
+                    Line::raw(text)
+                };
+                rows.push((Some(i), line));
+            }
+            let sel_at = rows
+                .iter()
+                .position(|(i, _)| *i == Some(v.sel))
+                .unwrap_or(0);
+            let start = (sel_at + 1).saturating_sub(room);
+            body.extend(rows.into_iter().skip(start).take(room).map(|(_, l)| l));
+        }
+        Tab::Jumps => {
+            for t in h.jumps(usize::MAX) {
+                body.push(Line::styled(
+                    format!(
+                        "turn {}  {}  +{}  ctx {}",
+                        t.index,
+                        t.at.with_timezone(&Local).format("%H:%M"),
+                        heap_cli::thousands(t.added.unwrap_or(0).max(0) as u64),
+                        heap_cli::thousands(t.ctx_exact as u64)
+                    ),
+                    bold,
+                ));
+                for e in t.entries.iter().filter_map(|id| h.entry(*id)) {
+                    body.push(Line::raw(format!(
+                        "  {}",
+                        heap_cli::list_line(e, width.saturating_sub(2))
+                    )));
+                }
+                if body.len() >= room {
+                    break;
+                }
+            }
+        }
+        Tab::Config => {
+            for e in h.base.iter().filter(|e| {
+                matches!(
+                    e.kind,
+                    agent_gc_core::heap::Kind::McpServer | agent_gc_core::heap::Kind::Unreadable
+                )
+            }) {
+                body.push(Line::raw(heap_cli::list_line(e, width)));
+            }
+            if !h.not_loaded.is_empty() {
+                body.push(Line::styled("not loaded", dim));
+                for n in &h.not_loaded {
+                    body.push(Line::raw(sanitize(&format!("  {} — {}", n.name, n.reason))));
+                }
+            }
+            if !h.hidden_attachments.is_empty() {
+                let list: Vec<String> = h
+                    .hidden_attachments
+                    .iter()
+                    .map(|(k, n)| format!("{k} ×{n}"))
+                    .collect();
+                body.push(Line::styled(
+                    format!("not sent to the model: {}", list.join(", ")),
+                    dim,
+                ));
+            }
+        }
+    }
+    lines.extend(body.into_iter().take(room));
+    f.render_widget(Paragraph::new(lines), area);
+}
+
+/// Lines of `raw` cut to `width` characters, produced lazily so a huge
+/// entry costs only what is shown.
+fn wrapped(raw: &str, width: usize) -> impl Iterator<Item = String> + '_ {
+    let width = width.max(1);
+    raw.split('\n').flat_map(move |line| {
+        let mut chars = line.chars().peekable();
+        let mut first = true;
+        std::iter::from_fn(move || {
+            if chars.peek().is_none() && !first {
+                return None;
+            }
+            first = false;
+            Some(chars.by_ref().take(width).collect::<String>())
+        })
+    })
 }
 
 const HEADER: &str = "SESSION / AGENT";
@@ -707,6 +896,96 @@ mod tests {
     use agent_gc_core::top::limits::{AccountLimits, Share, Window};
     use agent_gc_core::top::stall::Stall;
     use ratatui::crossterm::event::KeyCode;
+
+    fn heap_screen(open: Option<(usize, usize)>) -> TopScreen {
+        let mut s = TopScreen::new(two(), t0());
+        let mut v = crate::top::heap_view::HeapView::new("blog-18".into(), 0, "k".into());
+        v.loaded(Ok(crate::top::heap_view::tests::heap()));
+        v.open = open;
+        s.heap = Some(v);
+        s
+    }
+
+    fn text_120x30(s: &TopScreen) -> String {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| draw(f, s)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn heap_list_shows_sections_and_marks_estimates() {
+        let t = text_120x30(&heap_screen(None));
+        for want in [
+            "heap · blog-18",
+            "ctx 90,000 exact",
+            "BASE",
+            "CONVERSATION",
+            "skills (3)",
+            "Read /r/a.json",
+            "≈60.0k",
+            "esc closes",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in\n{t}");
+        }
+        assert!(
+            !t.contains("SESSION / AGENT"),
+            "the tree is hidden under the overlay"
+        );
+    }
+
+    #[test]
+    fn raw_pane_shows_rule_and_text() {
+        let t = text_120x30(&heap_screen(Some((4, 0))));
+        assert!(t.contains("── #4"), "{t}");
+        assert!(t.contains("SCHEMA body"), "{t}");
+    }
+
+    #[test]
+    fn analyzing_shows_spinner_line() {
+        let mut s = TopScreen::new(two(), t0());
+        s.heap = Some(crate::top::heap_view::HeapView::new(
+            "blog-18".into(),
+            0,
+            "k".into(),
+        ));
+        let t = text_120x30(&s);
+        assert!(t.contains("analyzing blog-18"), "{t}");
+        assert!(
+            crate::progress::FRAMES.iter().any(|c| t.contains(*c)),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn huge_entry_renders_only_visible_lines() {
+        let mut s = heap_screen(Some((4, 3)));
+        let big: String = (0..100_000)
+            .map(|i| format!("line {i} {}\n", "x".repeat(40)))
+            .collect();
+        assert!(big.len() > 5_000_000);
+        if let Some(Ok(Some(h))) = s
+            .heap
+            .as_mut()
+            .map(|v| v.state.as_mut().map(|h| h.as_mut()))
+        {
+            h.conversation[2].raw = big;
+        }
+        let t0 = std::time::Instant::now();
+        let t = text_120x30(&s);
+        let took = t0.elapsed();
+        assert_eq!(t.lines().count(), 30);
+        assert!(t.contains("line 3 "), "scrolled by 3: {t}");
+        assert!(!t.contains("line 2 "), "{t}");
+        assert!(took < std::time::Duration::from_millis(50), "{took:?}");
+    }
 
     #[test]
     fn renders_tree_with_ctx_and_status() {

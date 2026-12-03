@@ -22,8 +22,6 @@ pub enum HeapKey {
     Refresh,
 }
 
-// Read by the renderer and the worker (next commit).
-#[allow(dead_code)]
 pub struct HeapView {
     pub name: String,
     /// Index of the session in the screen when opened.
@@ -35,7 +33,6 @@ pub struct HeapView {
     pub since: Instant,
     pub tab: Tab,
     pub sel: usize,
-    pub scroll: usize,
     pub filter: String,
     pub filtering: bool,
     pub kind: Option<Kind>,
@@ -44,7 +41,6 @@ pub struct HeapView {
     pub open: Option<(usize, usize)>,
 }
 
-#[allow(dead_code)]
 impl HeapView {
     pub fn new(name: String, row: usize, key: String) -> HeapView {
         HeapView {
@@ -55,7 +51,6 @@ impl HeapView {
             since: Instant::now(),
             tab: Tab::List,
             sel: 0,
-            scroll: 0,
             filter: String::new(),
             filtering: false,
             kind: None,

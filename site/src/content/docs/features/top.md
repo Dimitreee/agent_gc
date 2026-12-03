@@ -38,6 +38,7 @@ Keys (`?` shows them all):
 | `P` `M` `T` `N` | sort by %CPU, memory, context, pid (as in top) |
 | `/` | filter by session name, folder or agent while you type; `enter` keeps it, `esc` clears it |
 | `K` | end the selected session: asks first, `y` sends SIGTERM and, if it is still there after 5 s, SIGKILL. Only a Claude Code or Codex process, or a Hermes process that runs this one session only (per Hermes' own session leases), and only the exact one shown (pid and start time); recorded in the journal |
+| `H` | what is in the selected session's context, entry by entry: the same list as [`agent-gc heap`](/agent_gc/features/heap/), read on a background thread. `enter` opens an entry's raw text, `/` filters by text, `f` by kind, `s` sorts by size, `n`/`N` jump between entries of 5k or more, `tab` switches to the biggest jumps and to configuration (MCP servers, what is not loaded and why), `r` reads it again, `esc` closes |
 | `h` | show background service sessions |
 | `q` | quit (`esc` clears a filter first) |
 
