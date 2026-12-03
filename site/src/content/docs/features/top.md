@@ -7,19 +7,20 @@ description: "A live view of every running Claude Code and Hermes Agent session,
 Start cost is half the story; the other half is how much a session piles up as it goes. `agent-gc top` is a live view of every running Claude Code session and its subagents:
 
 ```
-agent-gc top · 12:04:31 · 3 sessions: 2 busy, 1 idle, 1 stalled · 2 agents running · ctx 1.2M · cpu 41% · mem 2.3G   sort CTX▼ · ? help  q quit
+agent-gc top · 12:04:31 · 3 sessions: 2 busy, 1 idle, 1 stalled · 2 agents running · ctx 1.2M · cpu 41% · mem 2.3G · disk 12.4G   sort CTX▼ · ? help  q quit
 ~/.claude  5h 42% resets 17:00 · 7d 18% resets Thu · other ~8%
 ~/.claude-work  limits unknown: run agent-gc limits on · %u = share of usage, last 5h
-   PID  %CPU   MEM   CTX             5h   +10m STATE   CMP MODEL      AGO SESSION / AGENT
- 41453  31.0  956M  712k ████████  ~12%   +40k busy      1 opus-5-5    4m ▼ blog-18      ~/blog  · subagent ac9ed17e (general-purpose): last write 10s ago
-                    130k ██                  — running   0 opus-5-5   10s     └ ac9ed17e general-purpose Fix bug
-                                                                              +12 done
-  8821   9.6  712M  415k ██████▌    31%u     — busy      0 opus-5-5    8m ▼ notes-46     ~/notes  · Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
-  7710   0.4  603M   23k ▍          ~1%      — idle      0 opus-5-5    2h ▶ blog-7b      ~/blog
+   PID  %CPU   ME  DISKM   CTX             5h   +10m STATE   CMP MODEL      AGO SESSION / AGENT
+ 41453  31.0  956  7.4GM  712k ████████  ~12%   +40k busy      1 opus-5-5    4m ▼ blog-18      ~/blog  · subagent ac9ed17e (general-purpose): last write 10s ago
+                          130k ██                  — running   0 opus-5-5   10s     └ ac9ed17e general-purpose Fix bug
+                                                                                    +12 done
+  8821   9.6  712  4.9GM  415k ██████▌    31%u     — busy      0 opus-5-5    8m ▼ notes-46     ~/notes  · Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
+  7710   0.4  603      M   23k ▍          ~1%      — idle      0 opus-5-5    2h ▶ blog-7b      ~/blog
 ```
 
 - Laid out like htop: the numbers on the left, the session / agent tree on the right, using the whole width of the terminal. The first line sums up like top's: the time, how many sessions are busy, idle and stalled, running agents, the context of all sessions together, and CPU and memory of all their processes.
 - **PID**, **%CPU** and **MEM** are the session's Claude Code process together with everything it started (MCP servers, shells, builds): CPU in percent of one core (`…` until it has been sampled twice), resident memory. Subagents run inside their session's process and have none of their own.
+- **DISK** is what the session holds in build caches it made (directories marked `CACHEDIR.TAG`, such as a cargo `target/`, created after the session started in a directory it worked in): the allocated size, hard-linked files counted once. Blank when it holds none, `…` until measured; sizes are measured in the background and refreshed about once a minute. A cache several sessions built in counts in each of them; `disk` in the first line counts every cache once. These are the caches that go to the graveyard when the session ends (see [Automatic cleaning](/agent_gc/features/cleaning/#build-caches)).
 - **CTX** is the context the last model reply carried (input + cache read + cache write tokens): yellow from 150k, red from 300k or after a compaction (`top_warn_tokens` / `top_alert_tokens` in the settings). **+10m** is how much it grew in the last 10 minutes, **CMP** how many times it was compacted (`…` while still counting).
 - Subagents hang under the session that started them; finished ones fold into one `+N done` line. Background sessions (`sdk-cli`, e.g. memory plugins' observers) are hidden until you press `h`. A session that exits stays grey for a minute.
 - It reads session files, the process list and transcripts: the ends of them while it runs, plus one full pass per transcript in the background to count compactions. To find and drive terminals it runs `ps`, `tmux` and `osascript` (each call is cut off after 10 s). It ends a session only when you press `K` on it and confirm with `y`.
@@ -54,7 +55,7 @@ Typing into a session:
 - A line must start with a letter or digit (any alphabet) or one of `" ' ( [ { < «`: `/` opens slash commands (`c` is the one exception, for `/compact`), and characters like `!`, `#` or `?` switch Claude Code's input mode or open a menu. A line whose last word starts with `@` is refused too, since Enter would pick a file from the completion list instead of sending.
 - tmux and iTerm2 only. The first time, macOS asks whether your terminal may control iTerm2 (Automation); if you said no, turn it on in System Settings → Privacy & Security → Automation. For sessions in other terminals `top` shows the tty and the folder. The tmux path is implemented and unit-tested but has not been tried against a live tmux yet (iTerm2 has).
 
-`agent-gc top --json` prints one snapshot as `{ "limits": [...], "sessions": [...] }`: one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall` (the diagnosis by kind, plus `"text"`: what the screen shows after the name). It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
+`agent-gc top --json` prints one snapshot as `{ "limits": [...], "disk_total": n, "sessions": [...] }` (each session carries `disk`, bytes or null; `disk_total` counts every cache once): one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall` (the diagnosis by kind, plus `"text"`: what the screen shows after the name). It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
 
 ## Limits
 

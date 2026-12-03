@@ -8,8 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 
-use crate::artifacts::{attribute, with_scratchpad, Artifact, DirsIndex, SessionDirs};
-use crate::cleanup::size_of;
+use crate::artifacts::{attribute, disk_usage, with_scratchpad, Artifact, DirsIndex, SessionDirs};
 use crate::gc::graveyard::TTL_CACHE;
 use crate::gc::heaps::quarantine_or_trash;
 use crate::gc::{Anchor, Freed, Generation, Heap, Intrinsic, Object, Policy, ReclaimEnv, Snapshot};
@@ -27,6 +26,55 @@ pub fn short_id(id: &str) -> &str {
 fn indexes() -> &'static Mutex<HashMap<PathBuf, DirsIndex>> {
     static ALL: OnceLock<Mutex<HashMap<PathBuf, DirsIndex>>> = OnceLock::new();
     ALL.get_or_init(Default::default)
+}
+
+/// A measured size is trusted this long: a cache nobody uses does not
+/// change, and walking tens of gigabytes on every pass would cost more than
+/// the feature saves.
+const SIZE_TTL: Duration = Duration::from_secs(24 * 3600);
+
+/// Sizes of dead caches, with when they were measured (seconds since the
+/// epoch), saved beside the index so every process shares them.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Sizes {
+    sizes: HashMap<PathBuf, (u64, u64)>,
+}
+
+fn size_caches() -> &'static Mutex<HashMap<PathBuf, Sizes>> {
+    static ALL: OnceLock<Mutex<HashMap<PathBuf, Sizes>>> = OnceLock::new();
+    ALL.get_or_init(Default::default)
+}
+
+fn epoch_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The size of the cache at `path`, measured at most once per `SIZE_TTL`
+/// when there is a place (`file`) to remember it.
+fn size_cached(path: &Path, file: Option<&Path>) -> u64 {
+    let Some(file) = file else {
+        return disk_usage(path);
+    };
+    let now = epoch_secs(SystemTime::now());
+    let fresh = |at: u64| now.saturating_sub(at) < SIZE_TTL.as_secs();
+    let mut all = size_caches().lock().unwrap_or_else(|e| e.into_inner());
+    let known = all.entry(file.to_path_buf()).or_insert_with(|| {
+        std::fs::read(file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    });
+    if let Some((bytes, _)) = known.sizes.get(path).filter(|(_, at)| fresh(*at)) {
+        return *bytes;
+    }
+    let bytes = disk_usage(path);
+    known.sizes.retain(|_, (_, at)| fresh(*at));
+    known.sizes.insert(path.to_path_buf(), (bytes, now));
+    if let Ok(json) = serde_json::to_vec(known) {
+        let _ = crate::config_edit::write_atomic(file, &json);
+    }
+    bytes
 }
 
 /// Every Claude Code session of these installations with its directories.
@@ -154,7 +202,13 @@ impl BuildCacheHeap {
         (found, running)
     }
 
-    fn object(a: &Artifact, running: &Running) -> Object {
+    fn sizes_file(&self) -> Option<PathBuf> {
+        self.index_path
+            .as_ref()
+            .map(|p| p.with_file_name("cache_sizes.json"))
+    }
+
+    fn object(&self, a: &Artifact, running: &Running) -> Object {
         let short: Vec<&str> = a.sessions.iter().map(|s| short_id(s)).collect();
         let intrinsic = if wanted(&a.path, &a.sessions, &running.ids, &running.cwds) {
             Intrinsic::Live("its session runs or an agent works beside it".into())
@@ -173,7 +227,7 @@ impl BuildCacheHeap {
             ),
             // Sized only when it may go.
             bytes: if intrinsic == Intrinsic::Garbage {
-                size_of(&a.path)
+                size_cached(&a.path, self.sizes_file().as_deref())
             } else {
                 0
             },
@@ -204,14 +258,14 @@ impl Heap for BuildCacheHeap {
     }
     fn enumerate(&self, snap: &Snapshot) -> Vec<Object> {
         let (found, running) = self.artifacts(snap);
-        found.iter().map(|a| Self::object(a, &running)).collect()
+        found.iter().map(|a| self.object(a, &running)).collect()
     }
     fn refresh(&self, obj: &Object, snap: &Snapshot) -> Option<Object> {
         let (found, running) = self.artifacts(snap);
         found
             .iter()
             .find(|a| a.path.display().to_string() == obj.id)
-            .map(|a| Self::object(a, &running))
+            .map(|a| self.object(a, &running))
     }
     fn reclaim(&self, obj: &Object, env: &ReclaimEnv) -> Result<Freed> {
         let (found, _) = self.artifacts(env.snap);
@@ -465,6 +519,23 @@ mod tests {
         let items = garbage_of(w.heap(false, born_now), snap(vec![]));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].id, c.display().to_string());
+    }
+
+    #[test]
+    fn a_dead_cache_is_sized_once_not_on_every_pass() {
+        let w = World::new();
+        let wt = w.worktree("wt");
+        let c = w.cache(&wt.join("target"));
+        w.session("s1", &wt);
+        let mut heap = w.heap(false, born_now);
+        heap.index_path = Some(w.root.join("data/session_dirs.json"));
+        fs::create_dir_all(w.root.join("data")).unwrap();
+        let first = heap.enumerate(&snap(vec![]))[0].bytes;
+        assert!(first >= 1000);
+        fs::write(c.join("more"), vec![1u8; 300_000]).unwrap();
+        assert_eq!(heap.enumerate(&snap(vec![]))[0].bytes, first);
+        // Another process (the CLI after the daemon) reads the saved sizes.
+        assert!(w.root.join("data/cache_sizes.json").exists());
     }
 
     #[test]

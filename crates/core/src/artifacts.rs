@@ -288,6 +288,29 @@ pub fn attribute(
         .collect()
 }
 
+/// Bytes `path` takes on disk: allocated blocks, with a file that has
+/// several hard links counted once (cargo links its outputs that way, so
+/// the sum of file lengths would nearly double a `target/`).
+pub fn disk_usage(path: &Path) -> u64 {
+    fn walk(p: &Path, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(m) = fs::symlink_metadata(p) else {
+            return 0;
+        };
+        if m.is_dir() {
+            let inside: u64 = fs::read_dir(p)
+                .map(|it| it.flatten().map(|e| walk(&e.path(), seen)).sum())
+                .unwrap_or(0);
+            return m.blocks() * 512 + inside;
+        }
+        if m.nlink() > 1 && !seen.insert((m.dev(), m.ino())) {
+            return 0;
+        }
+        m.blocks() * 512
+    }
+    walk(path, &mut Default::default())
+}
+
 /// When the file or directory was created; `None` where the filesystem
 /// does not record it.
 pub fn birth_time(p: &Path) -> Option<SystemTime> {
@@ -531,6 +554,19 @@ mod tests {
         assert_eq!(s.dirs, vec![PathBuf::from("/work"), tmp.join("proj/s1")]);
         let none = with_scratchpad(session("zz", &[]), &tmp);
         assert!(none.dirs.is_empty());
+    }
+
+    #[test]
+    fn disk_usage_counts_a_hard_linked_file_once() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("target");
+        fs::create_dir_all(dir.join("deps")).unwrap();
+        fs::write(dir.join("deps/lib"), vec![7u8; 400_000]).unwrap();
+        fs::hard_link(dir.join("deps/lib"), dir.join("lib")).unwrap();
+        fs::write(dir.join("other"), vec![7u8; 100_000]).unwrap();
+        let used = disk_usage(&dir);
+        assert!((500_000..700_000).contains(&used), "{used}");
+        assert_eq!(disk_usage(&dir.join("missing")), 0);
     }
 
     #[test]

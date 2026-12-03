@@ -9,8 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::artifacts::{attribute, with_scratchpad, DirsIndex, SessionDirs};
-use crate::cleanup::size_of;
+use crate::artifacts::{attribute, disk_usage, with_scratchpad, DirsIndex, SessionDirs};
 
 /// How often the sessions' directories are searched for caches.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
@@ -71,7 +70,7 @@ fn look(
         let bytes = match fresh {
             Some((b, _)) => *b,
             None => {
-                let b = size_of(&a.path);
+                let b = disk_usage(&a.path);
                 state.sizes.insert(a.path.clone(), (b, now));
                 b
             }
