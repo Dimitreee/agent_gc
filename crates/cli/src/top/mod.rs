@@ -1,6 +1,7 @@
 //! `agent-gc top`: live tree of Claude Code sessions and their subagents, with
 //! keys to jump to a session's terminal and to type into it.
 
+mod heap_view;
 mod render;
 mod screen;
 mod tail;
@@ -20,6 +21,7 @@ use std::time::{Duration as StdDuration, Instant};
 use agent_gc_core::chrono::Utc;
 use agent_gc_core::claude::sources::{configured_hook_commands, configured_mcp_servers};
 use agent_gc_core::engine::Engine;
+use agent_gc_core::heap::{self, Heap};
 use agent_gc_core::procs::{ProcInfo, ProcSampler, ProcessTable, SystemProcesses};
 use agent_gc_core::top::cc_settings::{stash_key, vim_mode};
 use agent_gc_core::top::limits::{group_by_account, AccountLimits};
@@ -174,15 +176,7 @@ fn inputs<'a>(
 /// `{ "limits": [...], "sessions": [...] }`. One process sample, so child
 /// CPU is unknown.
 pub fn json(engine: &Engine) -> anyhow::Result<()> {
-    let src = sources(engine);
-    let procs = ProcSampler::new().sample();
-    let ttys = agent_gc_core::top::tty::ttys();
-    let mut top = Top::new();
-    // The first pass only starts the compaction counts; the closed
-    // transcripts are scanned once, in the second.
-    top.snapshot_rows(&inputs(&src, &procs, &ttys), Utc::now());
-    top.finish_counts();
-    let (sessions, limits) = top.snapshot_with_limits(&inputs(&src, &procs, &ttys), Utc::now());
+    let (sessions, limits) = one_snapshot(engine);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -191,6 +185,52 @@ pub fn json(engine: &Engine) -> anyhow::Result<()> {
         }))?
     );
     Ok(())
+}
+
+/// Analyze a session's context on its own thread; the result comes back
+/// keyed by the session, so a view opened on another session ignores it.
+fn spawn_heap(
+    row: &SessionRow,
+    installs: &[Installation],
+    data_dir: &Path,
+    tx: &Sender<(String, Result<Heap, String>)>,
+) {
+    let key = key_of(row);
+    let Some(transcript) = row.transcript.clone() else {
+        let _ = tx.send((key, Err("no transcript found for this session".into())));
+        return;
+    };
+    let inst = installs
+        .iter()
+        .find(|i| i.id == row.install_id && i.agent == AgentKind::Claude)
+        .cloned();
+    let (cwd, data_dir, tx) = (row.cwd.clone(), data_dir.to_path_buf(), tx.clone());
+    std::thread::spawn(move || {
+        let cfg = inst.and_then(|i| {
+            let store = agent_gc_core::store::Store::open(data_dir).ok()?;
+            Some(heap::base::config(&i, &cwd, &store))
+        });
+        let r = heap::analyze(&transcript, cfg).map_err(|e| format!("cannot read transcript: {e}"));
+        let _ = tx.send((key, r));
+    });
+}
+
+/// One snapshot of the live sessions, outside the interactive screen.
+fn one_snapshot(engine: &Engine) -> (Vec<SessionRow>, Vec<AccountLimits>) {
+    let src = sources(engine);
+    let procs = ProcSampler::new().sample();
+    let ttys = agent_gc_core::top::tty::ttys();
+    let mut top = Top::new();
+    // The first pass only starts the compaction counts; the closed
+    // transcripts are scanned once, in the second.
+    top.snapshot_rows(&inputs(&src, &procs, &ttys), Utc::now());
+    top.finish_counts();
+    top.snapshot_with_limits(&inputs(&src, &procs, &ttys), Utc::now())
+}
+
+/// The live sessions, as `top --json` lists them.
+pub(crate) fn live_rows(engine: &Engine) -> Vec<SessionRow> {
+    one_snapshot(engine).0
 }
 
 /// Closed transcripts are scanned at most this often.
@@ -470,6 +510,7 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     let (tx, rx) = channel();
     let (focus_tx, focus_rx) = channel::<String>();
     let (kill_tx, kill_rx) = channel::<(String, String)>();
+    let (heap_tx, heap_rx) = channel::<(String, Result<Heap, String>)>();
     let mut terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     let hook = std::panic::take_hook();
@@ -539,6 +580,12 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                                         .end_done(&key, "no process known for this session".into()),
                                 }
                             }
+                            TopAction::Heap(i) | TopAction::HeapRefresh(i) => spawn_heap(
+                                &screen.sessions[i].row,
+                                &installs,
+                                engine.store.root(),
+                                &heap_tx,
+                            ),
                             TopAction::ShowTail(i, id) => {
                                 let path = screen.agent(i, &id).map(|a| a.transcript.clone());
                                 match path.map(|p| read_tail(&p)) {
@@ -562,6 +609,11 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
             }
             while let Ok((key, msg)) = kill_rx.try_recv() {
                 screen.end_done(&key, msg);
+            }
+            while let Ok((key, r)) = heap_rx.try_recv() {
+                if let Some(v) = screen.heap.as_mut().filter(|v| v.key == key) {
+                    v.loaded(r);
+                }
             }
             changed |= watcher.as_ref().is_some_and(FsWatcher::changed);
             // A finished limits scan is shown on the next frame.

@@ -290,7 +290,7 @@ pub fn hook_outputs(lines: impl BufRead) -> Vec<HookOutput> {
 }
 
 /// The model-visible hook output of one transcript line, if it has any.
-fn hook_output_of(v: &Value) -> Option<HookOutput> {
+pub(crate) fn hook_output_of(v: &Value) -> Option<HookOutput> {
     if v["type"] != "attachment" {
         return None;
     }

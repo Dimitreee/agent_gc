@@ -96,6 +96,15 @@ agent-gc top --json      # one snapshot: account limits and the session tree
 
 See [agent-gc top](/agent_gc/features/top/).
 
+## agent-gc heap
+
+```
+agent-gc heap [<session>] [--raw | --show <id> | --grep <text> | --jumps] [--json]
+agent-gc heap --config [<path>] [--json]
+```
+
+What is in one session's context right now, entry by entry, in raw form: the base (instructions, listings, MCP servers, Claude Code's unreadable system prompt) and the conversation since the last compaction. Sizes are exact where the session's usage records allow, `≈` otherwise. See [agent-gc heap](/agent_gc/features/heap/).
+
 ## agent-gc limits
 
 ```sh

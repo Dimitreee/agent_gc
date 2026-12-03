@@ -15,6 +15,7 @@ Usage:
 See:
   scan [--json]                 start cost, heaviest sources, what to clean
   top [--json]                  live view of running Claude Code sessions
+  heap [<session>] [--raw]      what is in a session's context, entry by entry
   budget repo [<path>]          this repository's start cost vs .agent-gc.toml
 
 Clean:
@@ -107,6 +108,30 @@ Examples:
   agent-gc log --processes --since 1d -v
   agent-gc log --grep playwright
   agent-gc log -f",
+    ),
+    (
+        "heap",
+        "\
+Usage: agent-gc heap [<session>] [--raw | --show <id> | --grep <text> |
+                                  --jumps] [--json]
+       agent-gc heap --config [<path>] [--json]
+
+What is in one session's context right now, one line per entry.
+
+Options:
+  --raw            every entry with its raw text
+  --show <id>      one entry raw
+  --grep <text>    entries whose raw text contains text
+  --jumps          the 10 turns that added the most
+  --config [path]  what a new session in a folder loads
+  --json           the same as JSON
+
+<session> is a name as in `agent-gc top`, a session id prefix (4+ chars), a
+pid, or a transcript path. Without one: the most recently active session in
+the current directory.
+
+Sizes marked ≈ are estimates; the others come from the session's own usage
+records. Raw text is printed only here, nothing is stored or sent.",
     ),
     (
         "top",
@@ -219,6 +244,7 @@ fn options(cmd: &str) -> &'static [&'static str] {
             "--daemon",
         ],
         "sched" => &["--yes"],
+        "heap" => &["--raw", "--show", "--grep", "--jumps", "--config", "--json"],
         _ => &[],
     }
 }
@@ -293,6 +319,19 @@ mod tests {
             c(&["clean", "-h"]),
             Ok(Check::Help(command_help("clean").unwrap()))
         );
+    }
+
+    #[test]
+    fn heap_options() {
+        for args in [
+            &["heap", "--raw"][..],
+            &["heap", "x", "--show", "3"],
+            &["heap", "--config", "/tmp/x"],
+            &["heap", "--json"],
+        ] {
+            assert_eq!(c(args), Ok(Check::Run), "{args:?}");
+        }
+        assert!(c(&["heap", "--rwa"]).is_err());
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration as StdDuration, Instant};
 
+use super::heap_view::{HeapKey, HeapView};
 use agent_gc_core::chrono::{DateTime, Duration, Local, Utc};
 use agent_gc_core::top::limits::AccountLimits;
 use agent_gc_core::top::snapshot::{AgentRow, SessionRow};
@@ -50,6 +51,10 @@ pub enum TopAction {
     Expand(usize),
     /// End this session's process (confirmed with `y`).
     Kill(usize),
+    /// Analyze this session's context for the `H` overlay.
+    Heap(usize),
+    /// Analyze it again (`r` in the overlay).
+    HeapRefresh(usize),
 }
 
 /// Column the session lines are ordered by. Agents keep their tree order
@@ -128,6 +133,7 @@ pub const HELP: &[&str] = &[
     "sort       < > previous/next column · R reverse",
     "           P %CPU · M memory · T context · N pid",
     "filter     / type to filter by name, folder or agent · enter keep · esc clear",
+    "heap       H what is in the selected session's context",
     "end        K end the selected session (asks y/n; SIGTERM, SIGKILL after 5 s)",
     "show       h service sessions · ? this help",
     "quit       q (esc clears a filter first)",
@@ -260,6 +266,8 @@ pub struct TopScreen {
     pub results: Vec<(DateTime<Local>, String)>,
     /// (title, lines) of an open transcript tail.
     pub tail: Option<(String, Vec<String>)>,
+    /// The `H` overlay, when open.
+    pub heap: Option<HeapView>,
     pub show_service: bool,
     /// Plan limits per account, for the header.
     pub limits: Vec<AccountLimits>,
@@ -297,6 +305,7 @@ impl TopScreen {
             ending: HashMap::new(),
             results: Vec::new(),
             tail: None,
+            heap: None,
             show_service: false,
             limits: Vec::new(),
             limits_loading: false,
@@ -569,6 +578,37 @@ impl TopScreen {
             }
             return self.quit(presses);
         }
+        if let Some(v) = &mut self.heap {
+            return match v.on_key(key) {
+                HeapKey::Stay => TopAction::None,
+                HeapKey::Close => {
+                    self.heap = None;
+                    TopAction::None
+                }
+                HeapKey::Refresh => {
+                    // Rows are rebuilt on every snapshot: find the session again.
+                    let key = v.key.clone();
+                    match self
+                        .sessions
+                        .iter()
+                        .position(|s| s.gone_since.is_none() && key_of(&s.row) == key)
+                    {
+                        Some(i) => {
+                            if let Some(v) = &mut self.heap {
+                                v.row = i;
+                            }
+                            TopAction::HeapRefresh(i)
+                        }
+                        None => {
+                            if let Some(v) = &mut self.heap {
+                                v.loaded(Err("the session has ended".into()));
+                            }
+                            TopAction::None
+                        }
+                    }
+                }
+            };
+        }
         if self.tail.is_some() {
             if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
                 self.tail = None;
@@ -751,6 +791,11 @@ impl TopScreen {
                 }
             }
             (KeyCode::Enter, Sel::Agent(_, id)) => TopAction::ShowTail(si, id.clone()),
+            (KeyCode::Char('H'), _) => {
+                let name = self.sessions[si].row.name.clone();
+                self.heap = Some(HeapView::new(name, si, k));
+                TopAction::Heap(si)
+            }
             (KeyCode::Char('K'), _) if gone => {
                 self.status = ENDED.into();
                 TopAction::None
@@ -896,6 +941,43 @@ mod tests {
         assert!(text(&s).contains("observer"), "{}", text(&s));
         s.on_key(key(KeyCode::Char('h')));
         assert!(!text(&s).contains("observer"));
+    }
+
+    #[test]
+    fn shift_h_on_session_and_agent_asks_for_heap() {
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('H'))), TopAction::Heap(0));
+        assert_eq!(s.heap.as_ref().unwrap().name, "blog-18");
+        // Keys go to the overlay while it is open; esc closes it.
+        assert_eq!(s.on_key(key(KeyCode::Char('r'))), TopAction::HeapRefresh(0));
+        assert_eq!(s.on_key(key(KeyCode::Esc)), TopAction::None);
+        assert!(s.heap.is_none());
+        // On a subagent row: the session it belongs to.
+        s.on_key(key(KeyCode::Down));
+        assert_eq!(s.on_key(key(KeyCode::Char('H'))), TopAction::Heap(0));
+    }
+
+    #[test]
+    fn refresh_follows_the_session_not_the_row_index() {
+        let mut s = TopScreen::new(two(), t0());
+        s.on_key(key(KeyCode::Char('H')));
+        // The session list is rebuilt with the viewed session second.
+        let mut rows = two();
+        rows.reverse();
+        s.update(rows, t0());
+        let want = s
+            .sessions
+            .iter()
+            .position(|x| x.row.name == "blog-18")
+            .unwrap();
+        assert_eq!(
+            s.on_key(key(KeyCode::Char('r'))),
+            TopAction::HeapRefresh(want)
+        );
+        // Gone: no refresh, the view says so instead of waiting forever.
+        s.update(vec![], t0() + Duration::minutes(1));
+        assert_eq!(s.on_key(key(KeyCode::Char('r'))), TopAction::None);
+        assert!(s.heap.as_ref().unwrap().state.is_err());
     }
 
     #[test]
