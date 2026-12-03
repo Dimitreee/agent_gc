@@ -69,7 +69,11 @@ pub fn measure_dir(dir: &Path) -> Vec<Measurement> {
         return vec![];
     };
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?))
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, f64>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
     });
     let Ok(rows) = rows else { return vec![] };
     rows.flatten()
@@ -125,7 +129,9 @@ fn skills(dir: &Path) -> Vec<(String, usize)> {
             if p.is_dir() {
                 stack.push(p);
             } else if p.file_name().is_some_and(|n| n == "SKILL.md") {
-                let Ok(text) = fs::read_to_string(&p) else { continue };
+                let Ok(text) = fs::read_to_string(&p) else {
+                    continue;
+                };
                 let front = text.split("---").nth(1).unwrap_or("");
                 let name = p
                     .parent()
@@ -182,7 +188,15 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
         } else {
             0
         };
-        list.push(source(format!("mcp:{name}"), SourceKind::McpServer, name, tokens, on, true, flags));
+        list.push(source(
+            format!("mcp:{name}"),
+            SourceKind::McpServer,
+            name,
+            tokens,
+            on,
+            true,
+            flags,
+        ));
     }
     list.sort_by_key(|s| std::cmp::Reverse(s.tokens));
     calibrate(&mut list, headline(&measure_dir(dir), Utc::now()));
@@ -253,7 +267,9 @@ pub fn set_enabled(inst: &Installation, store: &Store, source_id: &str, on: bool
         bail!("{source_id} cannot be switched in Hermes yet");
     };
     let path = inst.config_dir.join("config.yaml");
-    edit_text(&path, &store.backups_dir(), |before| toggle_yaml(before.unwrap_or(""), name, on))
+    edit_text(&path, &store.backups_dir(), |before| {
+        toggle_yaml(before.unwrap_or(""), name, on)
+    })
 }
 
 pub fn mcp_commands(inst: &Installation) -> Vec<String> {
@@ -261,8 +277,17 @@ pub fn mcp_commands(inst: &Installation) -> Vec<String> {
         .into_iter()
         .filter_map(|(_, c, _)| {
             let cmd = c["command"].as_str()?.to_string();
-            let args = c["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str());
-            Some(std::iter::once(cmd.as_str()).chain(args).collect::<Vec<_>>().join(" "))
+            let args = c["args"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a.as_str());
+            Some(
+                std::iter::once(cmd.as_str())
+                    .chain(args)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
         })
         .collect()
 }
@@ -294,7 +319,10 @@ mod tests {
     #[test]
     fn toggle_round_trip_keeps_the_file() {
         let off = toggle_yaml(CFG, "docs", false).unwrap();
-        assert!(off.contains("  docs:\n    enabled: false\n    command"), "{off}");
+        assert!(
+            off.contains("  docs:\n    enabled: false\n    command"),
+            "{off}"
+        );
         let v: Value = serde_yaml::from_str(&off).unwrap();
         assert_eq!(v["mcp_servers"]["docs"]["enabled"], Value::Bool(false));
         assert_eq!(toggle_yaml(&off, "docs", true).unwrap(), CFG);
@@ -325,9 +353,15 @@ mod tests {
         assert!(discover(d.path(), &HashMap::new()).is_empty());
         fs::create_dir_all(d.path().join(".hermes")).unwrap();
         fs::write(d.path().join(".hermes/config.yaml"), CFG).unwrap();
-        assert_eq!(discover(d.path(), &HashMap::new())[0].id, "hermes:~/.hermes");
+        assert_eq!(
+            discover(d.path(), &HashMap::new())[0].id,
+            "hermes:~/.hermes"
+        );
         let i = &discover(d.path(), &HashMap::new())[0];
-        let names: Vec<_> = mcp_servers(&i.config_dir).into_iter().map(|s| s.0).collect();
+        let names: Vec<_> = mcp_servers(&i.config_dir)
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
         assert_eq!(names, ["docs", "other"]);
     }
 }
