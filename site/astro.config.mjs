@@ -32,6 +32,7 @@ export default defineConfig({
 						{ label: 'Automatic cleaning', slug: 'features/cleaning' },
 						{ label: 'Repository budget', slug: 'features/repo-budget' },
 						{ label: 'agent-gc top', slug: 'features/top' },
+						{ label: 'agent-gc heap', slug: 'features/heap' },
 						{ label: 'agent-gc sched', slug: 'features/sched' },
 						{ label: 'Supported agents', slug: 'features/agents' },
 					],

@@ -174,15 +174,7 @@ fn inputs<'a>(
 /// `{ "limits": [...], "sessions": [...] }`. One process sample, so child
 /// CPU is unknown.
 pub fn json(engine: &Engine) -> anyhow::Result<()> {
-    let src = sources(engine);
-    let procs = ProcSampler::new().sample();
-    let ttys = agent_gc_core::top::tty::ttys();
-    let mut top = Top::new();
-    // The first pass only starts the compaction counts; the closed
-    // transcripts are scanned once, in the second.
-    top.snapshot_rows(&inputs(&src, &procs, &ttys), Utc::now());
-    top.finish_counts();
-    let (sessions, limits) = top.snapshot_with_limits(&inputs(&src, &procs, &ttys), Utc::now());
+    let (sessions, limits) = one_snapshot(engine);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -191,6 +183,24 @@ pub fn json(engine: &Engine) -> anyhow::Result<()> {
         }))?
     );
     Ok(())
+}
+
+/// One snapshot of the live sessions, outside the interactive screen.
+fn one_snapshot(engine: &Engine) -> (Vec<SessionRow>, Vec<AccountLimits>) {
+    let src = sources(engine);
+    let procs = ProcSampler::new().sample();
+    let ttys = agent_gc_core::top::tty::ttys();
+    let mut top = Top::new();
+    // The first pass only starts the compaction counts; the closed
+    // transcripts are scanned once, in the second.
+    top.snapshot_rows(&inputs(&src, &procs, &ttys), Utc::now());
+    top.finish_counts();
+    top.snapshot_with_limits(&inputs(&src, &procs, &ttys), Utc::now())
+}
+
+/// The live sessions, as `top --json` lists them.
+pub(crate) fn live_rows(engine: &Engine) -> Vec<SessionRow> {
+    one_snapshot(engine).0
 }
 
 /// Closed transcripts are scanned at most this often.
