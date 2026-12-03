@@ -1,0 +1,495 @@
+//! What a session left on disk: the build caches it made.
+//!
+//! A session's start and the directories it worked in come from its
+//! transcript; a tagged cache directory under them that was born after the
+//! session started is the session's. What was there before is not.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+use crate::gc::canonical_lenient;
+
+pub const CACHE_TAG: &str = "CACHEDIR.TAG";
+/// The line a cache directory tag starts with (bford.info/cachedir).
+pub const CACHE_SIGNATURE: &str = "Signature: 8a477f597d28d172789f06886806bc55";
+/// How far below a session's directory caches are looked for.
+pub const MAX_DEPTH: usize = 4;
+
+/// A session and the directories it worked in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionDirs {
+    /// The transcript's file stem.
+    pub session_id: String,
+    /// The first timestamp in the transcript.
+    pub started: SystemTime,
+    /// Every distinct `cwd` of the transcript, canonical, sorted.
+    pub dirs: Vec<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct Line {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    timestamp: Option<String>,
+}
+
+struct Seen {
+    len: u64,
+    mtime: Option<SystemTime>,
+    /// End of the last whole line read.
+    offset: u64,
+    started: Option<SystemTime>,
+    dirs: BTreeSet<PathBuf>,
+}
+
+/// Sessions' directories, read from transcripts a tail at a time: a
+/// transcript that grew is read from where the last read stopped.
+#[derive(Default)]
+pub struct DirsIndex {
+    seen: HashMap<PathBuf, Seen>,
+}
+
+impl DirsIndex {
+    /// `None` for a transcript without a timestamp or without a `cwd`.
+    pub fn get(&mut self, transcript: &Path) -> Option<SessionDirs> {
+        let Ok(meta) = fs::metadata(transcript) else {
+            self.seen.remove(transcript);
+            return None;
+        };
+        let (len, mtime) = (meta.len(), meta.modified().ok());
+        let seen = self
+            .seen
+            .entry(transcript.to_path_buf())
+            .or_insert_with(|| Seen {
+                len: 0,
+                mtime: None,
+                offset: 0,
+                started: None,
+                dirs: BTreeSet::new(),
+            });
+        if len < seen.offset {
+            // Rewritten: start over.
+            seen.offset = 0;
+            seen.started = None;
+            seen.dirs.clear();
+        }
+        if seen.len != len || seen.mtime != mtime || seen.offset == 0 {
+            read_tail(transcript, seen);
+            seen.len = len;
+            seen.mtime = mtime;
+        }
+        let started = seen.started?;
+        if seen.dirs.is_empty() {
+            return None;
+        }
+        Some(SessionDirs {
+            session_id: transcript.file_stem()?.to_string_lossy().into_owned(),
+            started,
+            dirs: seen.dirs.iter().cloned().collect(),
+        })
+    }
+
+    /// How far the transcript has been read.
+    pub fn offset(&self, transcript: &Path) -> u64 {
+        self.seen.get(transcript).map_or(0, |s| s.offset)
+    }
+}
+
+fn read_tail(transcript: &Path, seen: &mut Seen) {
+    let Ok(mut f) = fs::File::open(transcript) else {
+        return;
+    };
+    if f.seek(SeekFrom::Start(seen.offset)).is_err() {
+        return;
+    }
+    let mut r = BufReader::new(f);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match r.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.last() != Some(&b'\n') {
+                    break; // still being written
+                }
+                seen.offset += n as u64;
+            }
+        }
+        let Ok(line) = serde_json::from_slice::<Line>(&buf) else {
+            continue;
+        };
+        if seen.started.is_none() {
+            seen.started = line
+                .timestamp
+                .as_deref()
+                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .map(SystemTime::from);
+        }
+        if let Some(cwd) = line.cwd.filter(|c| c.starts_with('/')) {
+            let p = PathBuf::from(cwd);
+            if !seen.dirs.contains(&p) {
+                seen.dirs.insert(canonical_lenient(&p));
+            }
+        }
+    }
+}
+
+/// The session's own temp directory, `<tmp_root>/<project>/<session id>`,
+/// is one of its directories too.
+pub fn with_scratchpad(mut s: SessionDirs, tmp_root: &Path) -> SessionDirs {
+    let Ok(projects) = fs::read_dir(tmp_root) else {
+        return s;
+    };
+    for project in projects.flatten() {
+        let own = project.path().join(&s.session_id);
+        if fs::symlink_metadata(&own).is_ok_and(|m| m.is_dir()) && !s.dirs.contains(&own) {
+            s.dirs.push(own);
+        }
+    }
+    s
+}
+
+fn tagged(dir: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; CACHE_SIGNATURE.len()];
+    fs::File::open(dir.join(CACHE_TAG))
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && head == *CACHE_SIGNATURE.as_bytes()
+}
+
+/// Tagged cache directories at most `MAX_DEPTH` levels below `dir`. Never
+/// looks inside a cache, `.git` or `node_modules`, never follows a symlink,
+/// and never searches the root, `home` or a directory above `home`.
+pub fn find_caches(dir: &Path, home: &Path) -> Vec<PathBuf> {
+    let dir = canonical_lenient(dir);
+    if dir.parent().is_none() || canonical_lenient(home).starts_with(&dir) {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    walk(&dir, 1, &mut out);
+    out.sort();
+    out
+}
+
+fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue; // files and symlinks
+        }
+        let name = e.file_name();
+        if name == ".git" || name == "node_modules" {
+            continue;
+        }
+        let path = e.path();
+        if tagged(&path) {
+            out.push(path);
+        } else if depth < MAX_DEPTH {
+            walk(&path, depth + 1, out);
+        }
+    }
+}
+
+/// A build cache and the sessions it was born in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Artifact {
+    pub path: PathBuf,
+    pub born: SystemTime,
+    /// Ids of the sessions that claim it, sorted.
+    pub sessions: Vec<String>,
+    pub main_checkout: bool,
+}
+
+/// Whether `path` lies in a repository's main checkout: the nearest
+/// directory above it that has `.git` has it as a directory (a linked
+/// worktree has a file there).
+pub fn in_main_checkout(path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .find_map(|a| fs::symlink_metadata(a.join(".git")).ok())
+        .is_some_and(|m| m.is_dir())
+}
+
+/// Caches under the sessions' directories with the sessions they were born
+/// in: born at or after the session's start. A cache no session claims, or
+/// whose birth time is unknown, is left out.
+pub fn attribute(
+    sessions: &[SessionDirs],
+    home: &Path,
+    born: &dyn Fn(&Path) -> Option<SystemTime>,
+) -> Vec<Artifact> {
+    let mut found: HashMap<&Path, Vec<PathBuf>> = HashMap::new();
+    let mut births: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
+    let mut claims: BTreeMap<PathBuf, (SystemTime, BTreeSet<String>)> = BTreeMap::new();
+    for s in sessions {
+        for dir in &s.dirs {
+            let caches = found
+                .entry(dir.as_path())
+                .or_insert_with(|| find_caches(dir, home));
+            for c in caches.iter() {
+                let b = *births.entry(c.clone()).or_insert_with(|| born(c));
+                let Some(b) = b.filter(|b| *b >= s.started) else {
+                    continue;
+                };
+                claims
+                    .entry(c.clone())
+                    .or_insert_with(|| (b, BTreeSet::new()))
+                    .1
+                    .insert(s.session_id.clone());
+            }
+        }
+    }
+    claims
+        .into_iter()
+        .map(|(path, (born, sessions))| Artifact {
+            main_checkout: in_main_checkout(&path),
+            path,
+            born,
+            sessions: sessions.into_iter().collect(),
+        })
+        .collect()
+}
+
+/// When the file or directory was created; `None` where the filesystem
+/// does not record it.
+pub fn birth_time(p: &Path) -> Option<SystemTime> {
+    fs::metadata(p).ok()?.created().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::time::Duration;
+
+    fn canon(p: &Path) -> PathBuf {
+        fs::canonicalize(p).unwrap()
+    }
+
+    fn cache(dir: &Path) -> PathBuf {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(CACHE_TAG),
+            format!("{CACHE_SIGNATURE}\n# a cache\n"),
+        )
+        .unwrap();
+        dir.to_path_buf()
+    }
+
+    fn line(cwd: &Path, ts: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"cwd\":\"{}\",\"timestamp\":\"{ts}\"}}\n",
+            cwd.display()
+        )
+    }
+
+    fn at(ts: &str) -> SystemTime {
+        chrono::DateTime::parse_from_rfc3339(ts).unwrap().into()
+    }
+
+    const T0: &str = "2026-12-01T10:00:00.000Z";
+
+    fn session(id: &str, dirs: &[&Path]) -> SessionDirs {
+        SessionDirs {
+            session_id: id.into(),
+            started: at(T0),
+            dirs: dirs.iter().map(|d| d.to_path_buf()).collect(),
+        }
+    }
+
+    fn born_map(m: Vec<(PathBuf, SystemTime)>) -> impl Fn(&Path) -> Option<SystemTime> {
+        let m: HashMap<PathBuf, SystemTime> = m.into_iter().collect();
+        move |p: &Path| m.get(p).copied()
+    }
+
+    #[test]
+    fn dirs_come_from_every_cwd_in_the_transcript() {
+        let d = tempfile::tempdir().unwrap();
+        let root = canon(d.path());
+        let (a, b) = (root.join("a"), root.join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let t = root.join("abc-123.jsonl");
+        fs::write(
+            &t,
+            line(&a, T0)
+                + &line(&b, "2026-12-01T10:05:00.000Z")
+                + &line(&a, "2026-12-01T10:06:00.000Z"),
+        )
+        .unwrap();
+        let s = DirsIndex::default().get(&t).unwrap();
+        assert_eq!(s.session_id, "abc-123");
+        assert_eq!(s.started, at(T0));
+        assert_eq!(s.dirs, vec![a, b]);
+    }
+
+    #[test]
+    fn index_reads_only_the_new_tail() {
+        let d = tempfile::tempdir().unwrap();
+        let root = canon(d.path());
+        let (a, b) = (root.join("a"), root.join("b"));
+        let t = root.join("s.jsonl");
+        fs::write(&t, line(&a, T0)).unwrap();
+        let mut ix = DirsIndex::default();
+        assert_eq!(ix.get(&t).unwrap().dirs, vec![a.clone()]);
+        let first_offset = ix.offset(&t);
+        let mut text = fs::read_to_string(&t).unwrap();
+        text.push_str(&line(&b, "2026-12-01T11:00:00.000Z"));
+        fs::write(&t, text).unwrap();
+        let s = ix.get(&t).unwrap();
+        assert_eq!(s.dirs, vec![a, b]);
+        assert_eq!(s.started, at(T0));
+        assert!(ix.offset(&t) > first_offset);
+    }
+
+    #[test]
+    fn garbled_or_empty_transcript_is_no_session() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("s.jsonl");
+        fs::write(&t, "not json\n{\"cwd\": 5}\n\n{{{\n").unwrap();
+        assert_eq!(DirsIndex::default().get(&t), None);
+        fs::write(&t, "{\"timestamp\":\"2026-12-01T10:00:00.000Z\"}\n").unwrap();
+        assert_eq!(DirsIndex::default().get(&t), None);
+        fs::write(&t, "{\"cwd\":\"/x\"}\n").unwrap();
+        assert_eq!(DirsIndex::default().get(&t), None);
+        assert_eq!(
+            DirsIndex::default().get(&d.path().join("missing.jsonl")),
+            None
+        );
+    }
+
+    #[test]
+    fn finds_tagged_caches_not_named_target() {
+        let d = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = canon(d.path());
+        let c = cache(&repo.join("target-limits"));
+        fs::create_dir_all(repo.join("build")).unwrap();
+        fs::create_dir_all(repo.join("fake")).unwrap();
+        fs::write(repo.join("fake").join(CACHE_TAG), "Signature: nope\n").unwrap();
+        assert_eq!(find_caches(&repo, home.path()), vec![c]);
+    }
+
+    #[test]
+    fn does_not_descend() {
+        let d = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = canon(d.path());
+        let top = cache(&repo.join("target"));
+        cache(&top.join("inner"));
+        cache(&repo.join(".git/x"));
+        cache(&repo.join("node_modules/pkg/.cache"));
+        let deep4 = cache(&repo.join("a/b/c/d"));
+        cache(&repo.join("a/b/c/e/f"));
+        let outside = tempfile::tempdir().unwrap();
+        cache(&outside.path().join("linked"));
+        std::os::unix::fs::symlink(outside.path().join("linked"), repo.join("link")).unwrap();
+        let mut got = find_caches(&repo, home.path());
+        got.sort();
+        assert_eq!(got, vec![deep4, top]);
+    }
+
+    #[test]
+    fn home_and_its_ancestors_are_not_searched() {
+        let d = tempfile::tempdir().unwrap();
+        let root = canon(d.path());
+        let home = root.join("users/me");
+        cache(&home.join("target"));
+        cache(&root.join("users/target"));
+        assert!(find_caches(&home, &home).is_empty());
+        assert!(find_caches(&root.join("users"), &home).is_empty());
+        assert!(find_caches(Path::new("/"), &home).is_empty());
+        assert_eq!(find_caches(&home.join("target").join(".."), &home).len(), 0);
+    }
+
+    #[test]
+    fn born_before_the_session_is_not_its() {
+        let d = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = canon(d.path());
+        let old = cache(&repo.join("old"));
+        let new = cache(&repo.join("new"));
+        let born = born_map(vec![
+            (old, at(T0) - Duration::from_secs(1)),
+            (new.clone(), at(T0) + Duration::from_secs(1)),
+        ]);
+        let got = attribute(&[session("s1", &[&repo])], home.path(), &born);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, new);
+        assert_eq!(got[0].sessions, vec!["s1".to_string()]);
+        assert_eq!(got[0].born, at(T0) + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn shared_cache_lists_every_claiming_session() {
+        let d = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = canon(d.path());
+        let c = cache(&repo.join("target"));
+        let born = born_map(vec![(c, at(T0) + Duration::from_secs(5))]);
+        let got = attribute(
+            &[session("zz", &[&repo]), session("aa", &[&repo])],
+            home.path(),
+            &born,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].sessions, vec!["aa".to_string(), "zz".to_string()]);
+    }
+
+    #[test]
+    fn no_birth_time_is_unclaimed() {
+        let d = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let repo = canon(d.path());
+        cache(&repo.join("target"));
+        let born = born_map(vec![]);
+        assert!(attribute(&[session("s", &[&repo])], home.path(), &born).is_empty());
+    }
+
+    #[test]
+    fn main_checkout_is_told_from_a_linked_worktree() {
+        let d = tempfile::tempdir().unwrap();
+        let root = canon(d.path());
+        fs::create_dir_all(root.join("main/.git")).unwrap();
+        fs::create_dir_all(root.join("linked")).unwrap();
+        fs::write(root.join("linked/.git"), "gitdir: /x\n").unwrap();
+        fs::create_dir_all(root.join("plain")).unwrap();
+        assert!(in_main_checkout(&root.join("main/target")));
+        assert!(in_main_checkout(&root.join("main/sub/target")));
+        assert!(!in_main_checkout(&root.join("linked/target")));
+        // A linked worktree placed inside a main checkout is still linked.
+        fs::create_dir_all(root.join("main/wt")).unwrap();
+        fs::write(root.join("main/wt/.git"), "gitdir: /x\n").unwrap();
+        assert!(!in_main_checkout(&root.join("main/wt/target")));
+    }
+
+    #[test]
+    fn scratchpad_is_added() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = canon(d.path());
+        fs::create_dir_all(tmp.join("proj/s1/scratchpad")).unwrap();
+        fs::create_dir_all(tmp.join("proj/other")).unwrap();
+        let s = with_scratchpad(session("s1", &[Path::new("/work")]), &tmp);
+        assert_eq!(s.dirs, vec![PathBuf::from("/work"), tmp.join("proj/s1")]);
+        let none = with_scratchpad(session("zz", &[]), &tmp);
+        assert!(none.dirs.is_empty());
+    }
+
+    #[test]
+    fn birth_time_of_a_new_directory_is_now() {
+        let d = tempfile::tempdir().unwrap();
+        let b = birth_time(d.path()).unwrap();
+        assert!(SystemTime::now().duration_since(b).unwrap() < Duration::from_secs(60));
+        assert_eq!(birth_time(&d.path().join("missing")), None);
+    }
+}

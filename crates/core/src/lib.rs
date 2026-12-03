@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod artifacts;
 pub mod budget;
 pub mod claude;
 pub mod cleanup;
