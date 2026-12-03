@@ -397,8 +397,9 @@ impl Graveyard {
     }
 
     /// Finish entries whose time is up: at `expires`, or after
-    /// `TTL_DISK_LOW` for files when the disk is low, or oldest first while
-    /// the graveyard holds more than its share of `free` bytes.
+    /// `TTL_DISK_LOW` for files when the disk is low, or build caches and
+    /// then the rest, oldest first, while the graveyard holds more than its
+    /// share of `free` bytes.
     pub fn expire(
         &self,
         now: DateTime<Utc>,
@@ -412,6 +413,9 @@ impl Graveyard {
         let running =
             |pid: u32, start: u64| table.iter().any(|p| p.pid == pid && p.start_time == start);
         entries.reverse(); // oldest first
+                           // Over the cap, what can be rebuilt goes before what cannot: a build
+                           // cache never pushes a worktree or a transcript out.
+        entries.sort_by_key(|e| e.kind != GarbageKind::BuildCache);
         let mut held: u64 = entries
             .iter()
             .filter(|e| e.pid.is_none() && e.source.is_none())
@@ -872,6 +876,55 @@ mod tests {
         let done = g.expire(e.expires, false, None, &SystemProcesses);
         assert!(done[0].1.is_ok(), "{:?}", done[0].1);
         assert!(g.list().is_empty());
+    }
+
+    #[test]
+    fn over_the_cap_build_caches_go_first() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let old = d.path().join("old.jsonl");
+        fs::write(&old, "x".repeat(10)).unwrap();
+        let kept = g
+            .put_path(GarbageKind::Transcript, &old, "t", TTL_FILES, &[])
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let cache = d.path().join("target");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("blob"), "x".repeat(1000)).unwrap();
+        g.put_path(GarbageKind::BuildCache, &cache, "c", TTL_CACHE, &[])
+            .unwrap();
+        // The cap is 500 bytes: without the cache the graveyard fits.
+        let done = g.expire(Utc::now(), false, Some(5000), &SystemProcesses);
+        assert_eq!(
+            done.len(),
+            1,
+            "{:?}",
+            done.iter().map(|d| &d.0.label).collect::<Vec<_>>()
+        );
+        assert_eq!(done[0].0.kind, GarbageKind::BuildCache);
+        let left = g.list();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, kept.id);
+    }
+
+    #[test]
+    fn over_the_cap_without_caches_is_oldest_first_as_before() {
+        let d = tempfile::tempdir().unwrap();
+        let g = yard(d.path());
+        let mut ids = vec![];
+        for name in ["a", "b"] {
+            let f = d.path().join(name);
+            fs::write(&f, "x".repeat(400)).unwrap();
+            ids.push(
+                g.put_path(GarbageKind::Transcript, &f, name, TTL_FILES, &[])
+                    .unwrap()
+                    .id,
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let done = g.expire(Utc::now(), false, Some(5000), &SystemProcesses);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].0.id, ids[0]);
     }
 
     #[test]
