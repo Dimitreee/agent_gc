@@ -10,12 +10,12 @@ Start cost is half the story; the other half is how much a session piles up as i
 agent-gc top · 12:04:31 · 3 sessions: 2 busy, 1 idle, 1 stalled · 2 agents running · ctx 1.2M · cpu 41% · mem 2.3G · disk 12.4G   sort CTX▼ · ? help  q quit
 ~/.claude  5h 42% resets 17:00 · 7d 18% resets Thu · other ~8%
 ~/.claude-work  limits unknown: run agent-gc limits on · %u = share of usage, last 5h
-   PID  %CPU   ME  DISKM   CTX             5h   +10m STATE   CMP MODEL      AGO SESSION / AGENT
- 41453  31.0  956  7.4GM  712k ████████  ~12%   +40k busy      1 opus-5-5    4m ▼ blog-18      ~/blog  · subagent ac9ed17e (general-purpose): last write 10s ago
+   PID  %CPU   MEM  DISK   CTX             5h   +10m STATE   CMP MODEL      AGO SESSION / AGENT
+ 41453  31.0  956M  7.4G  712k ████████  ~12%   +40k busy      1 opus-5-5    4m ▼ blog-18      ~/blog  · subagent ac9ed17e (general-purpose): last write 10s ago
                           130k ██                  — running   0 opus-5-5   10s     └ ac9ed17e general-purpose Fix bug
                                                                                     +12 done
-  8821   9.6  712  4.9GM  415k ██████▌    31%u     — busy      0 opus-5-5    8m ▼ notes-46     ~/notes  · Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
-  7710   0.4  603      M   23k ▍          ~1%      — idle      0 opus-5-5    2h ▶ blog-7b      ~/blog
+  8821   9.6  712M  4.9G  415k ██████▌    31%u     — busy      0 opus-5-5    8m ▼ notes-46     ~/notes  · Bash: cargo test --workspace (8m) · child cargo <1% CPU, may be waiting for input
+  7710   0.4  603M         23k ▍          ~1%      — idle      0 opus-5-5    2h ▶ blog-7b      ~/blog
 ```
 
 - Laid out like htop: the numbers on the left, the session / agent tree on the right, using the whole width of the terminal. The first line sums up like top's: the time, how many sessions are busy, idle and stalled, running agents, the context of all sessions together, and CPU and memory of all their processes.
