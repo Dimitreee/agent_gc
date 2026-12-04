@@ -416,6 +416,7 @@ mod tests {
             service: false,
             approximate: false,
             transcript_known: true,
+            disk: None,
             stats: TranscriptStatsView {
                 last_activity: Some(now() - Dur::seconds(silent_secs)),
                 pending_tool: pending,

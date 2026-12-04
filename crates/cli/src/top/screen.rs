@@ -66,6 +66,7 @@ pub enum SortKey {
     Pid,
     Cpu,
     Mem,
+    Disk,
     Ctx,
     Share,
     Growth,
@@ -76,10 +77,11 @@ pub enum SortKey {
 
 impl SortKey {
     /// Order `<` and `>` move through, the same as the columns on screen.
-    pub const ALL: [SortKey; 10] = [
+    pub const ALL: [SortKey; 11] = [
         SortKey::Pid,
         SortKey::Cpu,
         SortKey::Mem,
+        SortKey::Disk,
         SortKey::Ctx,
         SortKey::Share,
         SortKey::Growth,
@@ -95,6 +97,7 @@ impl SortKey {
             SortKey::Pid => "PID",
             SortKey::Cpu => "%CPU",
             SortKey::Mem => "MEM",
+            SortKey::Disk => "DISK",
             SortKey::Ctx => "CTX",
             SortKey::Share => "5h",
             SortKey::Growth => "+10m",
@@ -273,6 +276,8 @@ pub struct TopScreen {
     pub limits: Vec<AccountLimits>,
     /// The limits worker has not delivered yet: header says `limits: loading`.
     pub limits_loading: bool,
+    /// All sessions' build caches together; `None` until measured.
+    pub disk_total: Option<u64>,
     /// Install labels by install id.
     pub labels: HashMap<String, String>,
     /// CPU and memory per session pid (its process tree).
@@ -309,6 +314,7 @@ impl TopScreen {
             show_service: false,
             limits: Vec::new(),
             limits_loading: false,
+            disk_total: None,
             labels: HashMap::new(),
             procs: HashMap::new(),
             sort: SortKey::Tree,
@@ -505,6 +511,7 @@ impl TopScreen {
                 stat(y).and_then(|s| s.cpu).map(f64::from),
             ),
             SortKey::Mem => stat(x).map(|s| s.rss).cmp(&stat(y).map(|s| s.rss)),
+            SortKey::Disk => x.disk.cmp(&y.disk),
             SortKey::Ctx => x.stats.ctx_tokens.cmp(&y.stats.ctx_tokens),
             SortKey::Share => num(share(x), share(y)),
             SortKey::Growth => x.growth_10m.cmp(&y.growth_10m),

@@ -124,6 +124,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             if let Some(line) = switch_off_consent_line(&report) {
                 println!("{line}");
             }
+            announce_build_caches(&engine, &report.garbage);
             Ok(())
         }
         Some("clean") => {
@@ -149,6 +150,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             }
             for e in &summary.errors {
                 eprintln!("  skipped: {e}");
+            }
+            // After the cleaning, so this run took none of them yet.
+            if !engine.store.settings().build_cache_announced {
+                announce_build_caches(&engine, &engine.garbage());
             }
             Ok(())
         }
@@ -288,6 +293,9 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
             );
             println!("it also switches off context sources (plugins, skills, MCP servers) unused for 30 days");
             println!("everything it removes or switches off stays restorable for a while: agent-gc restore");
+            if !engine.store.settings().build_cache_announced {
+                announce_build_caches(engine, &engine.garbage());
+            }
             Ok(())
         }
         Some("off") => {
@@ -319,6 +327,51 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
 
 /// Asked of people who confirmed automatic mode before it could switch
 /// context sources off.
+/// What to say, once, before build caches of ended sessions are collected
+/// automatically. `None` once it has been said.
+fn build_cache_announcement(
+    items: &[agent_gc_core::model::GarbageItem],
+    announced: bool,
+    interactive: bool,
+) -> Option<String> {
+    // Said only to someone who is reading: a script's or an agent's `scan`
+    // must not count as the person having been told.
+    if announced || !interactive {
+        return None;
+    }
+    let caches: Vec<_> = items
+        .iter()
+        .filter(|g| g.kind == agent_gc_core::model::GarbageKind::BuildCache)
+        .collect();
+    let now = if caches.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ": {} caches, {} now",
+            caches.len(),
+            bytes(caches.iter().map(|g| g.bytes).sum())
+        )
+    };
+    Some(format!(
+        "New: build caches (CACHEDIR.TAG) made by agent sessions that have ended are now quarantined for 24 hours (sooner if they would take more than a tenth of the free disk space), then deleted{now}. A cache comes back by itself when its session returns; agent-gc restore brings one back by hand. Caches in a repository's main checkout are only listed."
+    ))
+}
+
+/// Say it once and remember that it was said: from the next pass on,
+/// automatic mode collects these caches. The daemon never calls this, so
+/// nothing is collected before a person has seen the line.
+fn announce_build_caches(engine: &Engine, items: &[agent_gc_core::model::GarbageItem]) {
+    let announced = engine.store.settings().build_cache_announced;
+    let interactive = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    if let Some(text) = build_cache_announcement(items, announced, interactive) {
+        println!("{text}");
+        let _ = engine.store.update_settings(|s| {
+            s.build_cache_announced = true;
+            Ok(())
+        });
+    }
+}
+
 fn switch_off_consent_line(r: &agent_gc_core::engine::Report) -> Option<&'static str> {
     (r.auto_clean_confirmed && !r.auto_switch_off_confirmed).then_some(
         "Automatic mode can now also switch off unused context sources: run `agent-gc auto switch-off on` to allow.",
@@ -804,6 +857,37 @@ mod tests {
         assert!(r.is_err());
         assert!(!engine.store.settings().auto_clean_confirmed);
         assert!(!setup.file().exists());
+    }
+
+    #[test]
+    fn build_cache_announcement_is_shown_once() {
+        use agent_gc_core::model::{GarbageItem, GarbageKind};
+        let item = |kind, bytes| GarbageItem {
+            kind,
+            id: "x".into(),
+            label: "x".into(),
+            bytes,
+            auto: false,
+        };
+        let items = vec![
+            item(GarbageKind::BuildCache, 3_000_000_000),
+            item(GarbageKind::BuildCache, 1_500_000_000),
+            item(GarbageKind::TmpDir, 9_000_000_000),
+        ];
+        let text = build_cache_announcement(&items, false, true).unwrap();
+        assert!(text.starts_with("New: build caches"), "{text}");
+        assert!(text.contains("2 caches, 4.5 GB now"), "{text}");
+        assert!(text.contains("24 hours"), "{text}");
+        assert!(text.contains("agent-gc restore"), "{text}");
+        assert!(text.contains("main checkout are only listed"), "{text}");
+        assert_eq!(build_cache_announcement(&items, true, true), None);
+        // Nobody is reading: not said, and so not counted as said.
+        assert_eq!(build_cache_announcement(&items, false, false), None);
+        assert!(text.contains("sooner"), "{text}");
+        // Nothing to collect yet: still said once, without numbers.
+        let none = build_cache_announcement(&[], false, true).unwrap();
+        assert!(!none.contains("caches,"), "{none}");
+        assert!(none.contains("24 hours"), "{none}");
     }
 
     #[test]

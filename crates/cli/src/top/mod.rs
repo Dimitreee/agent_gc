@@ -126,6 +126,7 @@ pub struct Sources {
     pub mcp_cmds: Vec<(String, String)>,
     pub data_dir: PathBuf,
     pub home: PathBuf,
+    pub tmp_root: PathBuf,
 }
 
 /// Claude Code installs, thresholds from settings and configured commands.
@@ -150,6 +151,7 @@ pub fn sources(engine: &Engine) -> Sources {
         mcp_cmds,
         data_dir: engine.store.root().to_path_buf(),
         home: engine.home.clone(),
+        tmp_root: engine.tmp_root(),
         installs,
     }
 }
@@ -166,6 +168,7 @@ fn inputs<'a>(
         th: src.th,
         data_dir: &src.data_dir,
         home: &src.home,
+        tmp_root: &src.tmp_root,
         stall_after: src.stall_after,
         hook_cmds: &src.hook_cmds,
         mcp_cmds: &src.mcp_cmds,
@@ -173,14 +176,15 @@ fn inputs<'a>(
 }
 
 /// `agent-gc top --json`: one snapshot with compaction counts filled in, as
-/// `{ "limits": [...], "sessions": [...] }`. One process sample, so child
+/// `{ "limits": [...], "disk_total": n, "sessions": [...] }`. One process sample, so child
 /// CPU is unknown.
 pub fn json(engine: &Engine) -> anyhow::Result<()> {
-    let (sessions, limits) = one_snapshot(engine);
+    let (sessions, limits, disk_total) = one_snapshot(engine);
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "limits": limits,
+            "disk_total": disk_total,
             "sessions": sessions,
         }))?
     );
@@ -216,7 +220,7 @@ fn spawn_heap(
 }
 
 /// One snapshot of the live sessions, outside the interactive screen.
-fn one_snapshot(engine: &Engine) -> (Vec<SessionRow>, Vec<AccountLimits>) {
+fn one_snapshot(engine: &Engine) -> (Vec<SessionRow>, Vec<AccountLimits>, Option<u64>) {
     let src = sources(engine);
     let procs = ProcSampler::new().sample();
     let ttys = agent_gc_core::top::tty::ttys();
@@ -225,7 +229,8 @@ fn one_snapshot(engine: &Engine) -> (Vec<SessionRow>, Vec<AccountLimits>) {
     // transcripts are scanned once, in the second.
     top.snapshot_rows(&inputs(&src, &procs, &ttys), Utc::now());
     top.finish_counts();
-    top.snapshot_with_limits(&inputs(&src, &procs, &ttys), Utc::now())
+    let (rows, limits) = top.snapshot_with_limits(&inputs(&src, &procs, &ttys), Utc::now());
+    (rows, limits, top.disk_total())
 }
 
 /// The live sessions, as `top --json` lists them.
@@ -492,6 +497,7 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     };
     let (rows, limits, loading, now) = frame(&mut top, &mut worker, &procs);
     let mut screen = TopScreen::new(rows, now);
+    screen.disk_total = top.disk_total();
     screen.limits = limits;
     screen.limits_loading = loading;
     screen.labels = installs
@@ -630,6 +636,7 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
                 let (rows, limits, loading, now) = frame(&mut top, &mut worker, &procs);
                 screen.procs = proc_stats(&rows, &procs);
                 screen.update(rows, now);
+                screen.disk_total = top.disk_total();
                 screen.limits = limits;
                 screen.limits_loading = loading;
                 last = Instant::now();
@@ -733,6 +740,7 @@ pub(crate) mod fixtures {
             service: false,
             approximate: false,
             transcript_known: true,
+            disk: None,
             stats: stats(ctx),
             load: Load::Alert,
             growth_10m: Some(40_000),

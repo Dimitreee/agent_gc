@@ -8,7 +8,7 @@ description: "Design, safety argument and evaluation: the collector's model, the
 People who use coding agents such as Claude Code every day build up two kinds of waste.
 
 - **Context.** Every session starts by loading plugins, skills, MCP tool definitions, hooks and instruction files. On the author's machine, the first reply of a session cost about 55k tokens before the user typed a word. Much of that came from duplicates, servers that never connect, and tools that had not been called for a month.
-- **Leftovers on the machine.** Temp directories, interrupted plugin installs, superseded plugin versions, old transcripts, merged git worktrees, and MCP server processes that outlive the agent that started them.
+- **Leftovers on the machine.** Temp directories, interrupted plugin installs, superseded plugin versions, old transcripts, merged git worktrees, build caches of sessions that have ended, and MCP server processes that outlive the agent that started them.
 
 Agent GC treats the second problem as garbage collection, with vocabulary borrowed from language runtimes: a root set, a mark phase with a single set of rules, and collection paced by time and disk pressure. The analogy has a limit, and the design is built around it:
 - a runtime's mutator cooperates with its collector (barriers run on every pointer write); coding agents do not, so Agent GC can only observe them from outside and re-check its facts right before acting;
@@ -52,7 +52,7 @@ The two problems need different treatment:
 ```mermaid
 flowchart TB
     Roots["<b>Snapshot (roots)</b><br/>processes and their cwd<br/>agent start times<br/>config references: installed plugins, MCP commands<br/>git repositories, default branches"]
-    Heaps["<b>Heaps</b><br/>tmp · transcripts<br/>plugin temp / versions · edit history<br/>worktrees / worktree records<br/>orphaned helpers · idle sessions"]
+    Heaps["<b>Heaps</b><br/>tmp · transcripts<br/>plugin temp / versions · edit history<br/>worktrees / worktree records<br/>build caches of sessions<br/>orphaned helpers · idle sessions"]
     Roots --> M{mark}
     Heaps -- "objects + facts" --> M
     M -- dead --> PL[plan: budget, order]
@@ -174,7 +174,7 @@ stateDiagram-v2
   - temp directories are deleted, as before;
   - everything else goes to the system trash.
 
-  Temp files are kept a day, everything else a week. Under disk pressure files are kept an hour, and the graveyard never holds more than 10 % of free space.
+  Temp files and build caches are kept a day, everything else a week. Under disk pressure files are kept an hour, and the graveyard never holds more than 10 % of free space: over that, build caches leave first (they can be rebuilt), then the rest, oldest first. A build cache is the one thing put back without being asked: when a session that made it runs again, or someone starts working in its worktree ([Build caches](/agent_gc/features/cleaning/#build-caches)).
 - **Worktrees** are locked with `git worktree lock` before they move. A locked record survives `git worktree prune`, both ours and git's own, so a restored worktree is whole again. The lock is released on restore, or just before the final prune.
 - **Processes** are suspended with `SIGSTOP`. Within the hour, the user can resume one, and then it is marked *spared* and never taken again. When the hour is up, the process is ended (`SIGTERM`, `SIGCONT`, then `SIGKILL` after 5 s), but only if it is still the same process (pid and start time) and still stopped. Every signal goes through one guard that refuses pid 0, pid 1, process groups, and Agent GC's own process, parent and group.
 - **Restore** refuses if something new now occupies the original path.

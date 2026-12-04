@@ -1,4 +1,5 @@
 pub mod cc_settings;
+pub mod disk;
 pub mod limits;
 pub mod send;
 pub mod sessions;

@@ -22,6 +22,10 @@ pub struct Settings {
     /// confirmed automatic mode before it existed are asked again.
     #[serde(default)]
     pub auto_switch_off_confirmed: bool,
+    /// The user has been told that build caches of ended sessions are
+    /// collected; nothing is collected automatically before that.
+    #[serde(default)]
+    pub build_cache_announced: bool,
     #[serde(default)]
     pub language: Option<String>,
     /// Launch at login was switched on once on first run; after that it is

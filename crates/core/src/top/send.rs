@@ -327,6 +327,7 @@ mod tests {
             service: false,
             approximate: status.is_none(),
             transcript_known: true,
+            disk: None,
             stats: TranscriptStatsView::default(),
             load: Load::Normal,
             growth_10m: None,

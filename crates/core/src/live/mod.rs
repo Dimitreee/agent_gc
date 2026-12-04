@@ -77,6 +77,9 @@ pub trait Host {
     /// Record what can only be seen now (Hermes sessions at their first
     /// request). Cheap; called after file changes.
     fn sample(&self) {}
+    /// Give back what was quarantined to whoever came back for it. Cheap;
+    /// called at start and whenever new agents are looked for.
+    fn returned(&self) {}
 }
 
 impl Host for Engine {
@@ -93,6 +96,9 @@ impl Host for Engine {
     }
     fn collect(&self, generation: Generation) -> Result<CleanedSummary> {
         Engine::collect(self, generation)
+    }
+    fn returned(&self) {
+        Engine::restore_returned(self);
     }
     fn pending(&self) -> Option<Generation> {
         Engine::pending(self)
@@ -192,6 +198,7 @@ pub fn run(
             *left = Some(g);
         }
     };
+    host.returned();
     // Catch up: what the pacer says is due, and young garbage (cheap).
     if let Some(g) = host.pending() {
         run_one(g, &mut left);
@@ -264,6 +271,7 @@ pub fn run(
         }
         if now >= next_poll {
             next_poll = now + cfg.agent_poll;
+            host.returned();
             sample_due = true;
             if !recompute {
                 exits.set(&host.observe());
@@ -353,6 +361,7 @@ mod tests {
         advance_due: bool,
         watch: Vec<PathBuf>,
         samples: Mutex<u32>,
+        returned: Mutex<u32>,
     }
     impl Fake {
         fn new(due: Option<Due>) -> Arc<Fake> {
@@ -365,6 +374,7 @@ mod tests {
                 advance_due: false,
                 watch: vec![],
                 samples: Mutex::new(0),
+                returned: Mutex::new(0),
             })
         }
         fn log(&self) -> Vec<String> {
@@ -383,6 +393,9 @@ mod tests {
         }
         fn sample(&self) {
             *self.samples.lock().unwrap() += 1;
+        }
+        fn returned(&self) {
+            *self.returned.lock().unwrap() += 1;
         }
         fn collect(&self, g: Generation) -> Result<CleanedSummary> {
             if !self.confirmed {
@@ -455,6 +468,14 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         assert!(seen, "a file change brings a sample");
+    }
+
+    #[test]
+    fn returned_is_called_at_start_and_on_every_poll() {
+        let host = Fake::new(far());
+        run_for(host.clone(), Duration::from_millis(450));
+        let n = *host.returned.lock().unwrap();
+        assert!(n >= 3, "{n}");
     }
 
     #[test]

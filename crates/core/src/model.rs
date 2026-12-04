@@ -97,6 +97,8 @@ pub enum GarbageKind {
     FileHistory,
     /// A plugin, skill, MCP server or hook Agent GC switched off.
     ContextSource,
+    /// A build cache (`CACHEDIR.TAG`) made by an agent session that ended.
+    BuildCache,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

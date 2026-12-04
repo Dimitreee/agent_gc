@@ -5,7 +5,7 @@ description: "Claude Code, Codex CLI and Hermes Agent today; Cursor and Gemini C
 
 Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`), **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers) and **Hermes Agent** (`$HERMES_HOME`: start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, live sessions in `agent-gc top`). Cursor and Gemini CLI are next.
 
-`agent-gc top` shows Claude Code and Hermes Agent sessions; `agent-gc sched` works with Claude Code only.
+`agent-gc top` shows Claude Code and Hermes Agent sessions; `agent-gc sched` works with Claude Code only. Build caches are attributed to Claude Code sessions only: a cache made in a Codex or Hermes session is not collected.
 
 ## Hermes Agent
 

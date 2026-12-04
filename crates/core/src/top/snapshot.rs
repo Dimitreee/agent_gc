@@ -74,6 +74,9 @@ pub struct SessionRow {
     /// The session's transcript was found; without it a pending tool call
     /// cannot be ruled out.
     pub transcript_known: bool,
+    /// Bytes of the build caches this session made and still holds; null
+    /// until measured, and for sessions without a transcript.
+    pub disk: Option<u64>,
     pub stats: TranscriptStatsView,
     pub load: Load,
     pub growth_10m: Option<i64>,
@@ -179,6 +182,8 @@ pub struct TopInputs<'a> {
     pub th: Thresholds,
     pub data_dir: &'a Path,
     pub home: &'a Path,
+    /// Where sessions keep their temp directories (`Engine::tmp_root`).
+    pub tmp_root: &'a Path,
     /// Stall threshold (used by the stall diagnosis).
     pub stall_after: StdDuration,
     pub hook_cmds: &'a [String],
@@ -195,6 +200,9 @@ pub struct Top {
     closed_scan: ClosedScan,
     /// Quiet-child timers for the stall diagnosis.
     idle: IdleTracker,
+    /// What sessions hold in build caches, measured in the background.
+    disk: super::disk::DiskMeter,
+    disk_total: Option<u64>,
 }
 
 impl Top {
@@ -207,17 +215,25 @@ impl Top {
             rx,
             closed_scan: ClosedScan::default(),
             idle: IdleTracker::default(),
+            disk: super::disk::DiskMeter::new(crate::artifacts::birth_time),
+            disk_total: None,
         }
     }
 
-    /// Waits (at most 5 s) for the background compaction counts, for
-    /// one-shot output. Counts still missing stay `None`.
+    /// All sessions' build caches together, each once; `None` until measured.
+    pub fn disk_total(&self) -> Option<u64> {
+        self.disk_total
+    }
+
+    /// Waits (at most 5 s) for the background compaction counts and disk
+    /// sizes, for one-shot output. What is still missing stays `None`.
     pub fn finish_counts(&mut self) {
         self.finish_counts_within(COUNT_DEADLINE);
     }
 
     fn finish_counts_within(&mut self, limit: StdDuration) {
         let deadline = Instant::now() + limit;
+        self.disk.finish_within(limit);
         while !self.counting.is_empty() {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.rx.recv_timeout(left) {
@@ -369,6 +385,13 @@ impl Top {
         for (r, s) in rows.iter_mut().zip(stalls) {
             r.stall = s.filter(|_| r.agent == AgentKind::Claude);
         }
+        let transcripts: Vec<Option<&Path>> =
+            rows.iter().map(|r| r.transcript.as_deref()).collect();
+        let (disk, total) = self.disk.measure(&transcripts, i.tmp_root, i.home);
+        self.disk_total = total;
+        for (r, d) in rows.iter_mut().zip(disk) {
+            r.disk = d;
+        }
         rows
     }
 
@@ -464,6 +487,7 @@ impl Top {
             service: false,
             approximate: false,
             transcript_known: false,
+            disk: None,
             stats: TranscriptStatsView::default(),
             load: Load::Normal,
             growth_10m: None,
@@ -591,6 +615,7 @@ fn hermes_rows(
                 service: false,
                 approximate: false,
                 transcript_known: false,
+                disk: None,
                 stats: TranscriptStatsView {
                     model: info.and_then(|i| i.model.clone()),
                     last_activity: info
@@ -1057,6 +1082,60 @@ mod tests {
     }
 
     #[test]
+    fn rows_carry_the_disk_their_session_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(d.path()).unwrap();
+        let cfg = root.join("cfg");
+        write_session(&cfg, 1, "a", "n");
+        let wt = root.join("wt");
+        fs::create_dir_all(wt.join("target")).unwrap();
+        fs::write(
+            wt.join("target/CACHEDIR.TAG"),
+            format!("{}\n", crate::artifacts::CACHE_SIGNATURE),
+        )
+        .unwrap();
+        fs::write(wt.join("target/blob"), vec![0u8; 5000]).unwrap();
+        write_transcript(
+            &cfg,
+            "a",
+            &[format!(
+                r#"{{"type":"user","cwd":"{}","timestamp":"2026-12-01T10:00:00Z"}}"#,
+                wt.display()
+            )],
+        );
+        let inst = install(&cfg);
+        let procs = [ProcInfo {
+            proc: proc(1, None),
+            cpu: None,
+        }];
+        let tt = HashMap::new();
+        let (h, m): (Vec<String>, Vec<(String, String)>) = (vec![], vec![]);
+        let (tmp, home) = (root.join("tmp"), root.join("home"));
+        let inputs = TopInputs {
+            installs: std::slice::from_ref(&inst),
+            procs: &procs,
+            ttys: &tt,
+            th: TH,
+            data_dir: &root,
+            home: &home,
+            tmp_root: &tmp,
+            stall_after: StdDuration::from_secs(120),
+            hook_cmds: &h,
+            mcp_cmds: &m,
+        };
+        let mut top = Top::new();
+        let first = top.snapshot_rows(&inputs, now());
+        assert_eq!(first[0].disk, None);
+        assert_eq!(top.disk_total(), None);
+        top.finish_counts();
+        let rows = top.snapshot_rows(&inputs, now());
+        assert!(rows[0].disk.unwrap() >= 5000, "{:?}", rows[0].disk);
+        assert_eq!(top.disk_total(), rows[0].disk);
+        let json = serde_json::to_value(&rows[0]).unwrap();
+        assert_eq!(json["disk"], serde_json::json!(rows[0].disk.unwrap()));
+    }
+
+    #[test]
     fn a_count_that_never_arrives_does_not_block_past_the_deadline() {
         let mut top = Top::new();
         top.counting.insert((PathBuf::from("/nowhere.jsonl"), 1));
@@ -1148,6 +1227,7 @@ mod tests {
             th: TH,
             data_dir: data,
             home,
+            tmp_root: Path::new("/nonexistent-tmp"),
             stall_after: StdDuration::from_secs(120),
             hook_cmds: &hooks,
             mcp_cmds: &mcps,
@@ -1329,6 +1409,7 @@ mod tests {
                 th: TH,
                 data_dir: data.path(),
                 home: d.path(),
+                tmp_root: Path::new("/nonexistent-tmp"),
                 stall_after: StdDuration::from_secs(120),
                 hook_cmds: &h,
                 mcp_cmds: &m,
