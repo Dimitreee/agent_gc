@@ -35,6 +35,8 @@ pub enum Refusal {
     Empty,
     #[error("slash commands other than /compact are not sent")]
     SlashCommand,
+    #[error("instructions after /compact are limited to {0} characters")]
+    TooLong(usize),
     #[error(
         "messages must start with a letter, a digit or one of \" ' ( [ {{ < «: {0:?} could switch Claude Code's input mode or open a menu"
     )]
@@ -79,6 +81,16 @@ pub enum SendOutcome {
 
 pub const SENTINEL: &str = ".";
 pub const COMPACT: &str = "/compact";
+
+/// Longest instructions after `/compact`, in characters.
+pub const MAX_INSTRUCTIONS: usize = 500;
+
+/// `/compact` alone or followed by a space and instructions, never another
+/// command that only starts the same way (`/compactify`).
+pub fn is_compact(text: &str) -> bool {
+    text.strip_prefix(COMPACT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+}
 
 pub struct Waits {
     /// Pause before Backspace after a normal message: Claude Code restores
@@ -139,10 +151,15 @@ pub fn check_text(text: &str) -> Result<String, Refusal> {
     if text == COMPACT {
         return Ok(text);
     }
-    if first == '/' {
+    if is_compact(&text) {
+        // Instructions are free text for the summary: the first character
+        // cannot switch the input mode here, the last word still can.
+        if text[COMPACT.len()..].trim().chars().count() > MAX_INSTRUCTIONS {
+            return Err(Refusal::TooLong(MAX_INSTRUCTIONS));
+        }
+    } else if first == '/' {
         return Err(Refusal::SlashCommand);
-    }
-    if !(first.is_alphanumeric() || ALLOWED_FIRST.contains(first)) {
+    } else if !(first.is_alphanumeric() || ALLOWED_FIRST.contains(first)) {
         return Err(Refusal::BadStart(first));
     }
     if text
@@ -263,7 +280,7 @@ pub fn send(
         stage: Stage::BeforeSubmit,
     })?;
 
-    if text == COMPACT {
+    if is_compact(&text) {
         if !wait_compact(live, waits) {
             return Ok(SendOutcome::DraftKeptSentinel);
         }
@@ -620,11 +637,68 @@ mod tests {
             refused(run(&f, &row(Some("idle")), &["idle"], " /status")),
             Refusal::SlashCommand
         );
-        assert_eq!(
-            refused(run(&f, &row(Some("idle")), &["idle"], "/compact now")),
-            Refusal::SlashCommand
-        );
+        // Not `/compact` with instructions: another command that starts the same.
+        for other in ["/compactify", "/compact-now x", "/compact\u{a0}x"] {
+            assert_eq!(
+                refused(run(&f, &row(Some("idle")), &["idle"], other)),
+                Refusal::SlashCommand,
+                "{other:?}"
+            );
+        }
         assert!(f.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn compact_with_instructions_allowed_and_waited_for() {
+        let f = Fake::default();
+        // Not idle again within the wait: a plain message would have returned
+        // `Sent` after one sleep; a compaction keeps the sentinel instead.
+        let out = run(
+            &f,
+            &row(Some("idle")),
+            &["idle", "idle", "busy"],
+            " /compact  keep the plan,\ndrop test output ",
+        )
+        .unwrap();
+        assert_eq!(
+            f.sent.borrow()[0][2],
+            Key::Text("/compact  keep the plan, drop test output".into())
+        );
+        assert_eq!(out, SendOutcome::DraftKeptSentinel);
+    }
+
+    #[test]
+    fn compact_instructions_have_the_limits_of_a_message() {
+        let f = Fake::default();
+        assert_eq!(
+            refused(run(&f, &row(Some("idle")), &["idle"], "/compact keep @")),
+            Refusal::FileMention
+        );
+        assert_eq!(
+            refused(run(
+                &f,
+                &row(Some("idle")),
+                &["idle"],
+                "/compact keep @src/"
+            )),
+            Refusal::FileMention
+        );
+        let long = format!("/compact {}", "x".repeat(MAX_INSTRUCTIONS + 1));
+        assert_eq!(
+            refused(run(&f, &row(Some("idle")), &["idle"], &long)),
+            Refusal::TooLong(MAX_INSTRUCTIONS)
+        );
+        let fits = format!("/compact {}", "x".repeat(MAX_INSTRUCTIONS));
+        assert_eq!(check_text(&fits), Ok(fits.clone()));
+        assert!(f.sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn is_compact_knows_the_command_from_its_lookalikes() {
+        assert!(is_compact("/compact"));
+        assert!(is_compact("/compact keep the plan"));
+        assert!(!is_compact("/compactify"));
+        assert!(!is_compact("compact this"));
     }
 
     #[test]
