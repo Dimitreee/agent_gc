@@ -26,11 +26,36 @@ agent-gc heap [<session>] --raw         every entry with its raw text (pipe it t
 agent-gc heap [<session>] --show <id>   one entry raw
 agent-gc heap [<session>] --grep <text> entries whose raw text contains text
 agent-gc heap [<session>] --jumps       the 10 turns that added the most, with their entries
+agent-gc heap --all                     every live session in one table
 agent-gc heap --config [<path>]         what a new session in a folder loads, per install
 any form with --json                    the same as JSON
 ```
 
 `<session>` is a name as `agent-gc top` shows it, a session id prefix (4 characters or more), a pid, or a path to a transcript (`.jsonl`). Without one, the most recently active session in the current directory is used.
+
+## All sessions at once
+
+`agent-gc heap --all` reads every live Claude Code session and prints one line for each, the largest context first:
+
+```
+SESSION        CTX     BASE     TEXT    TOOLS  RESULTS INJECTED  BIGGEST ENTRY
+blog-18     409.8k   ≈51.7k   ≈15.9k  ≈126.0k  ≈212.2k    ≈4.9k  22.6k #483 tool_result Read src/render.rs
+api-3       200.3k   ≈67.1k    ≈9.1k    ≈9.7k  ≈103.4k   ≈13.1k  11.2k #212 tool_result Bash cargo test
+total       610.1k  ≈118.8k   ≈25.0k  ≈135.7k  ≈315.6k   ≈18.0k
+
+SHARED BASE (loaded by two or more sessions)
+unreadable    Claude Code system prompt and built-in tools   ×2     ≈73.4k
+listing       skills                                         ×2     ≈15.0k
+listing       MCP instructions                               ×2      ≈7.2k
+mcp_server    meshy                                          ×2       ≈876
+```
+
+- `CTX` is the exact context of the session's last reply; `?` when it has not replied yet.
+- `BASE` is everything loaded before the conversation. `TEXT` is your messages, the agent's replies, the compaction summary and images. `TOOLS` is tool calls with their input, `RESULTS` is tool and subagent results, `INJECTED` is system reminders, hook output and file-change notices. Every entry is counted in exactly one column.
+- `BIGGEST ENTRY` is the heaviest entry of the conversation, with the number to pass to `agent-gc heap <session> --show <id>`.
+- **Shared base** lists what two or more sessions load, with the number of sessions and the cost summed over them, the costliest first: the same skill listing in nine sessions is paid for nine times. Listings are matched by name, whatever the count in them (`skills (105)` and `skills (98)` are one line). Entries with no measurable size are left out.
+- A column is marked `≈` as soon as one of its parts is an estimate. The columns do not add up to `CTX` exactly, for the same reason.
+- `--all` takes `--json` and nothing else.
 
 ## What the list contains
 
