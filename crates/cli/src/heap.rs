@@ -1,4 +1,5 @@
 //! `agent-gc heap`: what is in one session's context, entry by entry, raw.
+//! `--all` (every live session in one table) lives in `heap_all`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,10 @@ pub fn run(engine: &Engine, args: &[String]) -> anyhow::Result<()> {
         .filter(|i| i.agent == AgentKind::Claude)
         .collect();
 
+    if has("--all") {
+        check_all(&args[1..]).map_err(anyhow::Error::msg)?;
+        return crate::heap_all::run(engine, &installs, json);
+    }
     if has("--config") {
         let folder = value("--config").map(PathBuf::from).unwrap_or(cwd);
         return print_config(engine, &installs, &folder, json);
@@ -232,8 +237,22 @@ fn all(h: &Heap) -> impl Iterator<Item = &Entry> {
     h.base.iter().chain(&h.conversation)
 }
 
+/// `--all` is a table of every session: it takes `--json` and nothing else.
+pub(crate) fn check_all(args: &[String]) -> Result<(), String> {
+    match args
+        .iter()
+        .find(|a| !matches!(a.as_str(), "--all" | "--json"))
+    {
+        Some(a) if a.starts_with("--") => Err(format!("--all cannot be combined with {a}")),
+        Some(a) => Err(format!(
+            "--all shows every session; leave out {a}, or leave out --all to see {a} alone"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Terminal width, or 80 when it is not a terminal.
-fn width() -> usize {
+pub(crate) fn width() -> usize {
     if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
         if let Ok((w, _)) = ratatui::crossterm::terminal::size() {
             if w > 0 {
@@ -463,6 +482,15 @@ mod tests {
         r[1].session_id = Some("abcd5678".into());
         let amb = resolve(&r, Some("abcd"), Path::new("/x")).unwrap_err();
         assert!(amb.contains("blog-18") && amb.contains("api-3"), "{amb}");
+    }
+
+    #[test]
+    fn all_takes_json_and_nothing_else() {
+        let a = |v: &[&str]| check_all(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(a(&["--all"]).is_ok());
+        assert!(a(&["--json", "--all"]).is_ok());
+        assert!(a(&["--all", "--raw"]).unwrap_err().contains("--raw"));
+        assert!(a(&["blog-18", "--all"]).unwrap_err().contains("blog-18"));
     }
 
     #[test]

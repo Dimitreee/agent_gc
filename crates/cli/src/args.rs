@@ -16,6 +16,7 @@ See:
   scan [--json]                 start cost, heaviest sources, what to clean
   top [--json]                  live view of running Claude Code sessions
   heap [<session>] [--raw]      what is in a session's context, entry by entry
+  heap --all                    every live session in one table
   budget repo [<path>]          this repository's start cost vs .agent-gc.toml
 
 Clean:
@@ -114,11 +115,14 @@ Examples:
         "\
 Usage: agent-gc heap [<session>] [--raw | --show <id> | --grep <text> |
                                   --jumps] [--json]
+       agent-gc heap --all [--json]
        agent-gc heap --config [<path>] [--json]
 
 What is in one session's context right now, one line per entry.
 
 Options:
+  --all            every live session in one table, and the base entries
+                   that two or more of them load
   --raw            every entry with its raw text
   --show <id>      one entry raw
   --grep <text>    entries whose raw text contains text
@@ -244,7 +248,9 @@ fn options(cmd: &str) -> &'static [&'static str] {
             "--daemon",
         ],
         "sched" => &["--yes"],
-        "heap" => &["--raw", "--show", "--grep", "--jumps", "--config", "--json"],
+        "heap" => &[
+            "--raw", "--show", "--grep", "--jumps", "--config", "--all", "--json",
+        ],
         _ => &[],
     }
 }
@@ -328,6 +334,7 @@ mod tests {
             &["heap", "x", "--show", "3"],
             &["heap", "--config", "/tmp/x"],
             &["heap", "--json"],
+            &["heap", "--all", "--json"],
         ] {
             assert_eq!(c(args), Ok(Check::Run), "{args:?}");
         }

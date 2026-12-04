@@ -3,6 +3,7 @@
 
 mod args;
 mod heap;
+mod heap_all;
 mod limits;
 mod log;
 mod notice;
