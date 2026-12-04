@@ -913,7 +913,9 @@ impl TopScreen {
                     None => self.status = ENDED.into(),
                     Some(_) if self.sending.contains_key(&key) => self.status = IN_PROGRESS.into(),
                     Some(row) => {
-                        self.start_sending(row, false);
+                        // `/compact keep …` typed here is still a compaction.
+                        let compact = agent_gc_core::top::send::is_compact(buf.trim());
+                        self.start_sending(row, compact);
                         return TopAction::Send { row, text: buf };
                     }
                 }
@@ -1083,6 +1085,20 @@ mod tests {
         s.on_key(key(KeyCode::Up));
         assert_eq!(s.on_key(key(KeyCode::Char('c'))), TopAction::Compact(0));
         assert_eq!(s.sending_names(), "blog-18");
+    }
+
+    #[test]
+    fn compact_with_instructions_typed_as_a_message_shows_as_a_compaction() {
+        let mut s = TopScreen::new(two(), t0());
+        assert_eq!(s.on_key(key(KeyCode::Char('s'))), TopAction::StartInput(0));
+        for c in "/compact keep the plan".chars() {
+            s.on_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(
+            s.on_key(key(KeyCode::Enter)),
+            TopAction::Send { .. }
+        ));
+        assert!(text(&s).contains("/compact → "), "{}", text(&s));
     }
 
     #[test]
