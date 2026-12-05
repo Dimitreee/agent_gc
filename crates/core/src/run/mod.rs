@@ -311,15 +311,21 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
     ));
     items.extend(files::new_caches(&before, host.home));
 
+    // New processes that could not be attributed are counted, not a reason
+    // for unknown: on macOS strangers start during nearly every run.
     let mut unknown = vec![];
-    if unattributed > 0 {
-        unknown.push(format!(
-            "{unattributed} new processes could not be attributed"
-        ));
+    let (mut checked, mut not_checked) = files::checked(&before);
+    if before
+        .project
+        .as_deref()
+        .is_some_and(|project| !files::worktrees_readable(project))
+    {
+        unknown.push("the worktree list of the project could not be read".to_string());
+        checked.retain(|c| c != "worktrees");
+        not_checked.insert(0, "worktrees".to_string());
     }
-    let verdict = verdict(&items, unattributed, &unknown);
+    let verdict = verdict(&items, 0, &unknown);
     let status = exit_status(&ended, opts.mode, opts.on_unknown, &items, verdict);
-    let (checked, not_checked) = files::checked(&before);
     let report = Report {
         schema: 1,
         run: id,
@@ -537,7 +543,7 @@ mod tests {
         }
 
         fn run_in(p: &Place, outer: &str, mode: Mode, script: &str) -> Finished {
-            run_with(p, &Readable, outer, &options(mode), script)
+            run_with(p, &SystemRunTable, outer, &options(mode), script)
         }
 
         fn run_with(
@@ -561,18 +567,24 @@ mod tests {
             run(&host, opts, &command).unwrap()
         }
 
-        /// `Readable`, plus, from the second snapshot on (after the one
+        /// The system's processes (only the `Readable` ones when
+        /// `filtered`), plus, from the second snapshot on (after the one
         /// taken before the start), one new process of this user whose
         /// environment cannot be read, working in `cwd`. It is never
         /// signalled: such a process is not ended.
         struct WithHidden {
             cwd: std::path::PathBuf,
+            filtered: bool,
             snapshots: std::sync::atomic::AtomicUsize,
         }
 
         impl RunTable for WithHidden {
             fn snapshot(&self) -> Vec<Seen> {
-                let mut all = Readable.snapshot();
+                let mut all = if self.filtered {
+                    Readable.snapshot()
+                } else {
+                    SystemRunTable.snapshot()
+                };
                 let n = self
                     .snapshots
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -596,9 +608,10 @@ mod tests {
             }
         }
 
-        fn hidden_in(cwd: &Path) -> WithHidden {
+        fn hidden_in(cwd: &Path, filtered: bool) -> WithHidden {
             WithHidden {
                 cwd: cwd.to_path_buf(),
+                filtered,
                 snapshots: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -619,7 +632,7 @@ mod tests {
         fn run_directory_stays_while_a_process_of_the_run_is_left() {
             let p = place();
             make_project(&p);
-            let table = hidden_in(&p.cwd.join("sub"));
+            let table = hidden_in(&p.cwd.join("sub"), false);
             let finished = run_with(
                 &p,
                 &table,
@@ -647,19 +660,47 @@ mod tests {
             );
         }
 
+        /// Filtered: the test counts the unattributed processes exactly,
+        /// and strangers start on a working machine at any time.
         #[test]
-        fn a_hidden_process_elsewhere_is_unknown() {
+        fn a_hidden_process_elsewhere_is_only_counted() {
+            let p = place();
+            let table = hidden_in(Path::new("/"), true);
+            let opts = Options {
+                on_unknown: OnUnknown::Fail,
+                ..options(Mode::Clean)
+            };
+            let r = run_with(&p, &table, &unique_marker(), &opts, "exit 0").report;
+            assert!(r.items.is_empty(), "{r:?}");
+            assert_eq!(r.unattributed_processes, 1);
+            assert!(r.unknown.is_empty(), "{:?}", r.unknown);
+            assert_eq!(r.verdict, Verdict::Clean);
+            assert_eq!(r.status, 0);
+            let text = report::text(&r, None);
+            let lines: Vec<&str> = text.lines().collect();
+            assert_eq!(lines[0], format!("agent-gc run {}: clean", r.run));
+            assert!(
+                lines.contains(&"could not be attributed: 1 process"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_project_whose_worktrees_cannot_be_listed_is_unknown() {
             for (on_unknown, status) in [(OnUnknown::Fail, 91), (OnUnknown::Warn, 0)] {
                 let p = place();
-                let table = hidden_in(Path::new("/"));
+                std::fs::write(p.cwd.join(".git"), "gitdir: /no/such/directory\n").unwrap();
                 let opts = Options {
                     on_unknown,
                     ..options(Mode::Clean)
                 };
-                let r = run_with(&p, &table, &unique_marker(), &opts, "exit 0").report;
-                assert!(r.items.is_empty(), "{r:?}");
-                assert_eq!(r.unattributed_processes, 1);
-                assert_eq!(r.unknown.len(), 1, "{:?}", r.unknown);
+                let r = run_with(&p, &SystemRunTable, &unique_marker(), &opts, "exit 0").report;
+                assert_eq!(
+                    r.unknown,
+                    vec!["the worktree list of the project could not be read".to_string()]
+                );
+                assert!(!r.checked.contains(&"worktrees".to_string()), "{r:?}");
+                assert!(r.not_checked.contains(&"worktrees".to_string()), "{r:?}");
                 assert_eq!(r.verdict, Verdict::Unknown);
                 assert_eq!(r.status, status, "{on_unknown:?}");
             }
@@ -763,7 +804,7 @@ mod tests {
         fn empty_command_is_an_error_before_the_start() {
             let p = place();
             let host = Host {
-                table: &Readable,
+                table: &SystemRunTable,
                 graveyard: &p.graveyard,
                 cwd: &p.cwd,
                 home: &p.home,

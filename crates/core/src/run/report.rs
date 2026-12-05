@@ -160,8 +160,8 @@ pub fn text(r: &Report, run_dir_kept: Option<&Path>) -> String {
     lines.push(format!("not checked: {}", r.not_checked.join(", ")));
     if r.unattributed_processes > 0 {
         lines.push(format!(
-            "could not be attributed: {} processes",
-            r.unattributed_processes
+            "could not be attributed: {}",
+            plural(r.unattributed_processes, "process", "processes")
         ));
     }
     if r.boundary == Boundary::Marker {
@@ -235,7 +235,7 @@ mod tests {
     /// makes it.
     fn render(r: &Report, kept: Option<&std::path::Path>) -> String {
         let mut r = r.clone();
-        r.verdict = verdict(&r.items, r.unattributed_processes, &r.unknown);
+        r.verdict = verdict(&r.items, 0, &r.unknown);
         text(&r, kept)
     }
 
@@ -319,7 +319,7 @@ mod tests {
         let mut r = report(items, Boundary::Marker);
         r.mode = Mode::Report;
         r.unattributed_processes = 1;
-        r.unknown = vec!["1 new processes could not be attributed".into()];
+        r.unknown = vec!["the worktree list of the project could not be read".into()];
         let kept = PathBuf::from("/tmp/agent-gc-501/7f3a01bc");
         let text = render(&r, Some(&kept));
         let lines: Vec<&str> = text.lines().collect();
@@ -335,11 +335,12 @@ mod tests {
             "{text}"
         );
         assert!(lines[3].contains("2 kB") && lines[3].trim_end().ends_with("kept"));
-        assert!(
-            lines.contains(&"could not be attributed: 1 processes"),
-            "{text}"
-        );
-        assert!(lines.contains(&"unknown: 1 new processes could not be attributed"));
+        let counted = lines
+            .iter()
+            .position(|l| *l == "could not be attributed: 1 process")
+            .expect(&text);
+        assert!(lines[counted + 1].starts_with("processes are found by a marker"));
+        assert!(lines.contains(&"unknown: the worktree list of the project could not be read"));
     }
 
     #[test]
@@ -384,10 +385,7 @@ mod tests {
             );
             let mut r = report(items, Boundary::Marker);
             r.unattributed_processes = 1;
-            assert_eq!(
-                first_line(&r),
-                "agent-gc run 7f3a01bc: nothing found, but not everything could be checked"
-            );
+            assert_eq!(first_line(&r), "agent-gc run 7f3a01bc: clean");
         }
     }
 
@@ -395,6 +393,11 @@ mod tests {
     fn all_removed_but_unknown_says_so() {
         let mut r = report(leftovers(), Boundary::Marker);
         r.unattributed_processes = 1;
+        assert_eq!(
+            first_line(&r),
+            "agent-gc run 7f3a01bc: left 1 process, 1 directory — removed"
+        );
+        r.unknown = vec!["the worktree list of the project could not be read".into()];
         assert_eq!(
             first_line(&r),
             "agent-gc run 7f3a01bc: left 1 process, 1 directory — removed; \

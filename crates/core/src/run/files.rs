@@ -299,6 +299,12 @@ pub fn new_caches(b: &Before, home: &Path) -> Vec<Item> {
         .collect()
 }
 
+/// Whether the project's worktree list can be read: `worktrees::list`
+/// gives an empty list on a git error, which would hide it.
+pub fn worktrees_readable(project: &Path) -> bool {
+    crate::worktrees::git(project, &["worktree", "list", "--porcelain"]).is_ok()
+}
+
 /// What the run looked at, and what it did not: (checked, not_checked).
 pub fn checked(b: &Before) -> (Vec<String>, Vec<String>) {
     let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
@@ -583,5 +589,17 @@ mod tests {
             not_checked.last().unwrap(),
             "shared stores (Docker, uv, npm)"
         );
+    }
+
+    #[test]
+    fn worktree_list_of_a_broken_project_is_not_readable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = canonical(tmp.path()).join("broken");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join(".git"), "gitdir: /no/such/directory\n").unwrap();
+        assert_eq!(repo_root(&broken), Some(broken.clone()));
+        assert!(!worktrees_readable(&broken));
+        let (_keep, good) = repo();
+        assert!(worktrees_readable(&good));
     }
 }
