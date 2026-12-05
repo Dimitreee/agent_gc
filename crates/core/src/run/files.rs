@@ -1,0 +1,494 @@
+//! The files of a run: its own directory for temporary files, and the
+//! worktrees and build caches the agent created while it ran.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{bail, Context, Result};
+
+use super::{Item, Kind, Outcome};
+use crate::artifacts::{disk_usage, find_caches, in_linked_worktree};
+use crate::budget::repo_root;
+use crate::gc::graveyard::Graveyard;
+use crate::model::GarbageKind;
+use crate::worktrees::{holds_work, list};
+
+/// A stale run directory is only deleted when it is older than this.
+const STALE_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+/// The directory of one run, with a folder for each kind of temporary file.
+pub struct RunDir {
+    pub id: String,
+    pub root: PathBuf,
+    /// The child's `TMPDIR`.
+    pub tmp: PathBuf,
+    /// The child's `CLAUDE_CODE_TMPDIR`.
+    pub agent_tmp: PathBuf,
+}
+
+/// Eight lowercase hexadecimal characters.
+pub fn new_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    format!("{:08x}", hasher.finish() as u32)
+}
+
+/// Short and without spaces: sockets under `TMPDIR` have a path limit of
+/// about 100 bytes.
+pub fn base_dir(env_override: Option<&str>, uid: u32) -> PathBuf {
+    match env_override {
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => PathBuf::from(format!("/tmp/agent-gc-{uid}")),
+    }
+}
+
+fn create_private(path: &Path) -> Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("create {}", path.display())),
+    }
+}
+
+/// Create the run directory `base/id` (mode 0700) with its two folders and
+/// the `owner` file. Refuses a base that is a link or belongs to someone else.
+pub fn make(base: &Path, id: &str, wrapper_pid: u32, wrapper_start: u64) -> Result<RunDir> {
+    create_private(base)?;
+    let meta = fs::symlink_metadata(base)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("{} is not a plain directory", base.display());
+    }
+    // SAFETY: geteuid has no preconditions.
+    if meta.uid() != unsafe { libc::geteuid() } {
+        bail!("{} belongs to another user", base.display());
+    }
+    fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
+    let base = fs::canonicalize(base)?;
+    let root = base.join(id);
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .with_context(|| format!("create {}", root.display()))?;
+    let tmp = root.join("tmp");
+    let agent_tmp = root.join("agent-tmp");
+    for dir in [&tmp, &agent_tmp] {
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    fs::write(
+        root.join("owner"),
+        format!("{wrapper_pid} {wrapper_start}\n"),
+    )?;
+    Ok(RunDir {
+        id: id.to_string(),
+        root,
+        tmp,
+        agent_tmp,
+    })
+}
+
+fn read_owner(dir: &Path) -> Option<(u32, u64)> {
+    let text = fs::read_to_string(dir.join("owner")).ok()?;
+    let mut parts = text.split_whitespace();
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// Delete run directories next to the current one whose wrapper is gone and
+/// that are older than a day. Returns how many were deleted.
+pub fn sweep_stale(base: &Path, alive: &dyn Fn(u32, u64) -> bool, now: SystemTime) -> usize {
+    let Ok(entries) = fs::read_dir(base) else {
+        return 0;
+    };
+    let mut deleted = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Never a link, never a file: only real directories inside the base.
+        if !meta.is_dir() {
+            continue;
+        }
+        if read_owner(&path).is_some_and(|(pid, start)| alive(pid, start)) {
+            continue;
+        }
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > STALE_AFTER);
+        if old && fs::remove_dir_all(&path).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+/// What existed before the run.
+pub struct Before {
+    pub project: Option<PathBuf>,
+    pub worktrees: BTreeSet<PathBuf>,
+    pub caches: BTreeSet<PathBuf>,
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub fn before(cwd: &Path, home: &Path) -> Before {
+    let Some(project) = repo_root(cwd).map(|p| canonical(&p)) else {
+        return Before {
+            project: None,
+            worktrees: BTreeSet::new(),
+            caches: BTreeSet::new(),
+        };
+    };
+    let worktrees = list(&project).iter().map(|w| canonical(&w.path)).collect();
+    let caches = find_caches(&project, home)
+        .iter()
+        .map(|p| canonical(p))
+        .collect();
+    Before {
+        project: Some(project),
+        worktrees,
+        caches,
+    }
+}
+
+fn count_entries(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |d| d.flatten().count())
+}
+
+/// Measure and (with `act`) delete the run directory. `None` when the agent
+/// left nothing in either folder; the empty directory is deleted then.
+pub fn temp_item(dir: &RunDir, act: bool) -> Option<Item> {
+    let entries = count_entries(&dir.tmp) + count_entries(&dir.agent_tmp);
+    if entries == 0 {
+        let _ = fs::remove_dir_all(&dir.root);
+        return None;
+    }
+    let bytes = disk_usage(&dir.tmp) + disk_usage(&dir.agent_tmp);
+    let (outcome, error) = if act {
+        match fs::remove_dir_all(&dir.root) {
+            Ok(()) => (Outcome::Removed, None),
+            Err(e) => (Outcome::Left, Some(e.to_string())),
+        }
+    } else {
+        (Outcome::Left, None)
+    };
+    Some(Item {
+        kind: Kind::Temp,
+        outcome,
+        pid: None,
+        command: None,
+        ports: vec![],
+        attributed_by: None,
+        path: Some(dir.root.clone()),
+        bytes: Some(bytes),
+        entries: Some(entries),
+        error,
+    })
+}
+
+/// New linked worktrees. One that holds work is left alone; a clean one is
+/// moved into the graveyard (with `act`), the same way the cleaner does it.
+pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool) -> Vec<Item> {
+    let Some(project) = &b.project else {
+        return vec![];
+    };
+    let all = list(project);
+    let repos: Vec<PathBuf> = all
+        .iter()
+        .find(|w| w.main)
+        .map(|w| canonical(&w.path))
+        .into_iter()
+        .collect();
+    let mut items = vec![];
+    for w in all.iter().filter(|w| !w.main) {
+        let path = canonical(&w.path);
+        if b.worktrees.contains(&path) || !path.exists() {
+            continue;
+        }
+        let bytes = disk_usage(&path);
+        let (outcome, error) = if holds_work(&path) || !act {
+            (Outcome::Left, None)
+        } else {
+            let label = format!("worktree of a run · {}", path.display());
+            match graveyard.put_path(GarbageKind::Worktree, &path, &label, ttl, &repos) {
+                Ok(_) => (Outcome::Removed, None),
+                Err(e) => (Outcome::Left, Some(e.to_string())),
+            }
+        };
+        items.push(Item {
+            kind: Kind::Worktree,
+            outcome,
+            pid: None,
+            command: None,
+            ports: vec![],
+            attributed_by: None,
+            path: Some(path),
+            bytes: Some(bytes),
+            entries: None,
+            error,
+        });
+    }
+    items
+}
+
+/// Tagged build caches that appeared during the run, outside new worktrees.
+pub fn new_caches(b: &Before, home: &Path) -> Vec<Item> {
+    let Some(project) = &b.project else {
+        return vec![];
+    };
+    let new_trees: Vec<PathBuf> = list(project)
+        .iter()
+        .map(|w| canonical(&w.path))
+        .filter(|p| !b.worktrees.contains(p))
+        .collect();
+    find_caches(project, home)
+        .iter()
+        .map(|p| canonical(p))
+        .filter(|p| !b.caches.contains(p))
+        .filter(|p| !new_trees.iter().any(|t| p.starts_with(t)))
+        .filter(|p| !(in_linked_worktree(p) && !b.worktrees.iter().any(|w| p.starts_with(w))))
+        .map(|path| Item {
+            kind: Kind::Cache,
+            outcome: Outcome::Kept,
+            pid: None,
+            command: None,
+            ports: vec![],
+            attributed_by: None,
+            bytes: Some(disk_usage(&path)),
+            path: Some(path),
+            entries: None,
+            error: None,
+        })
+        .collect()
+}
+
+/// What the run looked at, and what it did not: (checked, not_checked).
+pub fn checked(b: &Before) -> (Vec<String>, Vec<String>) {
+    let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect();
+    if b.project.is_some() {
+        (
+            strings(&["processes", "temp files", "worktrees", "build caches"]),
+            strings(&[
+                "files outside the project",
+                "shared stores (Docker, uv, npm)",
+            ]),
+        )
+    } else {
+        (
+            strings(&["processes", "temp files"]),
+            strings(&[
+                "worktrees",
+                "build caches",
+                "files outside the project",
+                "shared stores (Docker, uv, npm)",
+            ]),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::artifacts::CACHE_SIGNATURE;
+    use crate::gc::graveyard::TTL_FILES;
+    use crate::worktrees::git;
+    use std::time::Duration;
+
+    fn repo() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonical(tmp.path()).join("repo");
+        fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        git(&dir, &["config", "user.name", "Test"]).unwrap();
+        git(&dir, &["config", "user.email", "test@example.com"]).unwrap();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        git(&dir, &["add", "."]).unwrap();
+        git(&dir, &["commit", "-q", "-m", "first"]).unwrap();
+        (tmp, dir)
+    }
+
+    fn add_worktree(repo: &Path, name: &str) -> PathBuf {
+        let path = repo.parent().unwrap().join(name);
+        git(
+            repo,
+            &["worktree", "add", "-q", "-b", name, path.to_str().unwrap()],
+        )
+        .unwrap();
+        canonical(&path)
+    }
+
+    fn run_dir() -> (tempfile::TempDir, RunDir) {
+        let base = tempfile::tempdir().unwrap();
+        let dir = make(base.path(), "abcd1234", 42, 7).unwrap();
+        (base, dir)
+    }
+
+    #[test]
+    fn run_dir_is_private_and_has_both_folders() {
+        let (_base, dir) = run_dir();
+        let mode = fs::metadata(&dir.root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert!(dir.tmp.is_dir() && dir.agent_tmp.is_dir());
+        assert_eq!(
+            fs::read_to_string(dir.root.join("owner")).unwrap().trim(),
+            "42 7"
+        );
+        assert_eq!(new_id().len(), 8);
+    }
+
+    #[test]
+    fn base_must_not_be_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(make(&link, "x", 1, 1).is_err());
+    }
+
+    #[test]
+    fn temp_item_measures_and_deletes() {
+        let (_base, dir) = run_dir();
+        fs::write(dir.tmp.join("a"), "0123456789").unwrap();
+        fs::create_dir(dir.agent_tmp.join("s")).unwrap();
+        fs::write(dir.agent_tmp.join("s/b"), "x").unwrap();
+        let item = temp_item(&dir, true).unwrap();
+        assert_eq!(item.kind, Kind::Temp);
+        assert_eq!(item.entries, Some(2));
+        assert!(item.bytes.unwrap() > 0);
+        assert_eq!(item.outcome, Outcome::Removed);
+        assert!(!dir.root.exists());
+    }
+
+    #[test]
+    fn temp_item_in_report_mode_keeps_the_directory() {
+        let (_base, dir) = run_dir();
+        fs::write(dir.tmp.join("a"), "x").unwrap();
+        let item = temp_item(&dir, false).unwrap();
+        assert_eq!(item.outcome, Outcome::Left);
+        assert_eq!(item.error, None);
+        assert!(dir.tmp.join("a").exists());
+    }
+
+    #[test]
+    fn empty_run_dir_is_deleted_and_gives_no_item() {
+        let (_base, dir) = run_dir();
+        assert!(temp_item(&dir, false).is_none());
+        assert!(!dir.root.exists());
+    }
+
+    #[test]
+    fn sweep_deletes_only_dead_and_old() {
+        let base = tempfile::tempdir().unwrap();
+        for (name, pid) in [("alive", 1u32), ("young", 2), ("old", 3)] {
+            let d = base.path().join(name);
+            fs::create_dir(&d).unwrap();
+            fs::write(d.join("owner"), format!("{pid} 0\n")).unwrap();
+        }
+        fs::write(base.path().join("plain-file"), "x").unwrap();
+        let alive = |pid: u32, _| pid == 1;
+        let now = SystemTime::now();
+        let set_age = |name: &str, hours: u64| {
+            let f = fs::File::open(base.path().join(name)).unwrap();
+            f.set_modified(now - Duration::from_secs(hours * 3600))
+                .unwrap();
+        };
+        set_age("alive", 100);
+        set_age("young", 1);
+        set_age("old", 25);
+        assert_eq!(sweep_stale(base.path(), &alive, now), 1);
+        assert!(base.path().join("alive").exists());
+        assert!(base.path().join("young").exists());
+        assert!(!base.path().join("old").exists());
+        assert!(base.path().join("plain-file").exists());
+    }
+
+    fn graveyard() -> (tempfile::TempDir, Graveyard) {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = Graveyard::new(tmp.path().join("graveyard"));
+        (tmp, g)
+    }
+
+    #[test]
+    fn new_clean_worktree_is_quarantined() {
+        let (_t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        let b = before(&repo, &home);
+        let wt = add_worktree(&repo, "feature");
+        let (_g, graveyard) = graveyard();
+        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Kind::Worktree);
+        assert_eq!(items[0].outcome, Outcome::Removed, "{:?}", items[0].error);
+        assert!(!wt.exists());
+        assert_eq!(graveyard.list().len(), 1);
+    }
+
+    #[test]
+    fn new_worktree_with_work_is_left_untouched() {
+        let (_t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        let b = before(&repo, &home);
+        let wt = add_worktree(&repo, "feature");
+        fs::write(wt.join("new.txt"), "work").unwrap();
+        let (_g, graveyard) = graveyard();
+        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        assert_eq!(items[0].outcome, Outcome::Left);
+        assert_eq!(items[0].error, None);
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn worktree_that_was_there_before_is_ignored() {
+        let (_t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        add_worktree(&repo, "old");
+        let b = before(&repo, &home);
+        let (_g, graveyard) = graveyard();
+        assert!(new_worktrees(&b, &graveyard, TTL_FILES, true).is_empty());
+    }
+
+    #[test]
+    fn new_cache_in_main_checkout_is_kept() {
+        let (_t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        let b = before(&repo, &home);
+        fs::create_dir(repo.join("target")).unwrap();
+        fs::write(
+            repo.join("target").join("CACHEDIR.TAG"),
+            format!("{CACHE_SIGNATURE}\n"),
+        )
+        .unwrap();
+        let items = new_caches(&b, &home);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Kind::Cache);
+        assert_eq!(items[0].outcome, Outcome::Kept);
+    }
+
+    #[test]
+    fn outside_a_repository_worktrees_and_caches_are_not_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = before(tmp.path(), tmp.path());
+        assert!(b.project.is_none());
+        let (checked, not_checked) = checked(&b);
+        assert_eq!(checked, ["processes", "temp files"]);
+        assert!(not_checked.contains(&"worktrees".to_string()));
+        assert!(not_checked.contains(&"build caches".to_string()));
+        assert_eq!(
+            not_checked.last().unwrap(),
+            "shared stores (Docker, uv, npm)"
+        );
+    }
+}
