@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::boundary::{classify, Rule, RunTable, Seen};
+use super::boundary::{classify, Found, Rule, RunTable, Seen};
 use super::{Boundary, Ended, Item, Kind, Outcome};
 use crate::procs::{self, Proc, SystemProcesses};
 
@@ -343,10 +343,12 @@ fn end_all(targets: &[(u32, u64)]) -> Vec<((u32, u64), String)> {
 /// Finds the run's processes and, when `act`, ends them: SIGTERM, then
 /// SIGKILL after five seconds. Finding and ending is repeated, at most
 /// five rounds, so that what a process starts while it ends is ended too.
-/// Processes attributed only by place, and new direct children of the
-/// wrapper that may be orphans of a process from before the run, are
-/// reported as left and never signalled; only those still there at the
-/// end are reported. With
+/// A process found as the run's in any round stays the run's, whatever a
+/// later look says about it; one still in the last snapshot is left.
+/// Processes attributed only by place (first look), and new direct
+/// children of the wrapper that may be orphans of a process from before
+/// the run (any look), are reported as left and never signalled; only
+/// those still there at the end are reported. With
 /// `reap`, ended children are reaped before each look (the wrapper adopts
 /// the run's orphans under the descendants boundary or as pid 1). Returns
 /// the items, how many processes could not be attributed, and the last
@@ -392,78 +394,131 @@ pub fn end_processes(
         items.extend(by_place);
         return (items, unattributed, rows);
     }
-    // Keyed by (pid, start time) so that a reused pid is a new item.
-    let mut ended: BTreeMap<(u32, u64), Item> = BTreeMap::new();
-    let mut found = first.ours;
-    for _ in 0..ROUNDS {
-        if found.is_empty() {
+    let by_place = first.by_place;
+    let mut rounds = Rounds::default();
+    let mut found = Found {
+        ours: first.ours,
+        ambiguous: first.ambiguous,
+        ..Found::default()
+    };
+    let mut round = 0;
+    loop {
+        rounds.record(found, |p| {
+            process_item(
+                p,
+                Outcome::Removed,
+                attributed_by,
+                procs::listening_ports(p.pid),
+            )
+        });
+        let targets = rounds.targets(&rows);
+        if targets.is_empty() || round == ROUNDS {
             break;
         }
-        for p in &found {
-            ended.entry((p.pid, p.start_time)).or_insert_with(|| {
-                process_item(
-                    p,
-                    Outcome::Removed,
-                    attributed_by,
-                    procs::listening_ports(p.pid),
-                )
-            });
-        }
-        let targets: Vec<(u32, u64)> = found.iter().map(|p| (p.pid, p.start_time)).collect();
+        round += 1;
         for (key, error) in end_all(&targets) {
-            if let Some(item) = ended.get_mut(&key) {
-                item.error = Some(error);
-            }
+            rounds.fail(key, error);
         }
         if reap {
             reap_ended_children();
         }
         rows = table.snapshot();
-        found = classify(before, &rows, rule).ours;
+        found = classify(before, &rows, rule);
     }
-    let still: HashSet<(u32, u64)> = found.iter().map(|p| (p.pid, p.start_time)).collect();
-    for p in &found {
-        ended
-            .entry((p.pid, p.start_time))
-            .or_insert_with(|| process_item(p, Outcome::Removed, attributed_by, vec![]));
-    }
-    let mut items: Vec<Item> = ended
-        .into_iter()
-        .map(|(key, mut item)| {
-            if still.contains(&key) {
-                item.outcome = Outcome::Left;
-                if item.error.is_none() {
-                    item.error = Some(format!("still running after {ROUNDS} rounds"));
-                }
-            } else {
-                item.error = None;
-            }
-            item
-        })
-        .collect();
+    let (mut items, ambiguous) = rounds.finish(&rows);
     // A process found by place may have ended with the processes it hung
     // under: only one still there, the same one, is reported as left.
-    let present: HashSet<(u32, u64)> = rows
-        .iter()
-        .map(|s| (s.proc.pid, s.proc.start_time))
-        .collect();
+    let present = present_in(&rows);
     items.extend(
-        first
-            .by_place
+        by_place
             .iter()
             .filter(|p| present.contains(&(p.pid, p.start_time)))
             .map(place_item),
     );
     // Neither is one that may be an orphan of a process from before the
     // run: never signalled, reported only while it is still there.
-    items.extend(
-        first
-            .ambiguous
-            .iter()
-            .filter(|p| present.contains(&(p.pid, p.start_time)))
-            .map(ambiguous_item),
-    );
+    items.extend(ambiguous.iter().map(ambiguous_item));
     (items, unattributed, rows)
+}
+
+/// The processes of a snapshot, by pid and start time.
+fn present_in(rows: &[Seen]) -> HashSet<(u32, u64)> {
+    rows.iter()
+        .map(|s| (s.proc.pid, s.proc.start_time))
+        .collect()
+}
+
+/// What the rounds of `end_processes` learned, keyed by pid and start time
+/// so that a reused pid is another process. A process classified as ours
+/// in any round stays ours: a later round may see it re-parented to the
+/// wrapper without the run's marker, which makes it look ambiguous, but it
+/// is still ended while it is there, and reported as left if it stays.
+#[derive(Default)]
+struct Rounds {
+    ours: BTreeMap<(u32, u64), Item>,
+    /// New direct children that may be orphans of a process from before
+    /// the run, from every round. Never signalled.
+    ambiguous: BTreeMap<(u32, u64), Proc>,
+}
+
+impl Rounds {
+    fn record(&mut self, found: Found, item: impl Fn(&Proc) -> Item) {
+        for p in &found.ours {
+            self.ours
+                .entry((p.pid, p.start_time))
+                .or_insert_with(|| item(p));
+        }
+        for p in found.ambiguous {
+            self.ambiguous.entry((p.pid, p.start_time)).or_insert(p);
+        }
+    }
+
+    /// The processes that were ours in any round and are in `rows`.
+    fn targets(&self, rows: &[Seen]) -> Vec<(u32, u64)> {
+        let present = present_in(rows);
+        self.ours
+            .keys()
+            .filter(|key| present.contains(key))
+            .copied()
+            .collect()
+    }
+
+    fn fail(&mut self, key: (u32, u64), error: String) {
+        if let Some(item) = self.ours.get_mut(&key) {
+            item.error = Some(error);
+        }
+    }
+
+    /// The items of the processes that were ours: still in the last
+    /// snapshot, left with their error; gone, removed. And the ambiguous
+    /// processes that were never ours and are still in the last snapshot.
+    fn finish(self, rows: &[Seen]) -> (Vec<Item>, Vec<Proc>) {
+        let present = present_in(rows);
+        let items = self
+            .ours
+            .iter()
+            .map(|(key, item)| {
+                let mut item = item.clone();
+                if present.contains(key) {
+                    item.outcome = Outcome::Left;
+                    if item.error.is_none() {
+                        item.error = Some(format!("still running after {ROUNDS} rounds"));
+                    }
+                } else {
+                    item.outcome = Outcome::Removed;
+                    item.error = None;
+                }
+                item
+            })
+            .collect();
+        let ambiguous = self
+            .ambiguous
+            .into_iter()
+            .filter(|(key, _)| !self.ours.contains_key(key) && present.contains(key))
+            .map(|(_, p)| p)
+            .collect();
+        (items, ambiguous)
+    }
 }
 
 #[cfg(test)]
@@ -785,6 +840,111 @@ mod tests {
         let (items, _, _) = end_processes(&table, &before, &r, true, false);
         let pids: Vec<Option<u32>> = items.iter().map(|i| i.pid).collect();
         assert_eq!(pids, vec![Some(3_999_904)], "{items:?}");
+    }
+
+    /// A wrapper (3_999_910) whose process had a child before the run
+    /// (3_999_911), and a marked child of the wrapper (3_999_912) that is
+    /// gone from the second snapshot on. With `orphan_below`, an unmarked
+    /// child of the marked one (3_999_913) is there from the first
+    /// snapshot on and re-parented to the wrapper once its parent is gone.
+    /// Without it, an unmarked direct child of the wrapper (3_999_914)
+    /// first appears in the second snapshot. None of these pids is a real
+    /// process of this test, and no start time matches a real process, so
+    /// none is ever signalled.
+    struct Reparented {
+        snapshots: std::sync::atomic::AtomicUsize,
+        orphan_below: bool,
+    }
+    impl RunTable for Reparented {
+        fn snapshot(&self) -> Vec<Seen> {
+            let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
+            let row = |pid: u32, ppid: u32, start: u64, marker: EnvRead| Seen {
+                proc: Proc {
+                    pid,
+                    ppid,
+                    name: "x".into(),
+                    cmdline: format!("process {pid}"),
+                    start_time: start,
+                    cwd: None,
+                    rss: 0,
+                    stopped: false,
+                },
+                uid: Some(0),
+                marker,
+            };
+            let mut rows = vec![row(3_999_911, 3_999_910, 10, EnvRead::Absent)];
+            if n == 0 {
+                rows.push(row(
+                    3_999_912,
+                    3_999_910,
+                    20,
+                    EnvRead::Value("reparent-run".into()),
+                ));
+            }
+            if self.orphan_below {
+                let parent = if n == 0 { 3_999_912 } else { 3_999_910 };
+                rows.push(row(3_999_913, parent, 20, EnvRead::Unreadable));
+            } else if n > 0 {
+                rows.push(row(3_999_914, 3_999_910, 20, EnvRead::Absent));
+            }
+            rows
+        }
+    }
+
+    fn reparented_rule() -> Rule<'static> {
+        let mut r = rule("reparent-run");
+        r.boundary = Boundary::Descendants;
+        r.wrapper = 3_999_910;
+        r.prior_children = true;
+        r
+    }
+
+    fn prior_child() -> HashSet<(u32, u64)> {
+        let mut before = HashSet::new();
+        before.insert((3_999_911, 10));
+        before
+    }
+
+    #[test]
+    fn a_process_that_was_ours_and_is_still_there_is_left_after_it_is_reparented() {
+        let table = Reparented {
+            snapshots: std::sync::atomic::AtomicUsize::new(0),
+            orphan_below: true,
+        };
+        let (items, _, _) = end_processes(&table, &prior_child(), &reparented_rule(), true, false);
+        let find = |pid: u32| {
+            let found: Vec<&Item> = items.iter().filter(|i| i.pid == Some(pid)).collect();
+            assert_eq!(found.len(), 1, "{pid}: {items:?}");
+            found[0].clone()
+        };
+        let parent = find(3_999_912);
+        assert_eq!(parent.outcome, Outcome::Removed, "{parent:?}");
+        let orphan = find(3_999_913);
+        assert_eq!(orphan.outcome, Outcome::Left, "{orphan:?}");
+        assert_eq!(orphan.attributed_by.as_deref(), Some("descendants"));
+        assert!(orphan.error.is_some(), "{orphan:?}");
+        assert_eq!(orphan.reason, None);
+        assert_eq!(items.len(), 2, "{items:?}");
+    }
+
+    #[test]
+    fn an_unmarked_direct_child_first_seen_in_a_later_round_is_left_and_not_ended() {
+        let table = Reparented {
+            snapshots: std::sync::atomic::AtomicUsize::new(0),
+            orphan_below: false,
+        };
+        let (items, _, _) = end_processes(&table, &prior_child(), &reparented_rule(), true, false);
+        let pids: Vec<Option<u32>> = items.iter().map(|i| i.pid).collect();
+        assert_eq!(pids, vec![Some(3_999_912), Some(3_999_914)], "{items:?}");
+        assert_eq!(items[0].outcome, Outcome::Removed);
+        let late = &items[1];
+        assert_eq!(late.outcome, Outcome::Left);
+        assert_eq!(late.error, None);
+        assert_eq!(late.attributed_by.as_deref(), Some("descent"));
+        assert_eq!(
+            late.reason.as_deref(),
+            Some("may belong to a process that ran before the run started")
+        );
     }
 
     #[test]
