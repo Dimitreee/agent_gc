@@ -20,6 +20,7 @@ See:
   budget repo [<path>]          this repository's start cost vs .agent-gc.toml
 
 Clean:
+  run [options] -- <command>    run an agent and leave the place clean after it
   clean --dry-run               what automatic cleaning would remove
   clean --yes                   clean now and confirm automatic mode
   clean                         clean now (once automatic mode is confirmed)
@@ -74,6 +75,21 @@ Options:
 Without an option it cleans now once automatic mode has been confirmed, and
 refuses until then.
 Everything removed stays restorable for a while: agent-gc restore",
+    ),
+    (
+        "run",
+        "\
+agent-gc run [options] -- <command> [arguments]
+
+Run an agent and leave the place clean after it.
+
+  --mode clean|strict|report   what to do with what the run left
+                               (default: clean)
+  --unknown fail|warn          when something could not be checked
+                               (default: fail in CI)
+  --timeout <duration>         end the command after this long: 90s, 15m, 2h
+  --report <file>              write the report as JSON
+  --quiet                      print nothing when the place is clean",
     ),
     (
         "restore",
@@ -378,6 +394,7 @@ mod tests {
 
     #[test]
     fn help_fits_80_columns() {
+        assert!(command_help("run").is_some());
         let all = std::iter::once(HELP).chain(COMMANDS.iter().map(|(_, h)| *h));
         for text in all {
             for line in text.lines() {

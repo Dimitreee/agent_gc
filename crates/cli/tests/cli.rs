@@ -1412,3 +1412,420 @@ fn env_u_guard_strip_is_bounded() {
 fn env_i_guard_strip_is_bounded() {
     guard_strip_is_bounded("env -i PATH=/usr/bin:/bin");
 }
+
+// ---- agent-gc run ----
+
+/// Names the file the leftover helper writes its pid to once it runs.
+const READY_VARIABLE: &str = "AGENT_GC_TEST_RUN_READY";
+
+/// A leftover for the `run` tests, started as a copy of this test binary so
+/// that its environment (and the run's marker in it) can be read on macOS
+/// too. Writes its pid to the file named by `AGENT_GC_TEST_RUN_READY` and
+/// sleeps; it ends by itself after a minute.
+#[test]
+#[ignore]
+fn leftover_helper() {
+    let Ok(ready) = std::env::var(READY_VARIABLE) else {
+        return;
+    };
+    let partial = format!("{ready}.partial");
+    fs::write(&partial, std::process::id().to_string()).unwrap();
+    fs::rename(&partial, &ready).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}
+
+fn quoted(path: &std::path::Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// Shell text that starts the leftover helper detached, waits (at most ten
+/// seconds) until it runs, and exits 0.
+fn leaves_a_helper(ready: &std::path::Path) -> String {
+    let exe = std::env::current_exe().unwrap();
+    let ready = quoted(ready);
+    format!(
+        "{READY_VARIABLE}={ready} nohup {} --exact leftover_helper --ignored --nocapture \
+         >/dev/null 2>&1 </dev/null & \
+         i=0; while [ ! -e {ready} ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; exit 0",
+        quoted(&exe)
+    )
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Kills the helper whose pid is in the ready file when a test fails, so
+/// that nothing outlives it.
+struct HelperGuard(std::path::PathBuf);
+
+impl HelperGuard {
+    fn pid(&self) -> Option<i32> {
+        fs::read_to_string(&self.0).ok()?.trim().parse().ok()
+    }
+
+    /// The helper is gone (a zombie is reaped by its new parent quickly).
+    fn assert_gone(&self) {
+        let pid = self.pid().expect("the helper never ran");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while alive(pid) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!alive(pid), "helper {pid} is still alive");
+    }
+}
+
+impl Drop for HelperGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(pid) = self.pid() {
+                // SAFETY: a plain kill of the helper this test started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
+/// A temp directory with `home`, `data`, `runs` and the working folder `work`.
+fn run_fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for sub in ["home", "data", "runs", "work"] {
+        fs::create_dir_all(dir.path().join(sub)).unwrap();
+    }
+    dir
+}
+
+/// `agent-gc run …` in `cwd`, with nothing of an outer run or of CI.
+fn run_command(dir: &std::path::Path, cwd: &std::path::Path, args: &[&str]) -> Command {
+    let mut command = Command::cargo_bin("agent-gc").unwrap();
+    command
+        .env("HOME", dir.join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", dir.join("data"))
+        .env("AGENT_GC_RUN_DIR", dir.join("runs"))
+        .env_remove("CI")
+        .env_remove("AGENT_GC_RUN")
+        .current_dir(cwd)
+        .arg("run")
+        .args(args);
+    command
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+#[test]
+fn run_passes_output_and_status_through() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let out = run_command(
+        dir.path(),
+        &work,
+        &["--", "sh", "-c", "cat; echo out; exit 4"],
+    )
+    .write_stdin("in\n")
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr_of(&out));
+    // Byte for byte: the wrapper adds nothing to standard output.
+    assert_eq!(out.stdout, b"in\nout\n");
+    assert!(
+        stderr_of(&out).contains("agent-gc run"),
+        "{}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn run_cleans_a_detached_process_and_reports_it() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let guard = HelperGuard(dir.path().join("ready"));
+    let report = dir.path().join("r.json");
+    let script = leaves_a_helper(&guard.0);
+    let out = run_command(
+        dir.path(),
+        &work,
+        &[
+            "--report",
+            report.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+    )
+    .output()
+    .unwrap();
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(out.stdout.is_empty());
+    let pid = guard.pid().expect("the helper never ran");
+    assert!(err.contains("left 1 process"), "{err}");
+    assert!(
+        err.lines()
+            .any(|l| l.contains(&pid.to_string()) && l.contains("ended")),
+        "{err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(v["schema"], 1);
+    assert_eq!(v["verdict"], "cleaned");
+    assert_eq!(v["items"][0]["kind"], "process");
+    assert_eq!(v["items"][0]["outcome"], "removed");
+    assert_eq!(v["items"][0]["pid"], pid);
+    assert!(
+        v["items"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("leftover_helper"),
+        "{v}"
+    );
+    guard.assert_gone();
+}
+
+#[test]
+fn run_strict_fails_with_90() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let guard = HelperGuard(dir.path().join("ready"));
+    let script = leaves_a_helper(&guard.0);
+    let out = run_command(
+        dir.path(),
+        &work,
+        &["--mode", "strict", "--", "sh", "-c", &script],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(90), "{}", stderr_of(&out));
+    guard.assert_gone();
+}
+
+/// A git repository inside the fixture with `.agent-gc.toml` holding `toml`.
+fn run_repo(dir: &std::path::Path, toml: &str) -> std::path::PathBuf {
+    let repo = dir.join("work/repo");
+    fs::create_dir_all(&repo).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::write(repo.join(".agent-gc.toml"), toml).unwrap();
+    repo
+}
+
+#[test]
+fn run_mode_from_repo_file_and_flag_wins() {
+    let dir = run_fixture();
+    let repo = run_repo(dir.path(), "[run]\nmode = \"strict\"\n");
+    let inside = repo.join("src");
+    fs::create_dir_all(&inside).unwrap();
+
+    let guard = HelperGuard(dir.path().join("ready-1"));
+    let script = leaves_a_helper(&guard.0);
+    let out = run_command(dir.path(), &inside, &["--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(90), "{}", stderr_of(&out));
+    guard.assert_gone();
+
+    let guard = HelperGuard(dir.path().join("ready-2"));
+    let script = leaves_a_helper(&guard.0);
+    let out = run_command(
+        dir.path(),
+        &inside,
+        &["--mode", "clean", "--", "sh", "-c", &script],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    guard.assert_gone();
+}
+
+#[test]
+fn run_bad_repo_mode_is_125_and_starts_nothing() {
+    let dir = run_fixture();
+    let repo = run_repo(dir.path(), "[run]\nmode = \"fast\"\n");
+    let made = dir.path().join("made");
+    let script = format!("touch {}", quoted(&made));
+    let out = run_command(dir.path(), &repo, &["--", "sh", "-c", &script])
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.starts_with("agent-gc: "), "{err}");
+    assert!(err.contains("fast"), "{err}");
+    assert!(!made.exists());
+}
+
+#[test]
+fn run_without_command_is_125() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    for args in [
+        &[][..],
+        &["--"],
+        &["--mode", "clean"],
+        &["--mode", "fast", "--", "true"],
+        &["--unknown", "maybe", "--", "true"],
+        &["--timeout", "5", "--", "true"],
+        &["--timeout", "1d", "--", "true"],
+        &["--frobnicate", "--", "true"],
+        &["true"],
+    ] {
+        let out = run_command(dir.path(), &work, args).output().unwrap();
+        let err = stderr_of(&out);
+        assert_eq!(out.status.code(), Some(125), "{args:?}: {err}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(err.starts_with("agent-gc: "), "{args:?}: {err}");
+        assert!(
+            err.contains("agent-gc run [options] -- <command> [arguments]"),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn run_unknown_command_is_127() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let out = run_command(dir.path(), &work, &["--", "agent-gc-no-such-command-here"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(127), "{}", stderr_of(&out));
+}
+
+#[test]
+fn run_timeout_is_124() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let clock = std::time::Instant::now();
+    let out = run_command(dir.path(), &work, &["--timeout", "1s", "--", "sleep", "30"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(124), "{}", stderr_of(&out));
+    assert!(clock.elapsed() < std::time::Duration::from_secs(15));
+}
+
+#[test]
+fn run_quiet_clean_prints_nothing() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let out = run_command(dir.path(), &work, &["--quiet", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert!(out.stdout.is_empty());
+    assert_eq!(stderr_of(&out), "");
+    // Without --quiet a clean run is one line.
+    let out = run_command(dir.path(), &work, &["--", "true"])
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    assert!(
+        err.starts_with("agent-gc run ") && err.contains(": clean"),
+        "{err}"
+    );
+}
+
+#[test]
+fn run_options_after_the_separator_belong_to_the_command() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let out = run_command(dir.path(), &work, &["--", "echo", "--help", "--mode"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(out.stdout, b"--help --mode\n");
+}
+
+#[test]
+fn run_report_file_that_cannot_be_written_is_125_but_never_hides_the_agent_status() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let report = dir.path().join("missing/r.json");
+    let report = report.to_str().unwrap();
+    let out = run_command(dir.path(), &work, &["--report", report, "--", "true"])
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(125), "{err}");
+    assert!(err.contains("agent-gc: "), "{err}");
+    let out = run_command(
+        dir.path(),
+        &work,
+        &["--report", report, "--", "sh", "-c", "exit 3"],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", stderr_of(&out));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_ends_an_env_cleared_leftover_on_linux() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let report = dir.path().join("r.json");
+    let out = run_command(
+        dir.path(),
+        &work,
+        &[
+            "--report",
+            report.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "env -i sleep 300 >/dev/null 2>&1 & exit 0",
+        ],
+    )
+    .output()
+    .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    let pid = v["items"][0]["pid"].as_i64().unwrap_or(0) as i32;
+    if pid > 0 && v["items"][0]["outcome"] != "removed" {
+        // SAFETY: a plain kill of the leftover this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    assert_eq!(v["boundary"], "descendants", "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["kind"], "process", "{v}");
+    assert_eq!(items[0]["outcome"], "removed", "{v}");
+    assert_eq!(items[0]["attributed_by"], "descendants", "{v}");
+    assert!(
+        items[0]["command"].as_str().unwrap().contains("sleep 300"),
+        "{v}"
+    );
+}
+
+#[test]
+fn run_help_shows_usage() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    for args in [&["--help"][..], &["-h"], &["--mode", "strict", "--help"]] {
+        let out = run_command(dir.path(), &work, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("agent-gc run [options] -- <command>"),
+            "{text}"
+        );
+    }
+    // The general help lists it, and `help run` shows the same usage.
+    let out = Command::cargo_bin("agent-gc")
+        .unwrap()
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("run [options] -- <command>"));
+    let out = Command::cargo_bin("agent-gc")
+        .unwrap()
+        .args(["help", "run"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("agent-gc run [options] -- <command>"));
+}

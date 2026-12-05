@@ -8,6 +8,7 @@ mod limits;
 mod log;
 mod notice;
 mod progress;
+mod run;
 mod sched;
 mod service;
 mod status_line_owner;
@@ -31,7 +32,13 @@ fn usage(cmd: &str) -> String {
 use anyhow::Context as _;
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1).collect()) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Everything after `run`'s `--` belongs to the wrapped command, so it
+    // never goes through the option checks of the other commands.
+    if args.first().map(String::as_str) == Some("run") {
+        return ExitCode::from(run::main(&args[1..]));
+    }
+    match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("agent-gc: {e:#}");
