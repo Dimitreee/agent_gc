@@ -112,6 +112,19 @@ cannot be read is not ended. If its working directory is
 inside the project or the run directory it is reported as left (attributed
 by place); otherwise it is counted under "could not be attributed".
 
+That count is information only: it does not make the verdict `unknown` and
+never fails a run. Found while building (2026-12-05): macOS hides the
+environment of every system program, so on a working machine strangers
+start during nearly every run, and counting them as unknown would fail
+runs because of things that are not theirs. For the same reason, on macOS
+what an agent starts through the system shell (`/bin/zsh`, `/bin/sleep`)
+is found by place and reported, not ended; programs outside the system
+folders (node, python, anything installed by the user) carry the marker
+and are ended. Linux has neither limit.
+
+`unknown` is for real failures to look: the first one is a project whose
+worktree list could not be read.
+
 ## Modes
 
 One setting, `mode`:
