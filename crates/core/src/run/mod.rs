@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod boundary;
 pub mod config;
+pub mod exec;
 
 /// What the run does about what the agent left behind.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
