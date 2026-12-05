@@ -72,8 +72,12 @@ fn item_line(i: &Item) -> String {
                 let ports: Vec<String> = i.ports.iter().map(|p| format!(":{p}")).collect();
                 detail.push_str(&format!("   listening on {}", ports.join(", ")));
             }
-            let action = if removed { "ended" } else { "left running" };
-            ("process", detail, action.to_string())
+            let action = match (&i.reason, removed) {
+                (_, true) => "ended".to_string(),
+                (Some(reason), false) => format!("left running: {reason}"),
+                (None, false) => "left running".to_string(),
+            };
+            ("process", detail, action)
         }
         Kind::Temp => {
             let detail = format!(
@@ -454,5 +458,18 @@ mod tests {
         let line = tree(Outcome::Left, None, Some("permission denied"));
         assert!(line.ends_with("left (permission denied)"), "{line}");
         assert!(tree(Outcome::Removed, None, None).ends_with("quarantined"));
+    }
+
+    #[test]
+    fn a_process_left_with_a_reason_says_it() {
+        let mut i = item(Kind::Process, Outcome::Left);
+        i.pid = Some(4242);
+        i.command = Some("sleep 300".into());
+        i.reason = Some("may belong to a process that ran before the run started".into());
+        let line = item_line(&i);
+        assert!(
+            line.ends_with("left running: may belong to a process that ran before the run started"),
+            "{line}"
+        );
     }
 }

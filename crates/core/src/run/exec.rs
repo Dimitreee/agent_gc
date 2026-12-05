@@ -343,8 +343,10 @@ fn end_all(targets: &[(u32, u64)]) -> Vec<((u32, u64), String)> {
 /// Finds the run's processes and, when `act`, ends them: SIGTERM, then
 /// SIGKILL after five seconds. Finding and ending is repeated, at most
 /// five rounds, so that what a process starts while it ends is ended too.
-/// Processes attributed only by place are reported as left and never
-/// signalled; only those still there at the end are reported. With
+/// Processes attributed only by place, and new direct children of the
+/// wrapper that may be orphans of a process from before the run, are
+/// reported as left and never signalled; only those still there at the
+/// end are reported. With
 /// `reap`, ended children are reaped before each look (the wrapper adopts
 /// the run's orphans under the descendants boundary or as pid 1). Returns
 /// the items, how many processes could not be attributed, and the last
@@ -367,8 +369,14 @@ pub fn end_processes(
     let first = classify(before, &rows, rule);
     let unattributed = first.unattributed;
     let place_item = |p: &Proc| process_item(p, Outcome::Left, "place", vec![]);
+    let ambiguous_item = |p: &Proc| {
+        let mut item = process_item(p, Outcome::Left, "descent", vec![]);
+        item.reason = Some("may belong to a process that ran before the run started".to_string());
+        item
+    };
     if !act {
-        let by_place: Vec<Item> = first.by_place.iter().map(place_item).collect();
+        let mut by_place: Vec<Item> = first.by_place.iter().map(place_item).collect();
+        by_place.extend(first.ambiguous.iter().map(ambiguous_item));
         let mut items: Vec<Item> = first
             .ours
             .iter()
@@ -445,6 +453,15 @@ pub fn end_processes(
             .iter()
             .filter(|p| present.contains(&(p.pid, p.start_time)))
             .map(place_item),
+    );
+    // Neither is one that may be an orphan of a process from before the
+    // run: never signalled, reported only while it is still there.
+    items.extend(
+        first
+            .ambiguous
+            .iter()
+            .filter(|p| present.contains(&(p.pid, p.start_time)))
+            .map(ambiguous_item),
     );
     (items, unattributed, rows)
 }
@@ -690,6 +707,84 @@ mod tests {
         let (items, _, _) = end_processes(&table, &HashSet::new(), &r, false, false);
         assert_eq!(items.len(), 2, "{items:?}");
         assert!(items.iter().all(|i| i.outcome == Outcome::Left));
+    }
+
+    /// A wrapper (3_999_900) whose process had a child before the run
+    /// (3_999_901), and a new unmarked direct child (3_999_903) that may be
+    /// an orphan of it; with `vanish`, the latter is gone from the second
+    /// snapshot on, together with a marked child of the wrapper (3_999_904)
+    /// that makes the run look again. None of these pids is a real process
+    /// of this test, so none is ever signalled.
+    struct PriorChild {
+        snapshots: std::sync::atomic::AtomicUsize,
+        vanish: bool,
+    }
+    impl RunTable for PriorChild {
+        fn snapshot(&self) -> Vec<Seen> {
+            let n = self.snapshots.fetch_add(1, Ordering::SeqCst);
+            let row = |pid: u32, start: u64, marker: EnvRead| Seen {
+                proc: Proc {
+                    pid,
+                    ppid: 3_999_900,
+                    name: "x".into(),
+                    cmdline: format!("service {pid}"),
+                    start_time: start,
+                    cwd: None,
+                    rss: 0,
+                    stopped: false,
+                },
+                uid: Some(0),
+                marker,
+            };
+            let mut rows = vec![row(3_999_901, 10, EnvRead::Absent)];
+            if !(self.vanish && n > 0) {
+                rows.push(row(3_999_903, 20, EnvRead::Absent));
+            }
+            if self.vanish && n == 0 {
+                rows.push(row(3_999_904, 20, EnvRead::Value("prior-run".into())));
+            }
+            rows
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_orphan_is_left_and_never_signalled() {
+        let mut before = HashSet::new();
+        before.insert((3_999_901, 10));
+        for act in [true, false] {
+            let table = PriorChild {
+                snapshots: std::sync::atomic::AtomicUsize::new(0),
+                vanish: false,
+            };
+            let mut r = rule("prior-run");
+            r.boundary = Boundary::Descendants;
+            r.wrapper = 3_999_900;
+            r.prior_children = true;
+            let (items, _, _) = end_processes(&table, &before, &r, act, false);
+            assert_eq!(items.len(), 1, "act {act}: {items:?}");
+            let item = &items[0];
+            assert_eq!(item.kind, Kind::Process);
+            assert_eq!(item.pid, Some(3_999_903));
+            assert_eq!(item.outcome, Outcome::Left);
+            assert_eq!(item.error, None);
+            assert_eq!(item.attributed_by.as_deref(), Some("descent"));
+            assert_eq!(
+                item.reason.as_deref(),
+                Some("may belong to a process that ran before the run started")
+            );
+        }
+        // One that went away by the last look is not reported.
+        let table = PriorChild {
+            snapshots: std::sync::atomic::AtomicUsize::new(0),
+            vanish: true,
+        };
+        let mut r = rule("prior-run");
+        r.boundary = Boundary::Descendants;
+        r.wrapper = 3_999_900;
+        r.prior_children = true;
+        let (items, _, _) = end_processes(&table, &before, &r, true, false);
+        let pids: Vec<Option<u32>> = items.iter().map(|i| i.pid).collect();
+        assert_eq!(pids, vec![Some(3_999_904)], "{items:?}");
     }
 
     #[test]

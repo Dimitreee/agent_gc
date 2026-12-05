@@ -2040,3 +2040,62 @@ fn run_report_mode_under_descent_leaves_the_leftover_running() {
     assert_eq!(items[0]["pid"], leftover.pid(), "{v}");
     assert!(alive(leftover.pid()), "report mode ended the leftover");
 }
+
+/// A service the shell started before it became the wrapper starts, during
+/// the run, a process that detaches: that orphan is re-parented to the
+/// wrapper, but it was never the run's. It is reported as left, with the
+/// reason, and nothing is ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn run_leaves_an_orphan_of_a_child_its_process_had_before_the_run() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let service = KillOnDrop(dir.path().join("service-pid"));
+    let orphan = KillOnDrop(dir.path().join("orphan-pid"));
+    let report = dir.path().join("r.json");
+    // The service waits until the wrapper runs, then starts a `sleep` in a
+    // subshell that exits at once (the `sleep` is orphaned) and keeps
+    // running itself.
+    let service_script = format!(
+        "sleep 0.5; (sleep 300 >/dev/null 2>&1 </dev/null & echo $! > {}); exec sleep 300",
+        quoted(&orphan.0)
+    );
+    let script = format!(
+        "sh -c {} >/dev/null 2>&1 </dev/null & echo $! > {}; \
+         exec \"$AGENT_GC\" run --report {} -- sh -c 'sleep 2'",
+        quoted(std::path::Path::new(&service_script)),
+        quoted(&service.0),
+        quoted(&report)
+    );
+    let out = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .env("AGENT_GC", assert_cmd::cargo::cargo_bin("agent-gc"))
+        .env("HOME", dir.path().join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", dir.path().join("data"))
+        .env("AGENT_GC_RUN_DIR", dir.path().join("runs"))
+        .env_remove("CI")
+        .env_remove("AGENT_GC_RUN")
+        .current_dir(&work)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(v["boundary"], "descendants", "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["kind"], "process", "{v}");
+    assert_eq!(items[0]["outcome"], "left", "{v}");
+    assert_eq!(items[0]["attributed_by"], "descent", "{v}");
+    assert_eq!(
+        items[0]["reason"], "may belong to a process that ran before the run started",
+        "{v}"
+    );
+    assert_eq!(items[0]["pid"], orphan.pid(), "{v}");
+    assert!(items[0].get("error").is_none(), "{v}");
+    assert_eq!(v["verdict"], "left", "{v}");
+    assert!(alive(orphan.pid()), "the orphan was ended: {err}");
+    assert!(alive(service.pid()), "the service was ended: {err}");
+}

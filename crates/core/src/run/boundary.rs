@@ -1,6 +1,8 @@
 //! Which live processes belong to a run: every descendant of the wrapper
-//! (where the wrapper is a child subreaper), or every process carrying the
-//! run's marker in its environment.
+//! (where the wrapper is a child subreaper) except what its process had
+//! before the run and, when it had such children, new direct children
+//! without the run's marker (reported, never ended); or every process
+//! carrying the run's marker in its environment.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -119,6 +121,11 @@ pub struct Rule<'a> {
     pub uid: u32,
     /// The project root and the run directory.
     pub places: &'a [PathBuf],
+    /// Whether the wrapper's process already had children before the run
+    /// (`service & exec agent-gc run …`). Then an orphan of such a child
+    /// is re-parented to the wrapper too, and a new direct child of the
+    /// wrapper without the run's marker cannot be told from it.
+    pub prior_children: bool,
 }
 
 #[derive(Debug, Default)]
@@ -128,6 +135,11 @@ pub struct Found {
     pub by_place: Vec<Proc>,
     /// Unreadable newcomers that could be neither ruled in nor out.
     pub unattributed: usize,
+    /// New direct children of the wrapper without the run's marker, while
+    /// the wrapper's process had children before the run: they may be
+    /// orphans of those. Never ended; what hangs below them is not looked
+    /// at.
+    pub ambiguous: Vec<Proc>,
 }
 
 /// A marker belongs to the run when it is the run's id or a nested run's
@@ -168,8 +180,19 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
                     }
                     // A child the wrapper's process already had before the
                     // run (`service & exec agent-gc run …`) is not the run's,
-                    // and neither is what hangs below it.
+                    // and what hangs below it is not looked at.
                     if before.contains(&(s.proc.pid, s.proc.start_time)) {
+                        continue;
+                    }
+                    // When it had such children, a new direct child without
+                    // the run's marker may be one of their orphans,
+                    // re-parented to the wrapper: never taken, and not
+                    // descended through.
+                    let marked = matches!(&s.marker, EnvRead::Value(v) if owns(v, rule.run_id));
+                    if rule.prior_children && parent == rule.wrapper && !marked {
+                        if !excluded(s.proc.pid) {
+                            found.ambiguous.push(s.proc.clone());
+                        }
                         continue;
                     }
                     if !excluded(s.proc.pid) {
@@ -209,6 +232,7 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
     }
     found.ours.sort_by_key(|p| p.pid);
     found.by_place.sort_by_key(|p| p.pid);
+    found.ambiguous.sort_by_key(|p| p.pid);
     found
 }
 
@@ -242,6 +266,7 @@ mod tests {
             started: 1000,
             uid: 501,
             places,
+            prior_children: false,
         }
     }
 
@@ -339,6 +364,56 @@ mod tests {
         ];
         let found = classify(&HashSet::new(), &after, &rule(Boundary::Descendants, &[]));
         assert_eq!(pids(&found.ours), vec![101, 102, 103]);
+    }
+
+    #[test]
+    fn without_prior_children_an_unmarked_direct_child_is_ours() {
+        let after = vec![
+            seen(101, 100, 1001, EnvRead::Absent, "/"),
+            seen(102, 101, 1002, EnvRead::Unreadable, "/"),
+        ];
+        let found = classify(&HashSet::new(), &after, &rule(Boundary::Descendants, &[]));
+        assert_eq!(pids(&found.ours), vec![101, 102]);
+        assert!(found.ambiguous.is_empty());
+    }
+
+    /// The wrapper's process had a child (101) before the run. A new direct
+    /// child without the run's marker (103) may be an orphan of it: it is
+    /// ambiguous, and its own descendants are not reported at all.
+    #[test]
+    fn with_prior_children_an_unmarked_new_direct_child_is_ambiguous() {
+        let after = vec![
+            seen(101, 100, 900, EnvRead::Absent, "/"),
+            seen(103, 100, 1001, EnvRead::Absent, "/"),
+            seen(104, 103, 1002, EnvRead::Absent, "/"),
+            seen(105, 100, 1001, EnvRead::Unreadable, "/"),
+            seen(106, 100, 1001, EnvRead::Value("zz99".into()), "/"),
+        ];
+        let mut known = HashSet::new();
+        known.insert((101, 900));
+        let mut r = rule(Boundary::Descendants, &[]);
+        r.prior_children = true;
+        let found = classify(&known, &after, &r);
+        assert!(found.ours.is_empty(), "{:?}", found.ours);
+        assert_eq!(pids(&found.ambiguous), vec![103, 105, 106]);
+    }
+
+    #[test]
+    fn with_prior_children_a_marked_direct_child_and_what_hangs_below_are_ours() {
+        let after = vec![
+            seen(101, 100, 900, EnvRead::Absent, "/"),
+            seen(103, 100, 1001, EnvRead::Value("ab12".into()), "/"),
+            seen(104, 103, 1002, EnvRead::Absent, "/"),
+            seen(107, 104, 1003, EnvRead::Unreadable, "/"),
+            seen(108, 100, 1001, EnvRead::Value("ab12/cd34".into()), "/"),
+        ];
+        let mut known = HashSet::new();
+        known.insert((101, 900));
+        let mut r = rule(Boundary::Descendants, &[]);
+        r.prior_children = true;
+        let found = classify(&known, &after, &r);
+        assert_eq!(pids(&found.ours), vec![103, 104, 107, 108]);
+        assert!(found.ambiguous.is_empty());
     }
 
     #[cfg(target_os = "linux")]

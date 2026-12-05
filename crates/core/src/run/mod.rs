@@ -279,12 +279,15 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
     let started = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let processes: HashSet<(u32, u64)> = host
-        .table
-        .snapshot()
+    let rows_before = host.table.snapshot();
+    let processes: HashSet<(u32, u64)> = rows_before
         .iter()
         .map(|s| (s.proc.pid, s.proc.start_time))
         .collect();
+    // Children the wrapper's process already had (`service & exec agent-gc
+    // run …`): their orphans would be re-parented to the wrapper too.
+    let prior_children = rows_before.iter().any(|s| s.proc.ppid == wrapper);
+    drop(rows_before);
     let clock = Instant::now();
     let ended = exec::start_and_wait(&exec::Start {
         command,
@@ -302,6 +305,7 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         // SAFETY: geteuid has no preconditions.
         uid: unsafe { libc::geteuid() },
         places: &places,
+        prior_children,
     };
     let (mut items, unattributed, last) =
         exec::end_processes(host.table, &processes, &rule, act, reap);
