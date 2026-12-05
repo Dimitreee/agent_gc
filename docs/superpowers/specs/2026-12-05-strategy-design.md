@@ -1,6 +1,6 @@
 # Strategy: the guarantee that an agent left the place clean
 
-Date: 2026-12-05. Status: awaiting approval.
+Date: 2026-12-05. Status: approved by the owner on 2026-12-05.
 
 ## Intent
 
