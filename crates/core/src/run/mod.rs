@@ -122,10 +122,10 @@ pub struct Report {
 }
 
 /// Left beats unknown beats cleaned beats clean. Kept items never count.
-pub fn verdict(items: &[Item], unattributed: usize, unknown: &[String]) -> Verdict {
+pub fn verdict(items: &[Item], unknown: &[String]) -> Verdict {
     if items.iter().any(|i| i.outcome == Outcome::Left) {
         Verdict::Left
-    } else if unattributed > 0 || !unknown.is_empty() {
+    } else if !unknown.is_empty() {
         Verdict::Unknown
     } else if items.iter().any(|i| i.outcome == Outcome::Removed) {
         Verdict::Cleaned
@@ -315,16 +315,18 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
     // for unknown: on macOS strangers start during nearly every run.
     let mut unknown = vec![];
     let (mut checked, mut not_checked) = files::checked(&before);
+    // Unreadable before the command or after it: either way the new
+    // worktrees cannot be told from the old ones.
     if before
         .project
         .as_deref()
-        .is_some_and(|project| !files::worktrees_readable(project))
+        .is_some_and(|project| before.worktrees.is_none() || !files::worktrees_readable(project))
     {
         unknown.push("the worktree list of the project could not be read".to_string());
         checked.retain(|c| c != "worktrees");
         not_checked.insert(0, "worktrees".to_string());
     }
-    let verdict = verdict(&items, 0, &unknown);
+    let verdict = verdict(&items, &unknown);
     let status = exit_status(&ended, opts.mode, opts.on_unknown, &items, verdict);
     let report = Report {
         schema: 1,
@@ -376,25 +378,19 @@ mod tests {
         let removed = item(Outcome::Removed, None);
         let left = item(Outcome::Left, None);
         let kept = item(Outcome::Kept, None);
-        assert_eq!(verdict(&[], 0, &[]), Verdict::Clean);
+        let reason = ["no access".to_string()];
+        assert_eq!(verdict(&[], &[]), Verdict::Clean);
         assert_eq!(
-            verdict(std::slice::from_ref(&removed), 0, &[]),
+            verdict(std::slice::from_ref(&removed), &[]),
             Verdict::Cleaned
         );
         assert_eq!(
-            verdict(std::slice::from_ref(&removed), 1, &[]),
+            verdict(std::slice::from_ref(&removed), &reason),
             Verdict::Unknown
         );
-        assert_eq!(
-            verdict(
-                std::slice::from_ref(&removed),
-                0,
-                &["no access".to_string()]
-            ),
-            Verdict::Unknown
-        );
-        assert_eq!(verdict(&[removed, left], 1, &[]), Verdict::Left);
-        assert_eq!(verdict(&[kept], 0, &[]), Verdict::Clean);
+        assert_eq!(verdict(&[], &reason), Verdict::Unknown);
+        assert_eq!(verdict(&[removed, left], &reason), Verdict::Left);
+        assert_eq!(verdict(&[kept], &[]), Verdict::Clean);
     }
 
     #[test]

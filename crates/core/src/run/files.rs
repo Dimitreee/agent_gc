@@ -155,7 +155,10 @@ pub fn sweep_stale(base: &Path, alive: &dyn Fn(u32, u64) -> bool, now: SystemTim
 /// What existed before the run.
 pub struct Before {
     pub project: Option<PathBuf>,
-    pub worktrees: BTreeSet<PathBuf>,
+    /// The project's worktrees, main included. `None` when there is no
+    /// project or its worktree list could not be read: then no worktree is
+    /// ever taken as new.
+    pub worktrees: Option<BTreeSet<PathBuf>>,
     pub caches: BTreeSet<PathBuf>,
 }
 
@@ -167,11 +170,14 @@ pub fn before(cwd: &Path, home: &Path) -> Before {
     let Some(project) = repo_root(cwd).map(|p| canonical(&p)) else {
         return Before {
             project: None,
-            worktrees: BTreeSet::new(),
+            worktrees: None,
             caches: BTreeSet::new(),
         };
     };
-    let worktrees = list(&project).iter().map(|w| canonical(&w.path)).collect();
+    // A list that was read holds the main worktree at least; an empty one
+    // means git failed.
+    let rows = list(&project);
+    let worktrees = (!rows.is_empty()).then(|| rows.iter().map(|w| canonical(&w.path)).collect());
     let caches = find_caches(&project, home)
         .iter()
         .map(|p| canonical(p))
@@ -221,9 +227,10 @@ pub fn temp_item(dir: &RunDir, act: bool) -> Option<Item> {
 /// New linked worktrees. One that holds work is left alone; a clean one is
 /// moved into the graveyard (with `act`), the same way the cleaner does it.
 pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool) -> Vec<Item> {
-    let Some(project) = &b.project else {
+    let (Some(project), Some(before)) = (&b.project, &b.worktrees) else {
         return vec![];
     };
+    // Unreadable now: `list` is empty, and nothing is taken as new.
     let all = list(project);
     let repos: Vec<PathBuf> = all
         .iter()
@@ -234,7 +241,7 @@ pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool
     let mut items = vec![];
     for w in all.iter().filter(|w| !w.main && !w.prunable) {
         let path = canonical(&w.path);
-        if b.worktrees.contains(&path) || !path.exists() {
+        if before.contains(&path) || !path.exists() {
             continue;
         }
         let bytes = disk_usage(&path);
@@ -273,17 +280,24 @@ pub fn new_caches(b: &Before, home: &Path) -> Vec<Item> {
     let Some(project) = &b.project else {
         return vec![];
     };
-    let new_trees: Vec<PathBuf> = list(project)
-        .iter()
-        .map(|w| canonical(&w.path))
-        .filter(|p| !b.worktrees.contains(p))
-        .collect();
+    // With an unread list before, no worktree is new.
+    let new_trees: Vec<PathBuf> = match &b.worktrees {
+        Some(before) => list(project)
+            .iter()
+            .map(|w| canonical(&w.path))
+            .filter(|p| !before.contains(p))
+            .collect(),
+        None => vec![],
+    };
     find_caches(project, home)
         .iter()
         .map(|p| canonical(p))
         .filter(|p| !b.caches.contains(p))
         .filter(|p| !new_trees.iter().any(|t| p.starts_with(t)))
-        .filter(|p| !(in_linked_worktree(p) && !b.worktrees.iter().any(|w| p.starts_with(w))))
+        .filter(|p| match &b.worktrees {
+            Some(before) => !(in_linked_worktree(p) && !before.iter().any(|w| p.starts_with(w))),
+            None => true,
+        })
         .map(|path| Item {
             kind: Kind::Cache,
             outcome: Outcome::Kept,
@@ -601,5 +615,55 @@ mod tests {
         assert!(!worktrees_readable(&broken));
         let (_keep, good) = repo();
         assert!(worktrees_readable(&good));
+    }
+
+    #[test]
+    fn an_unread_list_before_makes_no_worktree_new() {
+        let (_t, repo) = repo();
+        let old = add_worktree(&repo, "old");
+        let b = Before {
+            project: Some(repo.clone()),
+            worktrees: None,
+            caches: BTreeSet::new(),
+        };
+        let (_g, graveyard) = graveyard();
+        assert!(new_worktrees(&b, &graveyard, TTL_FILES, true).is_empty());
+        assert!(old.exists());
+        assert!(graveyard.list().is_empty());
+    }
+
+    #[test]
+    fn before_tells_an_unread_list_from_a_read_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = canonical(tmp.path()).join("broken");
+        fs::create_dir(&broken).unwrap();
+        fs::write(broken.join(".git"), "gitdir: /no/such/directory\n").unwrap();
+        let b = before(&broken, tmp.path());
+        assert_eq!(b.project, Some(broken));
+        assert_eq!(b.worktrees, None);
+        let (_keep, good) = repo();
+        let b = before(&good, tmp.path());
+        assert!(b.worktrees.expect("the list was read").contains(&good));
+    }
+
+    #[test]
+    fn with_an_unread_list_caches_are_still_only_listed() {
+        let (_t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        let b = Before {
+            project: Some(repo.clone()),
+            worktrees: None,
+            caches: BTreeSet::new(),
+        };
+        fs::create_dir(repo.join("target")).unwrap();
+        fs::write(
+            repo.join("target").join("CACHEDIR.TAG"),
+            format!("{CACHE_SIGNATURE}\n"),
+        )
+        .unwrap();
+        let items = new_caches(&b, &home);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].outcome, Outcome::Kept);
+        assert!(repo.join("target").exists());
     }
 }

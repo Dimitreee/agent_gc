@@ -235,7 +235,7 @@ mod tests {
     /// makes it.
     fn render(r: &Report, kept: Option<&std::path::Path>) -> String {
         let mut r = r.clone();
-        r.verdict = verdict(&r.items, 0, &r.unknown);
+        r.verdict = verdict(&r.items, &r.unknown);
         text(&r, kept)
     }
 
