@@ -289,14 +289,11 @@ pub struct WorktreeContext<'a> {
     pub base: &'a Path,
     /// Whether a process with this pid and start time is alive.
     pub alive: &'a dyn Fn(u32, u64) -> bool,
-    /// The ids of the runs this one runs inside (the parts of its marker
-    /// before the last `/`): their run directories are not "another run".
-    pub ancestors: &'a [String],
 }
 
 /// Whether another run is in progress in the same base: a run directory
-/// whose owner is a live process other than this wrapper, and that is not
-/// the directory of a run this one runs inside.
+/// whose owner is a live process other than this wrapper. The run this one
+/// runs inside counts too: it may make a worktree itself meanwhile.
 fn another_run_in_progress(c: &WorktreeContext) -> bool {
     let Ok(entries) = fs::read_dir(c.base) else {
         return false;
@@ -304,7 +301,6 @@ fn another_run_in_progress(c: &WorktreeContext) -> bool {
     entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_string();
         is_run_id(&name)
-            && !c.ancestors.contains(&name)
             && read_owner(&entry.path())
                 .is_some_and(|(pid, start)| pid != c.wrapper && (c.alive)(pid, start))
     })
@@ -325,9 +321,9 @@ fn a_stranger_works_in(c: &WorktreeContext, path: &Path) -> bool {
 
 /// New linked worktrees, and what happens to each, in this order: locked,
 /// holding work, a process of someone else working in it: left; another
-/// run in progress in the same base (not one this run runs inside): left,
-/// since it may be that run's; report mode: left; otherwise moved into the graveyard, the same way the
-/// cleaner does it. One on another file system than the graveyard is left
+/// run in progress in the same base, an outer run included: left, since it
+/// may be that run's; report mode: left; otherwise moved into the
+/// graveyard, the same way the cleaner does it. One on another file system than the graveyard is left
 /// without an error.
 pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
     let (Some(project), Some(before)) = (&b.project, &b.worktrees) else {
@@ -685,7 +681,6 @@ mod tests {
             wrapper: 1,
             base: Path::new("/no/such/base"),
             alive: &|_, _| false,
-            ancestors: &[],
         }
     }
 
@@ -828,8 +823,10 @@ mod tests {
         (me, start)
     }
 
+    /// An outer run may make a worktree itself while this nested run is in
+    /// progress: its run directory counts as another run like any other.
     #[test]
-    fn the_run_directory_of_an_outer_run_is_not_another_run() {
+    fn the_run_directory_of_an_outer_run_counts_as_another_run() {
         let (_t, b, wt) = with_a_new_worktree();
         let (_g, graveyard) = graveyard();
         let base = tempfile::tempdir().unwrap();
@@ -837,16 +834,21 @@ mod tests {
         make(base.path(), "0123abcd", me, start).unwrap();
         let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
         use crate::procs::ProcessTable;
-        let ancestors = ["0123abcd".to_string()];
         let c = WorktreeContext {
             base: base.path(),
             alive: &alive,
-            ancestors: &ancestors,
+            run_id: "0123abcd/ab12cd34",
             ..context(&graveyard, true)
         };
         let item = only(new_worktrees(&b, &c));
-        assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
-        assert!(!wt.exists());
+        assert_eq!(item.outcome, Outcome::Left, "{item:?}");
+        assert_eq!(item.error, None, "{item:?}");
+        assert_eq!(
+            item.reason.as_deref(),
+            Some("another run is in progress; it may be that run's")
+        );
+        assert!(wt.exists());
+        assert!(graveyard.list().is_empty());
     }
 
     /// An `owner` that is far too long, or a directory, is no readable

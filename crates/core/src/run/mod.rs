@@ -320,12 +320,6 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
     };
     items.extend(temp);
     let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
-    // A nested run's marker is `<outer>/<inner>`, possibly deeper: the ids
-    // before the last `/` are the runs this one runs inside.
-    let ancestors: Vec<String> = marker
-        .rsplit_once('/')
-        .map(|(outer, _)| outer.split('/').map(str::to_string).collect())
-        .unwrap_or_default();
     items.extend(files::new_worktrees(
         &before,
         &files::WorktreeContext {
@@ -337,7 +331,6 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
             wrapper,
             base: host.base,
             alive: &alive,
-            ancestors: &ancestors,
         },
     ));
     items.extend(files::new_caches(&before, host.home));
