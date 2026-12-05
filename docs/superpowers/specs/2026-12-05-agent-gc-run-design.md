@@ -70,8 +70,11 @@ What counts as "left":
    - Record the before state: the process table (pid and start time), the
      project's worktree list, the tagged build caches under the project.
    - The project is the git repository that contains the current
-     directory; without one, the current directory, and the worktree and
-     cache checks are skipped and listed as not checked.
+     directory. Without one there is no project: the worktree and cache
+     checks are skipped and listed as not checked, and only the run
+     directory is a place for attributing a process by where it works
+     (the current directory could be the home folder, where strangers
+     work too).
 2. **Start the command** as a child, with standard input, output and error
    passed through untouched, and with these added to its environment:
    - `AGENT_GC_RUN=<id>`: the marker every descendant inherits.
