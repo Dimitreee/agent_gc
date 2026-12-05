@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{Boundary, Item, Kind, Mode, Outcome, Report};
+use super::{Boundary, Item, Kind, Outcome, Report, Verdict};
 
 /// Width of the column that says what an item is.
 const DETAIL: usize = 44;
@@ -113,6 +113,30 @@ fn item_line(i: &Item) -> String {
     line
 }
 
+/// The first line, from the verdict and what happened to what was found.
+fn head(r: &Report, counted: &[&Item]) -> String {
+    let id = &r.run;
+    if r.verdict == Verdict::Clean {
+        return format!("agent-gc run {id}: clean");
+    }
+    if counted.is_empty() {
+        return format!("agent-gc run {id}: nothing found, but not everything could be checked");
+    }
+    let left = counted.iter().any(|i| i.outcome == Outcome::Left);
+    let what = if counted.iter().any(|i| i.error.is_some()) {
+        "some could not be removed".to_string()
+    } else if left && counted.iter().any(|i| i.outcome == Outcome::Removed) {
+        "some left in place".to_string()
+    } else if left {
+        "left in place".to_string()
+    } else if r.verdict == Verdict::Unknown {
+        "removed; not everything could be checked".to_string()
+    } else {
+        "removed".to_string()
+    };
+    format!("agent-gc run {id}: left {} — {what}", summary(counted))
+}
+
 /// The report as lines of text. `run_dir_kept` is the run directory when it
 /// was kept (report mode); it is named unless an item line already does.
 pub fn text(r: &Report, run_dir_kept: Option<&Path>) -> String {
@@ -121,23 +145,7 @@ pub fn text(r: &Report, run_dir_kept: Option<&Path>) -> String {
         .iter()
         .filter(|i| i.outcome != Outcome::Kept)
         .collect();
-    let mut lines = vec![];
-    if counted.is_empty() {
-        lines.push(format!("agent-gc run {}: clean", r.run));
-    } else {
-        let what = if r.items.iter().any(|i| i.error.is_some()) {
-            "some could not be removed"
-        } else if r.mode == Mode::Report || !counted.iter().any(|i| i.outcome == Outcome::Removed) {
-            "left in place"
-        } else {
-            "removed"
-        };
-        lines.push(format!(
-            "agent-gc run {}: left {} — {what}",
-            r.run,
-            summary(&counted)
-        ));
-    }
+    let mut lines = vec![head(r, &counted)];
     lines.extend(r.items.iter().map(item_line));
     let by = match r.boundary {
         Boundary::Descendants => "processes (by descent)",
@@ -177,7 +185,7 @@ pub fn text(r: &Report, run_dir_kept: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::{Boundary, Item, Kind, Mode, Outcome, Report, Verdict};
+    use crate::run::{verdict, Boundary, Item, Kind, Mode, Outcome, Report, Verdict};
     use std::path::PathBuf;
 
     fn item(kind: Kind, outcome: Outcome) -> Item {
@@ -223,6 +231,14 @@ mod tests {
         }
     }
 
+    /// The text of a report whose verdict follows from its items, as `run`
+    /// makes it.
+    fn render(r: &Report, kept: Option<&std::path::Path>) -> String {
+        let mut r = r.clone();
+        r.verdict = verdict(&r.items, r.unattributed_processes, &r.unknown);
+        text(&r, kept)
+    }
+
     fn leftovers() -> Vec<Item> {
         let mut process = item(Kind::Process, Outcome::Removed);
         process.pid = Some(48211);
@@ -238,7 +254,7 @@ mod tests {
 
     #[test]
     fn clean_text_is_one_line_plus_checked() {
-        let text = text(&report(vec![], Boundary::Descendants), None);
+        let text = render(&report(vec![], Boundary::Descendants), None);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "agent-gc run 7f3a01bc: clean");
         assert!(lines.iter().any(|l| l.starts_with("checked: ")), "{text}");
@@ -252,7 +268,7 @@ mod tests {
 
     #[test]
     fn text_lists_each_item_with_what_was_done() {
-        let text = text(&report(leftovers(), Boundary::Marker), None);
+        let text = render(&report(leftovers(), Boundary::Marker), None);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
@@ -267,12 +283,12 @@ mod tests {
 
     #[test]
     fn text_names_the_marker_limit() {
-        let marker = text(&report(vec![], Boundary::Marker), None);
+        let marker = render(&report(vec![], Boundary::Marker), None);
         assert!(
             marker.contains("a process that clears its environment is not seen"),
             "{marker}"
         );
-        let descendants = text(&report(vec![], Boundary::Descendants), None);
+        let descendants = render(&report(vec![], Boundary::Descendants), None);
         assert!(!descendants.contains("clears its environment"));
     }
 
@@ -284,7 +300,7 @@ mod tests {
         watcher.command = Some("node watch.js".into());
         r.items.insert(1, watcher);
         r.unattributed_processes = 2;
-        let text = text(&r, None);
+        let text = render(&r, None);
         for line in text.lines() {
             assert!(line.chars().count() <= 80, "too wide: {line:?}");
         }
@@ -305,7 +321,7 @@ mod tests {
         r.unattributed_processes = 1;
         r.unknown = vec!["1 new processes could not be attributed".into()];
         let kept = PathBuf::from("/tmp/agent-gc-501/7f3a01bc");
-        let text = text(&r, Some(&kept));
+        let text = render(&r, Some(&kept));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
@@ -331,7 +347,7 @@ mod tests {
         let mut items = leftovers();
         items[0].outcome = Outcome::Left;
         items[0].error = Some("operation not permitted".into());
-        let text = text(&report(items, Boundary::Descendants), None);
+        let text = render(&report(items, Boundary::Descendants), None);
         assert!(
             text.lines()
                 .next()
@@ -349,5 +365,64 @@ mod tests {
         assert_eq!(size(2048), "2 kB");
         assert_eq!(size(431_000_000), "411 MB");
         assert_eq!(size(3 * 1024 * 1024 * 1024), "3 GB");
+    }
+
+    fn first_line(r: &Report) -> String {
+        render(r, None).lines().next().unwrap().to_string()
+    }
+
+    #[test]
+    fn nothing_counted_but_unknown_is_not_clean() {
+        let mut cache = item(Kind::Cache, Outcome::Kept);
+        cache.path = Some(PathBuf::from("/work/target"));
+        for items in [vec![], vec![cache]] {
+            let mut r = report(items.clone(), Boundary::Marker);
+            r.unknown = vec!["no access to /proc".into()];
+            assert_eq!(
+                first_line(&r),
+                "agent-gc run 7f3a01bc: nothing found, but not everything could be checked"
+            );
+            let mut r = report(items, Boundary::Marker);
+            r.unattributed_processes = 1;
+            assert_eq!(
+                first_line(&r),
+                "agent-gc run 7f3a01bc: nothing found, but not everything could be checked"
+            );
+        }
+    }
+
+    #[test]
+    fn all_removed_but_unknown_says_so() {
+        let mut r = report(leftovers(), Boundary::Marker);
+        r.unattributed_processes = 1;
+        assert_eq!(
+            first_line(&r),
+            "agent-gc run 7f3a01bc: left 1 process, 1 directory — removed; \
+             not everything could be checked"
+        );
+    }
+
+    #[test]
+    fn some_removed_some_left_is_not_removed() {
+        let mut items = leftovers();
+        items[1].outcome = Outcome::Left;
+        let r = report(items, Boundary::Marker);
+        assert_eq!(
+            first_line(&r),
+            "agent-gc run 7f3a01bc: left 1 process, 1 directory — some left in place"
+        );
+    }
+
+    #[test]
+    fn all_left_without_error_is_left_in_place() {
+        let mut items = leftovers();
+        for i in &mut items {
+            i.outcome = Outcome::Left;
+        }
+        let r = report(items, Boundary::Marker);
+        assert_eq!(
+            first_line(&r),
+            "agent-gc run 7f3a01bc: left 1 process, 1 directory — left in place"
+        );
     }
 }

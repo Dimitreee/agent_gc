@@ -204,7 +204,7 @@ pub struct Finished {
 }
 
 /// When this process started, in the unit of `Proc::start_time`.
-fn own_start_time() -> u64 {
+fn own_start_time() -> Option<u64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(std::process::id());
     let mut sys = System::new();
@@ -213,7 +213,7 @@ fn own_start_time() -> u64 {
         true,
         ProcessRefreshKind::nothing(),
     );
-    sys.process(pid).map_or(0, |p| p.start_time())
+    sys.process(pid).map(|p| p.start_time())
 }
 
 /// Runs the command and removes, according to the mode, what it left.
@@ -239,7 +239,12 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         SystemTime::now(),
     );
     let id = files::new_id();
-    let dir = files::make(host.base, &id, wrapper, own_start_time())?;
+    // Without it the owner record would never match a live wrapper, and
+    // another run could sweep this directory while it is in use.
+    let Some(wrapper_start) = own_start_time() else {
+        anyhow::bail!("cannot read when this process started");
+    };
+    let dir = files::make(host.base, &id, wrapper, wrapper_start)?;
     let marker = match host.outer_marker {
         Some(outer) => format!("{outer}/{id}"),
         None => id.clone(),
@@ -259,16 +264,17 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         .cloned()
         .chain([dir.root.clone()])
         .collect();
+    // Read before the snapshot, so that no process falls between the two.
+    let started_at = Utc::now();
+    let started = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
     let processes: HashSet<(u32, u64)> = host
         .table
         .snapshot()
         .iter()
         .map(|s| (s.proc.pid, s.proc.start_time))
         .collect();
-    let started_at = Utc::now();
-    let started = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
     let clock = Instant::now();
     let ended = exec::start_and_wait(&exec::Start {
         command,
@@ -288,8 +294,10 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         places: &places,
     };
     let (mut items, unattributed) = exec::end_processes(host.table, &processes, &rule, act);
-    // After the processes, so that nothing writes into it any more.
-    let temp = files::temp_item(&dir, act);
+    // After the processes, so that nothing writes into it any more; kept
+    // while a process of the run is still there.
+    let process_left = items.iter().any(|i| i.outcome == Outcome::Left);
+    let temp = files::temp_item(&dir, act && !process_left);
     let kept_run_dir = temp
         .as_ref()
         .filter(|i| i.outcome == Outcome::Left)
@@ -529,9 +537,19 @@ mod tests {
         }
 
         fn run_in(p: &Place, outer: &str, mode: Mode, script: &str) -> Finished {
+            run_with(p, &Readable, outer, &options(mode), script)
+        }
+
+        fn run_with(
+            p: &Place,
+            table: &dyn RunTable,
+            outer: &str,
+            opts: &Options,
+            script: &str,
+        ) -> Finished {
             let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
             let host = Host {
-                table: &Readable,
+                table,
                 graveyard: &p.graveyard,
                 cwd: &p.cwd,
                 home: &p.home,
@@ -540,7 +558,111 @@ mod tests {
                 boundary: Boundary::Marker,
             };
             let command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
-            run(&host, &options(mode), &command).unwrap()
+            run(&host, opts, &command).unwrap()
+        }
+
+        /// `Readable`, plus, from the second snapshot on (after the one
+        /// taken before the start), one new process of this user whose
+        /// environment cannot be read, working in `cwd`. It is never
+        /// signalled: such a process is not ended.
+        struct WithHidden {
+            cwd: std::path::PathBuf,
+            snapshots: std::sync::atomic::AtomicUsize,
+        }
+
+        impl RunTable for WithHidden {
+            fn snapshot(&self) -> Vec<Seen> {
+                let mut all = Readable.snapshot();
+                let n = self
+                    .snapshots
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n > 0 {
+                    all.push(Seen {
+                        proc: crate::procs::Proc {
+                            pid: 3_999_999,
+                            ppid: 1,
+                            name: "hidden".into(),
+                            cmdline: "hidden".into(),
+                            start_time: u64::MAX / 2,
+                            cwd: Some(self.cwd.clone()),
+                            rss: 0,
+                            stopped: false,
+                        },
+                        uid: Some(unsafe { libc::geteuid() }),
+                        marker: EnvRead::Unreadable,
+                    });
+                }
+                all
+            }
+        }
+
+        fn hidden_in(cwd: &Path) -> WithHidden {
+            WithHidden {
+                cwd: cwd.to_path_buf(),
+                snapshots: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        /// Makes the place's working directory a git repository: the
+        /// project, and so a place a process can be attributed by.
+        fn make_project(p: &Place) {
+            use crate::worktrees::git;
+            git(&p.cwd, &["init", "-q", "-b", "main"]).unwrap();
+            git(&p.cwd, &["config", "user.name", "Test"]).unwrap();
+            git(&p.cwd, &["config", "user.email", "test@example.com"]).unwrap();
+            std::fs::write(p.cwd.join("a.txt"), "a").unwrap();
+            git(&p.cwd, &["add", "."]).unwrap();
+            git(&p.cwd, &["commit", "-q", "-m", "first"]).unwrap();
+        }
+
+        #[test]
+        fn run_directory_stays_while_a_process_of_the_run_is_left() {
+            let p = place();
+            make_project(&p);
+            let table = hidden_in(&p.cwd.join("sub"));
+            let finished = run_with(
+                &p,
+                &table,
+                &unique_marker(),
+                &options(Mode::Clean),
+                "echo x > \"$TMPDIR/f\"",
+            );
+            let r = &finished.report;
+            assert_eq!(kinds(r), vec![Kind::Process, Kind::Temp], "{r:?}");
+            assert_eq!(r.items[0].outcome, Outcome::Left);
+            assert_eq!(r.items[0].attributed_by.as_deref(), Some("place"));
+            assert_eq!(r.items[1].outcome, Outcome::Left);
+            assert_eq!(r.items[1].error, None);
+            assert_eq!(r.verdict, Verdict::Left);
+            assert_eq!(r.status, 0, "clean fails only on items with an error");
+            let kept = finished
+                .kept_run_dir
+                .clone()
+                .expect("the directory is kept");
+            assert!(kept.join("tmp/f").is_file());
+            let text = report::text(r, Some(&kept));
+            assert!(
+                text.lines().next().unwrap().ends_with("— left in place"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn a_hidden_process_elsewhere_is_unknown() {
+            for (on_unknown, status) in [(OnUnknown::Fail, 91), (OnUnknown::Warn, 0)] {
+                let p = place();
+                let table = hidden_in(Path::new("/"));
+                let opts = Options {
+                    on_unknown,
+                    ..options(Mode::Clean)
+                };
+                let r = run_with(&p, &table, &unique_marker(), &opts, "exit 0").report;
+                assert!(r.items.is_empty(), "{r:?}");
+                assert_eq!(r.unattributed_processes, 1);
+                assert_eq!(r.unknown.len(), 1, "{:?}", r.unknown);
+                assert_eq!(r.verdict, Verdict::Unknown);
+                assert_eq!(r.status, status, "{on_unknown:?}");
+            }
         }
 
         fn kinds(report: &Report) -> Vec<Kind> {
