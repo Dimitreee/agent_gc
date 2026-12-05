@@ -453,8 +453,17 @@ mod tests {
             line.ends_with("left: has work that exists nowhere else"),
             "{line}"
         );
-        let line = tree(Outcome::Kept, Some("another run is in progress"), None);
-        assert!(line.ends_with("kept: another run is in progress"), "{line}");
+        let line = tree(
+            Outcome::Left,
+            Some("another run is in progress; it may be that run's"),
+            None,
+        );
+        assert!(
+            line.ends_with("left: another run is in progress; it may be that run's"),
+            "{line}"
+        );
+        let line = tree(Outcome::Kept, Some("a reason"), None);
+        assert!(line.ends_with("kept: a reason"), "{line}");
         let line = tree(Outcome::Left, None, Some("permission denied"));
         assert!(line.ends_with("left (permission denied)"), "{line}");
         assert!(tree(Outcome::Removed, None, None).ends_with("quarantined"));

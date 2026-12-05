@@ -104,8 +104,38 @@ fn is_run_id(name: &str) -> bool {
     name.len() == 8 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Longest `owner` file that is read: `<pid> <start time>\n` fits easily.
+const OWNER_MAX: usize = 64;
+
+/// The wrapper recorded in a run directory's `owner` file. Only a regular
+/// file of at most 64 bytes is read, so that a link, a pipe or a huge file
+/// cannot make the run hang or fill its memory; anything else is no
+/// readable owner.
 fn read_owner(dir: &Path) -> Option<(u32, u64)> {
-    let text = fs::read_to_string(dir.join("owner")).ok()?;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("owner");
+    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+        return None;
+    }
+    // Opened without following a link and without waiting, then checked
+    // again, in case it was replaced in between.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(OWNER_MAX + 1);
+    file.take(OWNER_MAX as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > OWNER_MAX {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
     let mut parts = text.split_whitespace();
     Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
 }
@@ -259,16 +289,22 @@ pub struct WorktreeContext<'a> {
     pub base: &'a Path,
     /// Whether a process with this pid and start time is alive.
     pub alive: &'a dyn Fn(u32, u64) -> bool,
+    /// The ids of the runs this one runs inside (the parts of its marker
+    /// before the last `/`): their run directories are not "another run".
+    pub ancestors: &'a [String],
 }
 
 /// Whether another run is in progress in the same base: a run directory
-/// whose owner is a live process other than this wrapper.
+/// whose owner is a live process other than this wrapper, and that is not
+/// the directory of a run this one runs inside.
 fn another_run_in_progress(c: &WorktreeContext) -> bool {
     let Ok(entries) = fs::read_dir(c.base) else {
         return false;
     };
     entries.flatten().any(|entry| {
-        is_run_id(&entry.file_name().to_string_lossy())
+        let name = entry.file_name().to_string_lossy().to_string();
+        is_run_id(&name)
+            && !c.ancestors.contains(&name)
             && read_owner(&entry.path())
                 .is_some_and(|(pid, start)| pid != c.wrapper && (c.alive)(pid, start))
     })
@@ -289,8 +325,8 @@ fn a_stranger_works_in(c: &WorktreeContext, path: &Path) -> bool {
 
 /// New linked worktrees, and what happens to each, in this order: locked,
 /// holding work, a process of someone else working in it: left; another
-/// run in progress in the same base: kept (it may be that run's); report
-/// mode: left; otherwise moved into the graveyard, the same way the
+/// run in progress in the same base (not one this run runs inside): left,
+/// since it may be that run's; report mode: left; otherwise moved into the graveyard, the same way the
 /// cleaner does it. One on another file system than the graveyard is left
 /// without an error.
 pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
@@ -325,11 +361,7 @@ pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
         } else if a_stranger_works_in(c, &path) {
             left("a process is working in it")
         } else if *other_run.get_or_insert_with(|| another_run_in_progress(c)) {
-            (
-                Outcome::Kept,
-                None,
-                Some("another run is in progress; it may be that run's".to_string()),
-            )
+            left("another run is in progress; it may be that run's")
         } else if !c.act {
             left("report mode")
         } else {
@@ -653,6 +685,7 @@ mod tests {
             wrapper: 1,
             base: Path::new("/no/such/base"),
             alive: &|_, _| false,
+            ancestors: &[],
         }
     }
 
@@ -744,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_worktree_is_kept_while_another_run_is_in_progress() {
+    fn a_new_worktree_is_left_while_another_run_is_in_progress() {
         use crate::procs::ProcessTable;
         let (_t, b, wt) = with_a_new_worktree();
         let (_g, graveyard) = graveyard();
@@ -765,7 +798,8 @@ mod tests {
             ..context(&graveyard, true)
         };
         let item = only(new_worktrees(&b, &c));
-        assert_eq!(item.outcome, Outcome::Kept, "{item:?}");
+        assert_eq!(item.outcome, Outcome::Left, "{item:?}");
+        assert_eq!(item.error, None, "{item:?}");
         assert_eq!(
             item.reason.as_deref(),
             Some("another run is in progress; it may be that run's")
@@ -779,6 +813,78 @@ mod tests {
             ..context(&graveyard, true)
         };
         assert_eq!(only(new_worktrees(&b, &c)).outcome, Outcome::Removed);
+    }
+
+    /// The pid and start time of this test process: an owner that is alive.
+    fn me() -> (u32, u64) {
+        use crate::procs::ProcessTable;
+        let me = std::process::id();
+        let start = crate::procs::SystemProcesses
+            .list_light()
+            .into_iter()
+            .find(|p| p.pid == me)
+            .unwrap()
+            .start_time;
+        (me, start)
+    }
+
+    #[test]
+    fn the_run_directory_of_an_outer_run_is_not_another_run() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let base = tempfile::tempdir().unwrap();
+        let (me, start) = me();
+        make(base.path(), "0123abcd", me, start).unwrap();
+        let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
+        use crate::procs::ProcessTable;
+        let ancestors = ["0123abcd".to_string()];
+        let c = WorktreeContext {
+            base: base.path(),
+            alive: &alive,
+            ancestors: &ancestors,
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
+        assert!(!wt.exists());
+    }
+
+    /// An `owner` that is far too long, or a directory, is no readable
+    /// owner: it neither counts as another run nor keeps a stale directory.
+    #[test]
+    fn an_owner_that_is_oversized_or_a_directory_is_not_read() {
+        use crate::procs::ProcessTable;
+        let (me, start) = me();
+        let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
+        let oversized = |dir: &Path| {
+            let mut text = format!("{me} {start}\n");
+            text.push_str(&" ".repeat(1 << 20));
+            fs::write(dir.join("owner"), text).unwrap();
+        };
+        let directory = |dir: &Path| fs::create_dir(dir.join("owner")).unwrap();
+        for (name, shape) in [
+            ("oversized", &oversized as &dyn Fn(&Path)),
+            ("directory", &directory),
+        ] {
+            let (_t, b, wt) = with_a_new_worktree();
+            let (_g, graveyard) = graveyard();
+            let base = tempfile::tempdir().unwrap();
+            let other = base.path().join("0123abcd");
+            fs::create_dir(&other).unwrap();
+            shape(&other);
+            let c = WorktreeContext {
+                base: base.path(),
+                alive: &alive,
+                ..context(&graveyard, true)
+            };
+            let item = only(new_worktrees(&b, &c));
+            assert_eq!(item.outcome, Outcome::Removed, "{name}: {item:?}");
+            assert!(!wt.exists(), "{name}");
+            let now = SystemTime::now();
+            age(&other, now, 48);
+            assert_eq!(sweep_stale(base.path(), &alive, now), 1, "{name}");
+            assert!(!other.exists(), "{name}");
+        }
     }
 
     #[test]
