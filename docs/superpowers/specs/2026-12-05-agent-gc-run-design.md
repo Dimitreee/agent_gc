@@ -124,13 +124,13 @@ What counts as "left":
 A new worktree is decided by these rules, in this order: locked, left;
 holding work that exists nowhere else, left; a live process that is not
 the run's working in it, left; another run in progress in the same base
-(a run directory whose owner is a live process other than this wrapper,
-and not the directory of a run this one runs inside: the ids before the
-last `/` of its marker), left, since it may be that run's: it counts for
+(a run directory whose owner is a live process other than this wrapper;
+an outer run in progress counts as another run), left, since it may be
+that run's: it counts for
 the verdict and for `strict`, without an error; `report` mode, left; on
 another file system than the quarantine, left without an error; any
 other failed move, left with the error; otherwise moved into quarantine.
-Each left worktree says why in its `reason`. An `owner` file is read only
+Each worktree left carries its reason, or its error when a move failed. An `owner` file is read only
 when it is a regular file of at most 64 bytes; anything else is no
 readable owner.
 

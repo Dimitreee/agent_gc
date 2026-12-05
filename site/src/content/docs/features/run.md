@@ -58,12 +58,12 @@ unknown = "warn"
 | A new worktree with no work in it that exists nowhere else | the run's (it was not there before) | removed by the usual worktree rules, into quarantine (`agent-gc restore` puts it back) |
 | A new worktree with uncommitted or unpushed work, or locked | the run's, and a result | not touched; counted as left |
 | A new worktree another process (not one of the run's) is working in | may not be the run's | not touched; counted as left |
-| A new worktree while another `agent-gc run` (not one this run runs inside) is in progress in the same run base | may be that run's | not touched; counted as left, not an error |
+| A new worktree while another `agent-gc run` (an outer run this one runs inside included) is in progress in the same run base | may be that run's | not touched; counted as left, not an error |
 | A new worktree on another file system than the quarantine | the run's | not moved; counted as left, not an error |
 | A new tagged build cache in a worktree the run made | the run's | goes with its worktree |
 | A new tagged build cache in the main checkout | the run's, but the project may want it | listed; not removed, not counted as left |
 
-Each worktree left carries its reason in the report (`left: has work that exists nowhere else`, `left: another run is in progress; it may be that run's`).
+Each worktree left carries its reason, or its error when a move failed, in the report (`left: has work that exists nowhere else`, `left: another run is in progress; it may be that run's`).
 
 The run directory is kept, even when empty, while a process of the run is still running (it is that process's `TMPDIR`); its path is printed. A kept run directory is removed by a later run once its wrapper is gone and it is older than 24 hours.
 
@@ -72,7 +72,7 @@ The result of the work is never removed: commits, branches, files in the project
 ## Modes
 
 - **`clean`** (default): remove what is the run's, report, exit with the agent's status. The run fails only when something could not be removed.
-- **`strict`**: as `clean`, and the run fails when the agent left anything at all, removed or not.
+- **`strict`**: as `clean`, and the run fails when the agent left anything at all, removed or not. A process reported as left because it may belong to something that ran before the run also fails a strict run.
 - **`report`**: change nothing, report, exit with the agent's status. The run directory is kept and its path printed when the agent left files in it or a process is reported as left; otherwise the empty directory is removed.
 
 `--unknown fail|warn` says what happens when something could not be checked: today that is a project whose worktree list could not be read. The default is `fail` when `CI` is set and `warn` otherwise. With `fail` the run exits 91, but only when the agent exited 0 and the mode is not `report`.
@@ -102,7 +102,7 @@ In `report` mode the status is always the agent's own (or 124, 126, 127 or 128 +
 - **On macOS, strangers that start inside the project.** Anything with a hidden environment that starts inside the project during a run (a new terminal tab, an editor running git) is reported as left by place; in `strict` that fails the run. A project whose root is the home folder makes this common.
 - **Processes that could not be attributed.** New processes of the same user whose environment cannot be read and that do not work in one of those places are only counted (`could not be attributed: N processes`). They are information, never a reason for `unknown`, and never fail a run.
 
-On Linux every descendant of the wrapper is found and ended, whatever program it is, except what the wrapper's process already had before the run and, when it had such children, new direct children of the wrapper that do not carry the run's marker (they may be orphans of those): these are reported as left and not ended. What the run started through a daemon that was already running (a tmux server, `systemd-run`, `docker run -d`) is not a descendant and is not found. When the wrapper is pid 1 it uses the marker instead, as above. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
+On Linux every descendant of the wrapper is found and ended, whatever program it is, with two exceptions. What the wrapper's process already had before the run, and anything below it, is neither reported nor ended. New direct children of the wrapper that do not carry the run's marker, when there were such earlier children (they may be orphans of those), are reported as left and not ended, and anything below them is not reported. What the run started through a daemon that was already running (a tmux server, `systemd-run`, `docker run -d`) is not a descendant and is not found. When the wrapper is pid 1 it uses the marker instead, as above. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
 
 `agent-gc run` is not a sandbox: it does not stop an agent from doing anything, it cleans up after it. For cleaning the rest of a Mac, use a general cleaner such as Mole.
 

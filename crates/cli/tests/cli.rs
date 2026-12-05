@@ -2053,22 +2053,26 @@ fn run_leaves_an_orphan_of_a_child_its_process_had_before_the_run() {
     let service = KillOnDrop(dir.path().join("service-pid"));
     let orphan = KillOnDrop(dir.path().join("orphan-pid"));
     let report = dir.path().join("r.json");
-    // The service waits until the wrapper runs, then starts a `sleep` in a
-    // subshell that exits at once (the `sleep` is orphaned) and keeps
-    // running itself.
+    let go = dir.path().join("go");
+    // The service waits (at most ten seconds) until the wrapped command has
+    // created the file `go`, so the wrapper has taken its snapshot before;
+    // then it starts a `sleep` in a subshell that exits at once (the
+    // `sleep` is orphaned) and keeps running itself.
     let service_script = format!(
-        "sleep 0.5; (sleep 300 >/dev/null 2>&1 </dev/null & echo $! > {}); exec sleep 300",
+        "i=0; while [ ! -e \"$GO_FILE\" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done; \
+         (sleep 300 >/dev/null 2>&1 </dev/null & echo $! > {}); exec sleep 300",
         quoted(&orphan.0)
     );
     let script = format!(
         "sh -c {} >/dev/null 2>&1 </dev/null & echo $! > {}; \
-         exec \"$AGENT_GC\" run --report {} -- sh -c 'sleep 2'",
+         exec \"$AGENT_GC\" run --report {} -- sh -c 'touch \"$GO_FILE\"; sleep 2'",
         quoted(std::path::Path::new(&service_script)),
         quoted(&service.0),
         quoted(&report)
     );
     let out = std::process::Command::new("sh")
         .args(["-c", &script])
+        .env("GO_FILE", &go)
         .env("AGENT_GC", assert_cmd::cargo::cargo_bin("agent-gc"))
         .env("HOME", dir.path().join("home"))
         .env_remove("CLAUDE_CONFIG_DIR")
@@ -2098,4 +2102,5 @@ fn run_leaves_an_orphan_of_a_child_its_process_had_before_the_run() {
     assert_eq!(v["verdict"], "left", "{v}");
     assert!(alive(orphan.pid()), "the orphan was ended: {err}");
     assert!(alive(service.pid()), "the service was ended: {err}");
+    assert!(go.exists(), "the wrapped command did not run: {err}");
 }

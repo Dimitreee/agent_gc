@@ -231,17 +231,6 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
     // A signal received during the cleanup must not end the wrapper.
     let _hold = exec::hold_signals();
     let wrapper = std::process::id();
-    // As pid 1 (a container's first process) every orphan of the system is
-    // a descendant, so the run's processes are told by their marker
-    // (environments are readable on Linux); the orphans the wrapper adopts
-    // are still reaped while it waits and before each look.
-    let (boundary, reap) = if wrapper == 1 {
-        (Boundary::Marker, true)
-    } else if host.boundary == Boundary::Descendants && exec::become_reaper() {
-        (Boundary::Descendants, true)
-    } else {
-        (Boundary::Marker, false)
-    };
     let act = matches!(opts.mode, Mode::Clean | Mode::Strict);
     files::sweep_stale(
         host.base,
@@ -268,6 +257,20 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         ),
     ];
     let before = files::before(host.cwd, host.home);
+    // After the git commands of `files::before`: a helper process git
+    // leaves behind is then not adopted, and is not taken for a child the
+    // wrapper's process had before the run.
+    // As pid 1 (a container's first process) every orphan of the system is
+    // a descendant, so the run's processes are told by their marker
+    // (environments are readable on Linux); the orphans the wrapper adopts
+    // are still reaped while it waits and before each look.
+    let (boundary, reap) = if wrapper == 1 {
+        (Boundary::Marker, true)
+    } else if host.boundary == Boundary::Descendants && exec::become_reaper() {
+        (Boundary::Descendants, true)
+    } else {
+        (Boundary::Marker, false)
+    };
     let places: Vec<PathBuf> = before
         .project
         .iter()
