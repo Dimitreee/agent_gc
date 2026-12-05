@@ -34,7 +34,7 @@ Run an agent and leave the place clean after it.
   --quiet                      print nothing when the place is clean
 ```
 
-Runs the command, removes what it left behind according to the mode, reports on standard error and exits with the agent's status, or 90 / 91 / 124 when the run left something, could not check something, or timed out. Nothing is printed on standard output. Options are read only before `--`. See [agent-gc run](/agent_gc/features/run/).
+Runs the command, removes what it left behind according to the mode and reports on standard error; nothing is printed on standard output. Exit status: the agent's own when it is not zero (128 + the signal's number when it was ended by a signal); otherwise 0, or 90 / 91 when the place is not clean by the mode's rule (never in `report` mode); 124 when `--timeout` was reached; 126 / 127 when the command cannot be started; 125 for the wrapper's own errors (a bad option, no command, a bad `[run]` table, a report file that cannot be written, this last one only when the status would otherwise be 0). Options are read only before `--`. See [agent-gc run](/agent_gc/features/run/).
 
 ## agent-gc clean
 

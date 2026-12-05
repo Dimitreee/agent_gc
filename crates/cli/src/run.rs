@@ -3,6 +3,7 @@
 //! exit with a status a job can act on. Nothing is ever printed on standard
 //! output, so the agent's own output passes through untouched.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -109,9 +110,20 @@ fn usage() -> &'static str {
     args::command_help("run").unwrap_or(args::HELP)
 }
 
+/// Writes to standard output. A closed or broken stream is ignored: a
+/// panic here would replace the agent's status with 101.
+fn to_stdout(text: &str) {
+    let _ = std::io::stdout().lock().write_all(text.as_bytes());
+}
+
+/// Writes to standard error; a closed or broken stream is ignored.
+fn to_stderr(text: &str) {
+    let _ = std::io::stderr().lock().write_all(text.as_bytes());
+}
+
 /// One line on standard error and the wrapper's own status.
 fn own_error(message: &str) -> u8 {
-    eprintln!("agent-gc: {message}");
+    to_stderr(&format!("agent-gc: {message}\n"));
     OWN_ERROR
 }
 
@@ -123,7 +135,7 @@ fn non_empty_variable(name: &str) -> Option<String> {
 pub fn main(args: &[String]) -> u8 {
     let parsed = match parse(args) {
         Ok(Parse::Help) => {
-            println!("{}", usage());
+            to_stdout(&format!("{}\n", usage()));
             return 0;
         }
         Ok(Parse::Run(parsed)) => parsed,
@@ -175,12 +187,12 @@ pub fn main(args: &[String]) -> u8 {
     };
     let result = &finished.report;
     if !(options.quiet && result.verdict == Verdict::Clean) {
-        eprint!("{}", report::text(result, finished.kept_run_dir.as_deref()));
+        to_stderr(&report::text(result, finished.kept_run_dir.as_deref()));
     }
     let status = u8::try_from(result.status).unwrap_or(1);
     if let Some(path) = &parsed.report {
         if let Err(message) = write_report(path, result) {
-            eprintln!("agent-gc: {message}");
+            to_stderr(&format!("agent-gc: {message}\n"));
             // Never hide the agent's own non-zero status.
             if status == 0 {
                 return OWN_ERROR;

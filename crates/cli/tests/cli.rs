@@ -1769,6 +1769,13 @@ fn run_ends_an_env_cleared_leftover_on_linux() {
     let dir = run_fixture();
     let work = dir.path().join("work");
     let report = dir.path().join("r.json");
+    // `env` execs `sleep`, so `$!` is the leftover's pid; the guard kills it
+    // if any assertion below fails.
+    let guard = HelperGuard(dir.path().join("leftover-pid"));
+    let script = format!(
+        "env -i sleep 300 >/dev/null 2>&1 & echo $! > {}; exit 0",
+        quoted(&guard.0)
+    );
     let out = run_command(
         dir.path(),
         &work,
@@ -1778,28 +1785,25 @@ fn run_ends_an_env_cleared_leftover_on_linux() {
             "--",
             "sh",
             "-c",
-            "env -i sleep 300 >/dev/null 2>&1 & exit 0",
+            &script,
         ],
     )
     .output()
     .unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
-    let pid = v["items"][0]["pid"].as_i64().unwrap_or(0) as i32;
-    if pid > 0 && v["items"][0]["outcome"] != "removed" {
-        // SAFETY: a plain kill of the leftover this test started.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-    }
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     assert_eq!(v["boundary"], "descendants", "{v}");
     let items = v["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{v}");
     assert_eq!(items[0]["kind"], "process", "{v}");
     assert_eq!(items[0]["outcome"], "removed", "{v}");
     assert_eq!(items[0]["attributed_by"], "descendants", "{v}");
+    assert_eq!(items[0]["pid"], guard.pid().unwrap(), "{v}");
     assert!(
         items[0]["command"].as_str().unwrap().contains("sleep 300"),
         "{v}"
     );
+    guard.assert_gone();
 }
 
 #[test]
@@ -1828,4 +1832,53 @@ fn run_help_shows_usage() {
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("agent-gc run [options] -- <command>"));
+}
+
+/// The writing end of a pipe whose reading end is already closed: every
+/// write to it fails with a broken pipe.
+fn broken_pipe() -> std::process::Stdio {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0; 2];
+    // SAFETY: pipe fills the two descriptors; both are owned here.
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: the reading end is closed once, here.
+    unsafe { libc::close(fds[0]) };
+    // SAFETY: the writing end is owned by the returned Stdio alone.
+    unsafe { std::process::Stdio::from(std::os::fd::OwnedFd::from_raw_fd(fds[1])) }
+}
+
+#[test]
+fn run_keeps_the_agent_status_when_its_streams_are_broken() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let spawn = |args: &[&str], stdout: std::process::Stdio, stderr: std::process::Stdio| {
+        std::process::Command::new(assert_cmd::cargo::cargo_bin("agent-gc"))
+            .env("HOME", dir.path().join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env("AGENT_GC_DATA_DIR", dir.path().join("data"))
+            .env("AGENT_GC_RUN_DIR", dir.path().join("runs"))
+            .env_remove("CI")
+            .env_remove("AGENT_GC_RUN")
+            .current_dir(&work)
+            .arg("run")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(stdout)
+            .stderr(stderr)
+            .status()
+            .unwrap()
+    };
+    // The report cannot be written to standard error after the command ran.
+    let status = spawn(
+        &["--", "sh", "-c", "exit 4"],
+        std::process::Stdio::null(),
+        broken_pipe(),
+    );
+    assert_eq!(status.code(), Some(4));
+    // The usage cannot be written to standard output.
+    let status = spawn(&["--help"], broken_pipe(), std::process::Stdio::null());
+    assert_eq!(status.code(), Some(0));
+    // An argument error cannot be written to standard error.
+    let status = spawn(&["--mode"], std::process::Stdio::null(), broken_pipe());
+    assert_eq!(status.code(), Some(125));
 }
