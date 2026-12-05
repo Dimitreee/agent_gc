@@ -62,6 +62,9 @@ fn create_private(path: &Path) -> Result<()> {
 /// Create the run directory `base/id` (mode 0700) with its two folders and
 /// the `owner` file. Refuses a base that is a link or belongs to someone else.
 pub fn make(base: &Path, id: &str, wrapper_pid: u32, wrapper_start: u64) -> Result<RunDir> {
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        bail!("invalid run id {id:?}");
+    }
     create_private(base)?;
     let meta = fs::symlink_metadata(base)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -95,6 +98,11 @@ pub fn make(base: &Path, id: &str, wrapper_pid: u32, wrapper_start: u64) -> Resu
     })
 }
 
+/// Exactly eight lowercase hexadecimal characters, as `new_id` makes them.
+fn is_run_id(name: &str) -> bool {
+    name.len() == 8 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn read_owner(dir: &Path) -> Option<(u32, u64)> {
     let text = fs::read_to_string(dir.join("owner")).ok()?;
     let mut parts = text.split_whitespace();
@@ -104,12 +112,24 @@ fn read_owner(dir: &Path) -> Option<(u32, u64)> {
 /// Delete run directories next to the current one whose wrapper is gone and
 /// that are older than a day. Returns how many were deleted.
 pub fn sweep_stale(base: &Path, alive: &dyn Fn(u32, u64) -> bool, now: SystemTime) -> usize {
+    // Only a plain directory of our own is swept; a link or a directory of
+    // someone else is never touched.
+    let Ok(base_meta) = fs::symlink_metadata(base) else {
+        return 0;
+    };
+    // SAFETY: geteuid has no preconditions.
+    if !base_meta.is_dir() || base_meta.uid() != unsafe { libc::geteuid() } {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(base) else {
         return 0;
     };
     let mut deleted = 0;
     for entry in entries.flatten() {
         let path = entry.path();
+        if !is_run_id(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
@@ -212,19 +232,24 @@ pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool
         .into_iter()
         .collect();
     let mut items = vec![];
-    for w in all.iter().filter(|w| !w.main) {
+    for w in all.iter().filter(|w| !w.main && !w.prunable) {
         let path = canonical(&w.path);
         if b.worktrees.contains(&path) || !path.exists() {
             continue;
         }
         let bytes = disk_usage(&path);
-        let (outcome, error) = if holds_work(&path) || !act {
+        let (outcome, error) = if !act || w.locked {
             (Outcome::Left, None)
         } else {
             let label = format!("worktree of a run · {}", path.display());
-            match graveyard.put_path(GarbageKind::Worktree, &path, &label, ttl, &repos) {
-                Ok(_) => (Outcome::Removed, None),
-                Err(e) => (Outcome::Left, Some(e.to_string())),
+            // The check for work sits right next to the move.
+            if holds_work(&path) {
+                (Outcome::Left, None)
+            } else {
+                match graveyard.put_path(GarbageKind::Worktree, &path, &label, ttl, &repos) {
+                    Ok(_) => (Outcome::Removed, None),
+                    Err(e) => (Outcome::Left, Some(e.to_string())),
+                }
             }
         };
         items.push(Item {
@@ -392,7 +417,7 @@ mod tests {
     #[test]
     fn sweep_deletes_only_dead_and_old() {
         let base = tempfile::tempdir().unwrap();
-        for (name, pid) in [("alive", 1u32), ("young", 2), ("old", 3)] {
+        for (name, pid) in [("aaaaaaaa", 1u32), ("bbbbbbbb", 2), ("cccccccc", 3)] {
             let d = base.path().join(name);
             fs::create_dir(&d).unwrap();
             fs::write(d.join("owner"), format!("{pid} 0\n")).unwrap();
@@ -405,14 +430,82 @@ mod tests {
             f.set_modified(now - Duration::from_secs(hours * 3600))
                 .unwrap();
         };
-        set_age("alive", 100);
-        set_age("young", 1);
-        set_age("old", 25);
+        set_age("aaaaaaaa", 100);
+        set_age("bbbbbbbb", 1);
+        set_age("cccccccc", 25);
         assert_eq!(sweep_stale(base.path(), &alive, now), 1);
-        assert!(base.path().join("alive").exists());
-        assert!(base.path().join("young").exists());
-        assert!(!base.path().join("old").exists());
+        assert!(base.path().join("aaaaaaaa").exists());
+        assert!(base.path().join("bbbbbbbb").exists());
+        assert!(!base.path().join("cccccccc").exists());
         assert!(base.path().join("plain-file").exists());
+    }
+
+    fn age(path: &Path, now: SystemTime, hours: u64) {
+        let f = fs::File::open(path).unwrap();
+        f.set_modified(now - Duration::from_secs(hours * 3600))
+            .unwrap();
+    }
+
+    #[test]
+    fn sweep_only_touches_run_id_shaped_directories() {
+        let base = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let stray = base.path().join("projects");
+        let ours = base.path().join("0123abcd");
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("keep"), "x").unwrap();
+        let link = base.path().join("deadbeef");
+        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+        for d in [&stray, &ours] {
+            fs::create_dir(d).unwrap();
+            age(d, now, 48);
+        }
+        assert_eq!(sweep_stale(base.path(), &|_, _| false, now), 1);
+        assert!(stray.exists());
+        assert!(!ours.exists());
+        assert!(outside.path().join("keep").exists());
+    }
+
+    #[test]
+    fn sweep_deletes_nothing_in_a_symlinked_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let victim = real.join("0123abcd");
+        fs::create_dir(&victim).unwrap();
+        let now = SystemTime::now();
+        age(&victim, now, 48);
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(sweep_stale(&link, &|_, _| false, now), 0);
+        assert!(victim.exists());
+    }
+
+    #[test]
+    fn make_rejects_ids_that_could_leave_the_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        for id in ["..", "a/b", "/abs", "", "../x", "a.b"] {
+            assert!(make(&base, id, 1, 1).is_err(), "{id:?}");
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        assert!(make(&base, "abc-123", 1, 1).is_ok());
+    }
+
+    #[test]
+    fn locked_new_worktree_is_left_untouched() {
+        let (_t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        let b = before(&repo, &home);
+        let wt = add_worktree(&repo, "feature");
+        git(&repo, &["worktree", "lock", wt.to_str().unwrap()]).unwrap();
+        let (_g, graveyard) = graveyard();
+        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].outcome, Outcome::Left);
+        assert_eq!(items[0].error, None);
+        assert!(wt.exists());
+        assert!(graveyard.list().is_empty());
     }
 
     fn graveyard() -> (tempfile::TempDir, Graveyard) {
