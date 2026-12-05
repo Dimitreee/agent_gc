@@ -75,9 +75,13 @@ static HELD: Mutex<Saved> = Mutex::new(Saved {
 /// inherited as ignored stays ignored, and is so never passed on: the
 /// child inherits it ignored too (`nohup agent-gc run …` keeps working).
 /// The orchestrator holds one across the whole run, so that a signal
-/// received after the command ended does not interrupt the cleanup; while
-/// no child is being waited for, flagged signals are swallowed. Dropping
-/// the last hold restores the previous dispositions and clears the flags.
+/// received after the command ended does not interrupt the cleanup. A
+/// signal flagged under a hold before the child is spawned is passed on to
+/// that child (a SIGTERM just before the start means stop). Once the child
+/// has been reaped, `start_and_wait` clears the flags before it returns:
+/// nothing flagged during or after that wait reaches a later child, and
+/// signals arriving during the cleanup are swallowed. Dropping the last
+/// hold restores the previous dispositions and clears the flags.
 pub struct SignalHold {
     _private: (),
 }
@@ -122,9 +126,7 @@ impl Drop for SignalHold {
             for (sig, previous) in state.previous.drain(..) {
                 unsafe { libc::sigaction(sig, &previous, std::ptr::null_mut()) };
             }
-            for flag in [&RECEIVED_TERM, &RECEIVED_HUP, &RECEIVED_INT] {
-                flag.store(false, Ordering::SeqCst);
-            }
+            clear_flags();
         }
     }
 }
@@ -133,6 +135,13 @@ impl Drop for SignalHold {
 /// which case the terminal already delivered SIGINT to the child too.
 fn in_foreground() -> bool {
     unsafe { libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() }
+}
+
+/// Forgets every signal flagged so far.
+fn clear_flags() {
+    for flag in [&RECEIVED_TERM, &RECEIVED_HUP, &RECEIVED_INT] {
+        flag.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Passes on the signals this process received since the last call.
@@ -172,7 +181,10 @@ pub fn start_and_wait(s: &Start) -> Ended {
     loop {
         match poll(&mut child, s.reap_adopted) {
             Waited::Running => {}
-            ended => return ended_from(timed_out, ended),
+            ended => {
+                clear_flags();
+                return ended_from(timed_out, ended);
+            }
         }
         pass_on_signals(pid);
         let now = Instant::now();
@@ -563,6 +575,37 @@ mod tests {
         );
         drop(hold);
         assert_eq!(disposition(libc::SIGTERM), before);
+    }
+
+    /// The child raises SIGTERM at this test process (its parent). That
+    /// cannot end the test process: the outer hold has installed the
+    /// handler that only sets a flag (or SIGTERM was inherited ignored),
+    /// and the write lock keeps every other disposition change out.
+    #[test]
+    fn flags_are_passed_on_before_the_start_and_cleared_after_the_reap() {
+        let _alone = DISPOSITIONS.write().unwrap_or_else(|e| e.into_inner());
+        let _hold = hold_signals();
+        let wait = |script: &str| {
+            start_and_wait(&Start {
+                command: &sh(script),
+                env: &[],
+                timeout: None,
+                reap_adopted: false,
+            })
+        };
+        // Flagged before the start: the child is asked to stop. It is
+        // passed on right after the spawn, before a shell could set a
+        // trap, so the child has none and ends by the signal.
+        RECEIVED_TERM.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        assert_eq!(wait("exec sleep 5"), Ended::Signaled(libc::SIGTERM));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        // Flagged while the child ends: nothing is left for a later child.
+        assert_eq!(wait("kill -TERM $PPID; exit 0"), Ended::Exited(0));
+        assert!(
+            !RECEIVED_TERM.load(Ordering::SeqCst),
+            "a stale flag survived the wait"
+        );
     }
 
     #[test]
