@@ -180,3 +180,44 @@ sessions that fed them.
   leaves when `claude -p` exits normally, on SIGTERM and on SIGKILL
   (children, MCP servers, background shells, temp directories); whether a
   process group catches all of it; the same for Codex.
+
+## Experiment: what a headless run leaves (2026-12-05)
+
+Claude Code 2.1.332 on macOS, `claude -p` started in its own session, three
+runs. The agent was asked to start a background task (`sleep`, with
+`run_in_background`), a `nohup … &` process, a process that calls `setsid`,
+and to write a file under `$TMPDIR`. All three runs were still alive four
+minutes later, after the agent had answered, and were ended with SIGKILL;
+the behaviour on a normal exit and on SIGTERM is therefore still not
+measured.
+
+Observed in every run:
+
+- **Processes the agent detached survive and leave the process group.** The
+  `nohup` and `setsid` processes were alive ten minutes later with parent 1,
+  each in a process group of its own. Every Bash tool call gets its own
+  process group, different from Claude Code's.
+- **Killing Claude Code does not end its background task**: the task's shell
+  and its child were re-parented to 1 and kept running.
+- **Following parent links by polling misses them**: a tracker that walked
+  from Claude Code's pid every half second never saw the detached processes.
+- **The environment carries the session.** A surviving process still had
+  `CLAUDE_CODE_SESSION_ID=<session id>`, `CLAUDECODE=1` and
+  `CLAUDE_CONFIG_DIR` in its environment, readable by the same user (`ps -E`;
+  `/proc/<pid>/environ` on Linux). macOS showed no environment for a system
+  binary (`/bin/sleep`).
+- **Files stay**: the session's temp directory under the agent's temp root,
+  and what the agent wrote under `$TMPDIR`.
+- The headless run did not exit while its background task was alive (seen,
+  not explained).
+
+What this changes:
+
+- Call 2 above is **wrong as written**: a process group does not hold the
+  run. The boundary has to be a cgroup where the host has them (Linux
+  servers and CI), and elsewhere a marker in the environment that the
+  wrapper sets and every descendant inherits, read back from the process
+  table after the run, together with a before/after comparison of the
+  process table for what hides its environment.
+- Stage 2 gets exact provenance for leftover processes without a wrapper:
+  Claude Code's own session id is already in their environment.
