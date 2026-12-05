@@ -88,6 +88,11 @@ What counts as "left":
      process that was already a child of the wrapper's process before the
      run (in the snapshot taken before the start: `service & exec agent-gc
      run …`) is not the run's, and the walk does not descend through it.
+     When the wrapper's process had such children, a new direct child of
+     the wrapper that does not carry the run's marker may be an orphan of
+     one of them: it is reported as left (`attributed_by: "descent"`,
+     reason `may belong to a process that ran before the run started`),
+     never ended, and the walk does not descend through it.
    - When the wrapper is pid 1 (a container's first process), every orphan
      of the container is its descendant: it uses the marker boundary
      (environments are readable on Linux) and still reaps the orphans it
@@ -112,18 +117,22 @@ What counts as "left":
 | Descendant of the wrapper (Linux), or process carrying the marker | the run's, exactly | `SIGTERM`, then `SIGKILL` after five seconds |
 | Run directory (`tmp/`, `agent-tmp/`) | the run's, exactly | deleted outright, after the processes are gone |
 | New worktree, no work in it that exists nowhere else | the run's (it was not there before) | removed by the existing worktree rules, into quarantine |
-| New worktree with uncommitted or unpushed work | the run's, and a result | kept; counted as left |
+| New worktree with uncommitted or unpushed work | the run's, and a result | left |
+| New tagged build cache in a worktree the run made | the run's | goes with its worktree |
+| New tagged build cache in the main checkout | the run's, but the project may want it | listed; not removed, not counted as left |
 
 A new worktree is decided by these rules, in this order: locked, left;
 holding work that exists nowhere else, left; a live process that is not
 the run's working in it, left; another run in progress in the same base
-(a run directory whose owner is a live process other than this wrapper),
-kept, since it may be that run's; `report` mode, left; on another file
-system than the quarantine, left without an error; any other failed move,
-left with the error; otherwise moved into quarantine. Each left or kept
-worktree says why in its `reason`.
-| New tagged build cache in a worktree the run made | the run's | goes with its worktree |
-| New tagged build cache in the main checkout | the run's, but the project may want it | listed; not removed, not counted as left |
+(a run directory whose owner is a live process other than this wrapper,
+and not the directory of a run this one runs inside: the ids before the
+last `/` of its marker), left, since it may be that run's: it counts for
+the verdict and for `strict`, without an error; `report` mode, left; on
+another file system than the quarantine, left without an error; any
+other failed move, left with the error; otherwise moved into quarantine.
+Each left worktree says why in its `reason`. An `owner` file is read only
+when it is a regular file of at most 64 bytes; anything else is no
+readable owner.
 
 Where the boundary is the marker (not on Linux): a new process that
 started during the run, belongs to the same user, and whose environment
@@ -153,7 +162,9 @@ One setting, `mode`:
 - **`strict`**: as `clean`, and the run fails when the agent left
   anything at all, removed or not. The linter behaviour.
 - **`report`**: change nothing, report, exit with the agent's status. The
-  run directory is kept and its path printed.
+  run directory is kept and its path printed when the agent left files in
+  it or a process is reported as left; otherwise the empty directory is
+  removed.
 
 A second setting, `unknown`, says what happens when something could not be
 inspected or attributed: `fail` or `warn`. Default: `fail` when the `CI`

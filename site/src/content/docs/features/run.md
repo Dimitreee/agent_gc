@@ -45,7 +45,7 @@ unknown = "warn"
 ## How a run goes
 
 1. The wrapper makes a run directory with `tmp/` and `agent-tmp/`, and notes what is there before: the running processes, the project's worktrees, the tagged build caches under the project. The project is the git repository that contains the current directory. Outside a repository there is no project: worktrees and build caches are not checked (the report lists them under "not checked"), and only the run directory counts as a place for attributing a process by where it works.
-2. It starts the command with standard input, output and error passed through, and adds to its environment `AGENT_GC_RUN` (a marker every process the command starts inherits), `TMPDIR=<run dir>/tmp` and `CLAUDE_CODE_TMPDIR=<run dir>/agent-tmp`. On Linux the wrapper also becomes the reaper of its orphaned descendants, so a process that detaches stays its descendant. A process that was already a child of the wrapper's process before the run (`Xvfb :99 & exec agent-gc run -- …`) is not the run's, and neither is anything below it. When the wrapper is pid 1 (`docker run image agent-gc run -- …`), every orphan of the container would be its descendant, so it finds the run's processes by the marker instead, still reaping the orphans it adopts; the report says `"boundary": "marker"`. If the system refuses, the wrapper falls back to the marker, and the report says so (`processes (by marker)`, `"boundary": "marker"`).
+2. It starts the command with standard input, output and error passed through, and adds to its environment `AGENT_GC_RUN` (a marker every process the command starts inherits), `TMPDIR=<run dir>/tmp` and `CLAUDE_CODE_TMPDIR=<run dir>/agent-tmp`. On Linux the wrapper also becomes the reaper of its orphaned descendants, so a process that detaches stays its descendant. A process that was already a child of the wrapper's process before the run (`Xvfb :99 & exec agent-gc run -- …`) is not the run's, and what runs below it is not looked at. When there were such children, a process one of them detaches is re-parented to the wrapper too: so a new direct child of the wrapper that does not carry the run's marker may not be the run's. It is reported as left (`may belong to a process that ran before the run started`, `"attributed_by": "descent"`) and never ended, and what runs below it is not looked at. The command the wrapper starts carries the marker, so it and everything below it stay the run's. When the wrapper is pid 1 (`docker run image agent-gc run -- …`), every orphan of the container would be its descendant, so it finds the run's processes by the marker instead, still reaping the orphans it adopts; the report says `"boundary": "marker"`. If the system refuses, the wrapper falls back to the marker, and the report says so (`processes (by marker)`, `"boundary": "marker"`).
 3. It waits. `SIGINT`, `SIGTERM` and `SIGHUP` are passed to the command. With `--timeout` the wrapper sends `SIGTERM` when the time is up and `SIGKILL` ten seconds later.
 4. After the command has exited it finds what is left, acts according to the mode, reports and exits.
 
@@ -53,17 +53,17 @@ unknown = "warn"
 
 | Found | Whose it is | In `clean` and `strict` |
 |---|---|---|
-| A descendant of the wrapper (Linux), or a process carrying the run's marker | the run's, exactly | `SIGTERM`, then `SIGKILL` after five seconds |
+| A descendant of the wrapper (Linux, except as described in step 2), or a process carrying the run's marker | the run's, exactly | `SIGTERM`, then `SIGKILL` after five seconds |
 | The run directory (`tmp/`, `agent-tmp/`) | the run's, exactly | deleted outright, after the processes are gone |
 | A new worktree with no work in it that exists nowhere else | the run's (it was not there before) | removed by the usual worktree rules, into quarantine (`agent-gc restore` puts it back) |
 | A new worktree with uncommitted or unpushed work, or locked | the run's, and a result | not touched; counted as left |
 | A new worktree another process (not one of the run's) is working in | may not be the run's | not touched; counted as left |
-| A new worktree while another `agent-gc run` is in progress in the same run base | may be that run's | not touched; listed as kept, does not count |
+| A new worktree while another `agent-gc run` (not one this run runs inside) is in progress in the same run base | may be that run's | not touched; counted as left, not an error |
 | A new worktree on another file system than the quarantine | the run's | not moved; counted as left, not an error |
 | A new tagged build cache in a worktree the run made | the run's | goes with its worktree |
 | A new tagged build cache in the main checkout | the run's, but the project may want it | listed; not removed, not counted as left |
 
-Each worktree left or kept carries its reason in the report (`left: has work that exists nowhere else`, `kept: another run is in progress; it may be that run's`).
+Each worktree left carries its reason in the report (`left: has work that exists nowhere else`, `left: another run is in progress; it may be that run's`).
 
 The run directory is kept, even when empty, while a process of the run is still running (it is that process's `TMPDIR`); its path is printed. A kept run directory is removed by a later run once its wrapper is gone and it is older than 24 hours.
 
@@ -73,7 +73,7 @@ The result of the work is never removed: commits, branches, files in the project
 
 - **`clean`** (default): remove what is the run's, report, exit with the agent's status. The run fails only when something could not be removed.
 - **`strict`**: as `clean`, and the run fails when the agent left anything at all, removed or not.
-- **`report`**: change nothing, report, exit with the agent's status. The run directory is kept and its path printed.
+- **`report`**: change nothing, report, exit with the agent's status. The run directory is kept and its path printed when the agent left files in it or a process is reported as left; otherwise the empty directory is removed.
 
 `--unknown fail|warn` says what happens when something could not be checked: today that is a project whose worktree list could not be read. The default is `fail` when `CI` is set and `warn` otherwise. With `fail` the run exits 91, but only when the agent exited 0 and the mode is not `report`.
 
@@ -88,7 +88,7 @@ The result of the work is never removed: commits, branches, files in the project
 | The agent exited 0, the mode is not `report`; something could not be checked, and `unknown = fail` | 91 |
 | `--timeout` was reached | 124 |
 | A bad option, a missing command, a bad `[run]` table: the wrapper's own error | 125 |
-| The `--report` file could not be written, and the agent exited 0 | 125 |
+| The `--report` file could not be written, and the status would otherwise be 0 (a 90 or 91 is kept) | 125 |
 | The exit status of the command was lost | 125 |
 | The command could not be run / was not found | 126 / 127 |
 
@@ -102,7 +102,7 @@ In `report` mode the status is always the agent's own (or 124, 126, 127 or 128 +
 - **On macOS, strangers that start inside the project.** Anything with a hidden environment that starts inside the project during a run (a new terminal tab, an editor running git) is reported as left by place; in `strict` that fails the run. A project whose root is the home folder makes this common.
 - **Processes that could not be attributed.** New processes of the same user whose environment cannot be read and that do not work in one of those places are only counted (`could not be attributed: N processes`). They are information, never a reason for `unknown`, and never fail a run.
 
-On Linux every descendant of the wrapper is found and ended, whatever program it is. What the run started through a daemon that was already running (a tmux server, `systemd-run`, `docker run -d`) is not a descendant and is not found. When the wrapper is pid 1 it uses the marker instead, as above. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
+On Linux every descendant of the wrapper is found and ended, whatever program it is, except what the wrapper's process already had before the run and, when it had such children, new direct children of the wrapper that do not carry the run's marker (they may be orphans of those): these are reported as left and not ended. What the run started through a daemon that was already running (a tmux server, `systemd-run`, `docker run -d`) is not a descendant and is not found. When the wrapper is pid 1 it uses the marker instead, as above. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
 
 `agent-gc run` is not a sandbox: it does not stop an agent from doing anything, it cleans up after it. For cleaning the rest of a Mac, use a general cleaner such as Mole.
 
@@ -163,7 +163,7 @@ With `--report <file>`, the same as JSON:
 - `boundary`: `descendants` (Linux) or `marker`.
 - `verdict`: `clean` (nothing found), `cleaned` (found and removed), `left` (something stayed), `unknown` (something could not be checked).
 - `outcome` of an item: `removed`, `left`, `kept` (listed, does not count).
-- `kind`: `process`, `temp`, `worktree`, `cache`. `attributed_by` of a process: `descendants`, `marker` or `place`.
+- `kind`: `process`, `temp`, `worktree`, `cache`. `attributed_by` of a process: `descendants`, `marker`, `place`, or `descent` for one that may belong to a process that ran before the run started (left, never ended).
 - `unattributed_processes`: new processes of the same user whose owner could not be told (macOS); information only, also printed as `could not be attributed: N processes` when not zero.
 - `reason` of an item: why it was left or kept, when the outcome alone does not say (a worktree: `locked`, `has work that exists nowhere else`, `a process is working in it`, `another run is in progress; it may be that run's`, `report mode`, `on another file system than the quarantine; not moved`). Left out when there is none.
 - `error` of an item: why it could not be removed.
