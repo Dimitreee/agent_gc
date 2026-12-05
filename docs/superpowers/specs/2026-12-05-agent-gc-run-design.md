@@ -84,7 +84,14 @@ What counts as "left":
    - On Linux the wrapper first declares itself the reaper of its orphaned
      descendants (`PR_SET_CHILD_SUBREAPER`): a process that detaches is
      re-parented to the wrapper instead of to pid 1, so after the run every
-     descendant of the wrapper is the run's. No rights are needed.
+     descendant of the wrapper is the run's. No rights are needed. A
+     process that was already a child of the wrapper's process before the
+     run (in the snapshot taken before the start: `service & exec agent-gc
+     run …`) is not the run's, and the walk does not descend through it.
+   - When the wrapper is pid 1 (a container's first process), every orphan
+     of the container is its descendant: it uses the marker boundary
+     (environments are readable on Linux) and still reaps the orphans it
+     adopts while it waits and before each look.
 3. **Wait.** `SIGINT`, `SIGTERM` and `SIGHUP` received by the wrapper are
    passed to the child; the wrapper then waits for it and still does steps
    4 to 6. With `--timeout <duration>` the wrapper sends `SIGTERM` itself
@@ -106,6 +113,15 @@ What counts as "left":
 | Run directory (`tmp/`, `agent-tmp/`) | the run's, exactly | deleted outright, after the processes are gone |
 | New worktree, no work in it that exists nowhere else | the run's (it was not there before) | removed by the existing worktree rules, into quarantine |
 | New worktree with uncommitted or unpushed work | the run's, and a result | kept; counted as left |
+
+A new worktree is decided by these rules, in this order: locked, left;
+holding work that exists nowhere else, left; a live process that is not
+the run's working in it, left; another run in progress in the same base
+(a run directory whose owner is a live process other than this wrapper),
+kept, since it may be that run's; `report` mode, left; on another file
+system than the quarantine, left without an error; any other failed move,
+left with the error; otherwise moved into quarantine. Each left or kept
+worktree says why in its `reason`.
 | New tagged build cache in a worktree the run made | the run's | goes with its worktree |
 | New tagged build cache in the main checkout | the run's, but the project may want it | listed; not removed, not counted as left |
 
@@ -160,8 +176,11 @@ table in the repository's `.agent-gc.toml`; the command line wins.
 
 ## Report
 
-Text goes to standard error, after the agent's own output. A clean run is
-one line; `--quiet` prints nothing for a clean run.
+Text goes to standard error, after the agent's own output. A clean run
+prints the verdict line and what was and was not checked (and, under the
+marker boundary, the marker's limit): the tool does not say clean about a
+place without saying what it did not look at. `--quiet` prints nothing
+for a clean run.
 
     agent-gc run 7f3a: left 2 processes, 1 directory — removed
       process  48211  python3 -m http.server 8000   listening on :8000   ended
@@ -199,6 +218,8 @@ JSON goes to the file named by `--report <path>`:
 - `verdict`: `clean` (nothing found), `cleaned` (found and removed),
   `left` (something stayed), `unknown`.
 - `outcome` of an item: `removed`, `left`, `kept` (listed, does not count).
+- `reason` of an item: why it was left or kept, when the outcome alone does
+  not say (a worktree's rule above); left out when there is none.
 - `kind`: `process`, `temp`, `worktree`, `cache`.
 
 ## Measured before this design (2026-12-05, Claude Code 2.1.332, macOS)

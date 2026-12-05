@@ -45,7 +45,7 @@ unknown = "warn"
 ## How a run goes
 
 1. The wrapper makes a run directory with `tmp/` and `agent-tmp/`, and notes what is there before: the running processes, the project's worktrees, the tagged build caches under the project. The project is the git repository that contains the current directory. Outside a repository there is no project: worktrees and build caches are not checked (the report lists them under "not checked"), and only the run directory counts as a place for attributing a process by where it works.
-2. It starts the command with standard input, output and error passed through, and adds to its environment `AGENT_GC_RUN` (a marker every process the command starts inherits), `TMPDIR=<run dir>/tmp` and `CLAUDE_CODE_TMPDIR=<run dir>/agent-tmp`. On Linux the wrapper also becomes the reaper of its orphaned descendants, so a process that detaches stays its descendant. If the system refuses that, the wrapper falls back to the marker, and the report says so (`processes (by marker)`, `"boundary": "marker"`).
+2. It starts the command with standard input, output and error passed through, and adds to its environment `AGENT_GC_RUN` (a marker every process the command starts inherits), `TMPDIR=<run dir>/tmp` and `CLAUDE_CODE_TMPDIR=<run dir>/agent-tmp`. On Linux the wrapper also becomes the reaper of its orphaned descendants, so a process that detaches stays its descendant. A process that was already a child of the wrapper's process before the run (`Xvfb :99 & exec agent-gc run -- …`) is not the run's, and neither is anything below it. When the wrapper is pid 1 (`docker run image agent-gc run -- …`), every orphan of the container would be its descendant, so it finds the run's processes by the marker instead, still reaping the orphans it adopts; the report says `"boundary": "marker"`. If the system refuses, the wrapper falls back to the marker, and the report says so (`processes (by marker)`, `"boundary": "marker"`).
 3. It waits. `SIGINT`, `SIGTERM` and `SIGHUP` are passed to the command. With `--timeout` the wrapper sends `SIGTERM` when the time is up and `SIGKILL` ten seconds later.
 4. After the command has exited it finds what is left, acts according to the mode, reports and exits.
 
@@ -56,9 +56,16 @@ unknown = "warn"
 | A descendant of the wrapper (Linux), or a process carrying the run's marker | the run's, exactly | `SIGTERM`, then `SIGKILL` after five seconds |
 | The run directory (`tmp/`, `agent-tmp/`) | the run's, exactly | deleted outright, after the processes are gone |
 | A new worktree with no work in it that exists nowhere else | the run's (it was not there before) | removed by the usual worktree rules, into quarantine (`agent-gc restore` puts it back) |
-| A new worktree with uncommitted or unpushed work | the run's, and a result | kept; counted as left |
+| A new worktree with uncommitted or unpushed work, or locked | the run's, and a result | not touched; counted as left |
+| A new worktree another process (not one of the run's) is working in | may not be the run's | not touched; counted as left |
+| A new worktree while another `agent-gc run` is in progress in the same run base | may be that run's | not touched; listed as kept, does not count |
+| A new worktree on another file system than the quarantine | the run's | not moved; counted as left, not an error |
 | A new tagged build cache in a worktree the run made | the run's | goes with its worktree |
 | A new tagged build cache in the main checkout | the run's, but the project may want it | listed; not removed, not counted as left |
+
+Each worktree left or kept carries its reason in the report (`left: has work that exists nowhere else`, `kept: another run is in progress; it may be that run's`).
+
+The run directory is kept, even when empty, while a process of the run is still running (it is that process's `TMPDIR`); its path is printed. A kept run directory is removed by a later run once its wrapper is gone and it is older than 24 hours.
 
 The result of the work is never removed: commits, branches, files in the project's working tree, a worktree holding work. A process is ended only when it is a descendant of the wrapper (Linux) or carries the run's marker, never because it only looks like the run's.
 
@@ -81,6 +88,8 @@ The result of the work is never removed: commits, branches, files in the project
 | The agent exited 0, the mode is not `report`; something could not be checked, and `unknown = fail` | 91 |
 | `--timeout` was reached | 124 |
 | A bad option, a missing command, a bad `[run]` table: the wrapper's own error | 125 |
+| The `--report` file could not be written, and the agent exited 0 | 125 |
+| The exit status of the command was lost | 125 |
 | The command could not be run / was not found | 126 / 127 |
 
 In `report` mode the status is always the agent's own (or 124, 126, 127 or 128 + a signal, as above): nothing it finds fails the run.
@@ -90,15 +99,26 @@ In `report` mode the status is always the agent's own (or 124, 126, 127 or 128 +
 - **Files outside the project.** What the run wrote to `~/Downloads` or to another repository is not looked at. The report says so.
 - **Shared stores.** Docker images and containers, the uv, npm and pnpm caches are not looked at. The report says so.
 - **On macOS, what an agent starts through the system's own programs.** macOS hides the environment of the programs in its system folders (`/bin/zsh`, `/bin/sleep`, …), so the marker cannot be read from them. Such a process, if its working directory is inside the project or the run directory (only the run directory outside a repository), is found by that place and reported, but not ended. It counts as left: in `strict` it fails the run with 90, in `clean` it does not. Programs installed by the user (node, python, anything outside the system folders) carry the marker and are ended. A process that clears its environment is not seen at all.
+- **On macOS, strangers that start inside the project.** Anything with a hidden environment that starts inside the project during a run (a new terminal tab, an editor running git) is reported as left by place; in `strict` that fails the run. A project whose root is the home folder makes this common.
 - **Processes that could not be attributed.** New processes of the same user whose environment cannot be read and that do not work in one of those places are only counted (`could not be attributed: N processes`). They are information, never a reason for `unknown`, and never fail a run.
 
-On Linux everything the run started is found and ended, whatever program it is. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
+On Linux every descendant of the wrapper is found and ended, whatever program it is. What the run started through a daemon that was already running (a tmux server, `systemd-run`, `docker run -d`) is not a descendant and is not found. When the wrapper is pid 1 it uses the marker instead, as above. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
 
 `agent-gc run` is not a sandbox: it does not stop an agent from doing anything, it cleans up after it. For cleaning the rest of a Mac, use a general cleaner such as Mole.
 
 ## The report
 
-On standard error, after the agent's own output. A clean run is one line (`agent-gc run 7f3a01bc: clean`), and `--quiet` prints nothing for it. A run that left something (the commands and sizes are an example):
+On standard error, after the agent's own output. A clean run prints the verdict line and what was and was not checked, so that "clean" never stands for a place that was not looked at; `--quiet` prints nothing for a clean run. A clean run on macOS:
+
+```
+agent-gc run 7c3f992b: clean
+checked: processes (by marker), temp files, worktrees, build caches
+not checked: files outside the project, shared stores (Docker, uv, npm)
+processes are found by a marker in their environment;
+a process that clears its environment is not seen
+```
+
+A run that left something (the commands and sizes are an example):
 
 ```
 agent-gc run 7f3a01bc: left 2 processes, 1 directory — removed
@@ -145,4 +165,6 @@ With `--report <file>`, the same as JSON:
 - `outcome` of an item: `removed`, `left`, `kept` (listed, does not count).
 - `kind`: `process`, `temp`, `worktree`, `cache`. `attributed_by` of a process: `descendants`, `marker` or `place`.
 - `unattributed_processes`: new processes of the same user whose owner could not be told (macOS); information only, also printed as `could not be attributed: N processes` when not zero.
+- `reason` of an item: why it was left or kept, when the outcome alone does not say (a worktree: `locked`, `has work that exists nowhere else`, `a process is working in it`, `another run is in progress; it may be that run's`, `report mode`, `on another file system than the quarantine; not moved`). Left out when there is none.
+- `error` of an item: why it could not be removed.
 - `unknown`: the reasons something could not be checked.

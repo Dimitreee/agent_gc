@@ -12,7 +12,7 @@ Agent GC cleans up after coding agents and shows that it did.
 agent-gc run -- claude -p "fix the failing test"
 ```
 
-`agent-gc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. The exit status says whether the place is clean, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/).
+`agent-gc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. In the default mode the exit status is the agent's own unless something could not be removed (then 90); with `--mode strict` the run also fails when the agent left anything at all, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/).
 
 ## On your machine
 

@@ -1719,7 +1719,7 @@ fn run_quiet_clean_prints_nothing() {
     assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
     assert!(out.stdout.is_empty());
     assert_eq!(stderr_of(&out), "");
-    // Without --quiet a clean run is one line.
+    // Without --quiet a clean run prints its verdict and what was checked.
     let out = run_command(dir.path(), &work, &["--", "true"])
         .output()
         .unwrap();
