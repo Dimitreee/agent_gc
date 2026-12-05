@@ -2,7 +2,19 @@
 
 [![CI](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml/badge.svg)](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Dimitreee/agent_gc)](https://github.com/Dimitreee/agent_gc/releases/latest)
 
+Agent GC cleans up after coding agents and shows that it did.
+
 **Documentation:** https://dimitreee.github.io/agent_gc/
+
+## Run an agent and leave the place clean
+
+```sh
+agent-gc run -- claude -p "fix the failing test"
+```
+
+`agent-gc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. The exit status says whether the place is clean, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/).
+
+## On your machine
 
 Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP servers, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.
 
@@ -12,6 +24,8 @@ Agent GC is a small tray app for macOS and Linux that
 - **shows where it goes**: every plugin, skill, MCP server and hook, heaviest first, with notes like *duplicate*, *not connecting*, *unused 30 days*, *loaded while disabled*;
 - lets you **switch any of them off and back on**, or everything unused for 30 days at once — nothing is deleted, every config edit is backed up first. Once you turn on automatic mode, sources unused for 30 days are switched off for you, and each one can be brought back in one step;
 - **quietly cleans up** what agents leave behind: old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees, and the build caches (a cargo `target/`, say) of agent sessions that have ended. Everything it removes stays restorable for a while (temp files and build caches a day, the rest a week; orphaned processes are paused for an hour first).
+
+Agent GC looks only at what agents leave behind; for cleaning the rest of a Mac, Mole is a good general cleaner.
 
 Nothing leaves your machine. No telemetry, no network calls of its own. To look around it runs `git`, `ps` and, to count their tools, your configured stdio MCP servers (a repository's `.mcp.json` servers only in folders you trusted in Claude Code; remote servers are never contacted). A server started through `npx`/`uvx` may download its package, as it would in your agent. Opt-in features also run your own status line command (`limits`), `osascript`/`tmux` to type into a session you chose (`top`), and `launchctl`/`systemctl` for the login service (`auto on`).
 
@@ -60,6 +74,7 @@ The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee
 
 **https://dimitreee.github.io/agent_gc/**
 
+- [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/) — run an agent, end and delete what it left behind, report it with an exit status for CI
 - [Quick start](https://dimitreee.github.io/agent_gc/quick-start/) — install, see your own start cost, switch something off, in five minutes
 - [Start cost & context sources](https://dimitreee.github.io/agent_gc/features/start-cost/) — what the notes mean, switching off and back on, per-installation budget
 - [Repository budget](https://dimitreee.github.io/agent_gc/features/repo-budget/) — `.agent-gc.toml`: how many tokens a session in this repo should cost
