@@ -155,15 +155,24 @@ pub fn sweep_stale(base: &Path, alive: &dyn Fn(u32, u64) -> bool, now: SystemTim
 /// What existed before the run.
 pub struct Before {
     pub project: Option<PathBuf>,
-    /// The project's worktrees, main included. `None` when there is no
-    /// project or its worktree list could not be read: then no worktree is
-    /// ever taken as new.
+    /// The project's worktrees, main included, each both as git printed it
+    /// and in its canonical form when that could be resolved. `None` when
+    /// there is no project or its worktree list could not be read: then no
+    /// worktree is ever taken as new.
     pub worktrees: Option<BTreeSet<PathBuf>>,
     pub caches: BTreeSet<PathBuf>,
 }
 
 fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Whether a worktree path was listed before the run, in either form: as
+/// git printed it, or canonical. A directory that was missing before has
+/// only its printed form recorded, which may differ from its canonical form
+/// once it is back (a prefix through a symbolic link).
+fn listed_before(before: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    before.contains(path) || before.contains(&canonical(path))
 }
 
 pub fn before(cwd: &Path, home: &Path) -> Before {
@@ -177,7 +186,11 @@ pub fn before(cwd: &Path, home: &Path) -> Before {
     // A list that was read holds the main worktree at least; an empty one
     // means git failed.
     let rows = list(&project);
-    let worktrees = (!rows.is_empty()).then(|| rows.iter().map(|w| canonical(&w.path)).collect());
+    let worktrees = (!rows.is_empty()).then(|| {
+        rows.iter()
+            .flat_map(|w| [w.path.clone(), canonical(&w.path)])
+            .collect()
+    });
     let caches = find_caches(&project, home)
         .iter()
         .map(|p| canonical(p))
@@ -240,8 +253,11 @@ pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool
         .collect();
     let mut items = vec![];
     for w in all.iter().filter(|w| !w.main && !w.prunable) {
+        if listed_before(before, &w.path) {
+            continue;
+        }
         let path = canonical(&w.path);
-        if before.contains(&path) || !path.exists() {
+        if !path.exists() {
             continue;
         }
         let bytes = disk_usage(&path);
@@ -284,8 +300,8 @@ pub fn new_caches(b: &Before, home: &Path) -> Vec<Item> {
     let new_trees: Vec<PathBuf> = match &b.worktrees {
         Some(before) => list(project)
             .iter()
+            .filter(|w| !listed_before(before, &w.path))
             .map(|w| canonical(&w.path))
-            .filter(|p| !before.contains(p))
             .collect(),
         None => vec![],
     };
@@ -295,7 +311,12 @@ pub fn new_caches(b: &Before, home: &Path) -> Vec<Item> {
         .filter(|p| !b.caches.contains(p))
         .filter(|p| !new_trees.iter().any(|t| p.starts_with(t)))
         .filter(|p| match &b.worktrees {
-            Some(before) => !(in_linked_worktree(p) && !before.iter().any(|w| p.starts_with(w))),
+            Some(before) => {
+                !(in_linked_worktree(p)
+                    && !before
+                        .iter()
+                        .any(|w| p.starts_with(w) || p.starts_with(canonical(w))))
+            }
             None => true,
         })
         .map(|path| Item {
@@ -644,6 +665,70 @@ mod tests {
         let (_keep, good) = repo();
         let b = before(&good, tmp.path());
         assert!(b.worktrees.expect("the list was read").contains(&good));
+    }
+
+    /// A clean linked worktree that git lists through a symbolic link
+    /// (`link/wt`, where `link -> real`), and whose directory is missing
+    /// while `before` runs, so only the path as git prints it can be
+    /// recorded. `real` and `link` are made in `base`. Returns the
+    /// `Before`, the home, and the real path.
+    fn worktree_listed_through_a_link_and_missing_before(
+        repo: &Path,
+        base: &Path,
+    ) -> (Before, PathBuf, PathBuf) {
+        let parent = repo.parent().unwrap();
+        let real = base.join("real");
+        fs::create_dir(&real).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let wt = real.join("wt");
+        git(
+            repo,
+            &["worktree", "add", "-q", "-b", "wt", wt.to_str().unwrap()],
+        )
+        .unwrap();
+        // Git records the resolved path; an older git or a manual move
+        // leaves the path through the link, which is what git then prints.
+        fs::write(
+            repo.join(".git/worktrees/wt/gitdir"),
+            format!("{}\n", link.join("wt/.git").display()),
+        )
+        .unwrap();
+        assert!(list(repo).iter().any(|w| w.path == link.join("wt")));
+        let aside = real.join("wt-aside");
+        fs::rename(&wt, &aside).unwrap();
+        let home = parent.to_path_buf();
+        let b = before(repo, &home);
+        fs::rename(&aside, &wt).unwrap();
+        (b, home, wt)
+    }
+
+    #[test]
+    fn worktree_listed_before_through_a_link_is_never_new() {
+        let (_t, repo) = repo();
+        let (b, _home, wt) =
+            worktree_listed_through_a_link_and_missing_before(&repo, repo.parent().unwrap());
+        let (_g, graveyard) = graveyard();
+        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        assert!(items.is_empty(), "{items:?}");
+        assert!(wt.join("a.txt").exists());
+        assert!(graveyard.list().is_empty());
+    }
+
+    #[test]
+    fn new_cache_in_a_worktree_listed_before_through_a_link_is_listed() {
+        let (_t, repo) = repo();
+        let (b, home, wt) = worktree_listed_through_a_link_and_missing_before(&repo, &repo);
+        fs::create_dir(wt.join("target")).unwrap();
+        fs::write(
+            wt.join("target").join("CACHEDIR.TAG"),
+            format!("{CACHE_SIGNATURE}\n"),
+        )
+        .unwrap();
+        let items = new_caches(&b, &home);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].path, Some(wt.join("target")));
+        assert_eq!(items[0].outcome, Outcome::Kept);
     }
 
     #[test]
