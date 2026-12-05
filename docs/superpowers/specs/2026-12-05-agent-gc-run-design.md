@@ -1,6 +1,6 @@
 # `agent-gc run`: the guarantee for one run
 
-Date: 2026-12-05. Status: draft, waiting for the owner's approval.
+Date: 2026-12-05. Status: approved by the owner on 2026-12-05.
 Stage 1 of `2026-12-05-strategy-design.md`.
 
 ## Intent
@@ -45,7 +45,8 @@ and both processes it had detached were still running.
   exists nowhere else.
 - A run that fails because of something that was there before it started.
 - Ending a process that only looks like the run's. A process is ended only
-  when it is in the run's cgroup or carries the run's marker.
+  when it is a descendant of the wrapper (Linux) or carries the run's
+  marker.
 
 ## Approaches
 
@@ -77,15 +78,17 @@ What counts as "left":
    - `TMPDIR=<run dir>/tmp`.
    - `CLAUDE_CODE_TMPDIR=<run dir>/agent-tmp`: Claude Code keeps its
      per-session temp directory there instead of its usual root.
-   - On Linux, the child is put in a cgroup of its own when the wrapper is
-     allowed to make one.
+   - On Linux the wrapper first declares itself the reaper of its orphaned
+     descendants (`PR_SET_CHILD_SUBREAPER`): a process that detaches is
+     re-parented to the wrapper instead of to pid 1, so after the run every
+     descendant of the wrapper is the run's. No rights are needed.
 3. **Wait.** `SIGINT`, `SIGTERM` and `SIGHUP` received by the wrapper are
    passed to the child; the wrapper then waits for it and still does steps
    4 to 6. With `--timeout <duration>` the wrapper sends `SIGTERM` itself
    when the time is up, and `SIGKILL` ten seconds later.
 4. **Find what is left**, after the child has exited:
-   - processes: every member of the cgroup, or every process carrying the
-     marker; for each, the ports it listens on;
+   - processes: on Linux every descendant of the wrapper; elsewhere every
+     process carrying the marker; for each, the ports it listens on;
    - the run directory: what is in `tmp/` and `agent-tmp/`, with sizes;
    - worktrees of the project that were not there before;
    - tagged build caches under the project that were not there before.
@@ -96,15 +99,16 @@ What counts as "left":
 
 | Found | Whose it is | In `clean` and `strict` |
 |---|---|---|
-| Process in the cgroup or carrying the marker | the run's, exactly | `SIGTERM`, then `SIGKILL` after five seconds |
+| Descendant of the wrapper (Linux), or process carrying the marker | the run's, exactly | `SIGTERM`, then `SIGKILL` after five seconds |
 | Run directory (`tmp/`, `agent-tmp/`) | the run's, exactly | deleted outright, after the processes are gone |
 | New worktree, no work in it that exists nowhere else | the run's (it was not there before) | removed by the existing worktree rules, into quarantine |
 | New worktree with uncommitted or unpushed work | the run's, and a result | kept; counted as left |
 | New tagged build cache in a worktree the run made | the run's | goes with its worktree |
 | New tagged build cache in the main checkout | the run's, but the project may want it | listed; not removed, not counted as left |
 
-A new process that started during the run, belongs to the same user, and
-whose environment cannot be read is not ended. If its working directory is
+Where the boundary is the marker (not on Linux): a new process that
+started during the run, belongs to the same user, and whose environment
+cannot be read is not ended. If its working directory is
 inside the project or the run directory it is reported as left (attributed
 by place); otherwise it is counted under "could not be attributed".
 
@@ -175,7 +179,7 @@ JSON goes to the file named by `--report <path>`:
       "unattributed_processes": 0
     }
 
-- `boundary`: `cgroup` or `marker`.
+- `boundary`: `descendants` (Linux) or `marker`.
 - `verdict`: `clean` (nothing found), `cleaned` (found and removed),
   `left` (something stayed), `unknown`.
 - `outcome` of an item: `removed`, `left`, `kept` (listed, does not count).
@@ -196,8 +200,23 @@ JSON goes to the file named by `--report <path>`:
 - A headless run with a live background task did not exit in four
   minutes. Hence `--timeout`.
 
-Not measured: Linux (`/proc/<pid>/environ`, cgroups), `SIGTERM` to
-`claude -p`, Codex and Hermes.
+Measured on Linux after the approval (2026-12-05, kernel 6.12, plain
+Docker containers, as root and as uid 1000):
+
+- The marker is readable from `/proc/<pid>/environ` for every detached
+  process, system binaries included. A process started with `env -i` loses
+  it.
+- A cgroup cannot be made in a plain container (the cgroup file system is
+  read-only); it can only in a privileged one. Cgroups are therefore not
+  used in this version.
+- With `PR_SET_CHILD_SUBREAPER` set by the wrapper, all four detached
+  processes (`nohup`, `setsid`, double fork with `setsid`, `env -i`) were
+  children of the wrapper after the command exited, without any rights.
+  This is the boundary on Linux; it replaces the cgroup of the approved
+  draft and is exact where the marker is not.
+
+Not measured: a hosted CI runner, `SIGTERM` to `claude -p`, Codex and
+Hermes.
 
 ## Calls made by the author (not agreed, check them)
 
@@ -216,9 +235,9 @@ Not measured: Linux (`/proc/<pid>/environ`, cgroups), `SIGTERM` to
    the outer run matches by prefix, so both see their own.
 9. Ports are reported only for leftover processes; there is no
    before/after record of ports.
-10. Where no cgroup can be made, the report says `"boundary": "marker"`
-    and that a process which clears its environment is not seen. That
-    alone is not "unknown" and does not fail a run.
+10. Where the boundary is the marker (macOS), the report says
+    `"boundary": "marker"` and that a process which clears its environment
+    is not seen. That alone is not "unknown" and does not fail a run.
 11. No summary for GitHub Actions and no events yet: stage 4.
 12. The README's first line changes when this ships (strategy, call 6).
 
@@ -229,8 +248,6 @@ Not measured: Linux (`/proc/<pid>/environ`, cgroups), `SIGTERM` to
 - Reading a process's environment: `/proc/<pid>/environ` on Linux; on
   macOS whatever `sysinfo` or `sysctl` gives for the same user. `Proc` in
   `crates/core/src/procs.rs` has no environment today.
-- How the cgroup is made on Linux (a child of the wrapper's own cgroup
-  where it is delegated), and what is tried before falling back.
 - Listening ports of a process on each system.
 - Whether watching the process table during the run is worth adding on
   macOS to attribute what hides its environment.
@@ -239,6 +256,3 @@ Not measured: Linux (`/proc/<pid>/environ`, cgroups), `SIGTERM` to
 - Temp-directory variables for Codex and Hermes, if they have them.
 - Tests: the wrapper is driven with small real child programs
   (`crates/core/src/testchild.rs` exists for this), not with an agent.
-- **To measure on Linux before the plan is final**: that the marker is
-  readable for detached processes, and that a cgroup can be made in a
-  common CI runner and in a plain container.
