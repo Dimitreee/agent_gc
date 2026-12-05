@@ -150,11 +150,10 @@ pub fn platform_boundary() -> Boundary {
 
 pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Found {
     let mut found = Found::default();
-    if rule.wrapper <= 1 {
-        return found;
-    }
     let excluded = |pid: u32| pid == 0 || pid == 1 || pid == rule.wrapper;
     match rule.boundary {
+        // As pid 1 every orphan of the system would be a descendant.
+        Boundary::Descendants if rule.wrapper <= 1 => {}
         Boundary::Descendants => {
             let mut children: HashMap<u32, Vec<&Seen>> = HashMap::new();
             for s in after {
@@ -167,6 +166,12 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
                     if !visited.insert(s.proc.pid) {
                         continue;
                     }
+                    // A child the wrapper's process already had before the
+                    // run (`service & exec agent-gc run …`) is not the run's,
+                    // and neither is what hangs below it.
+                    if before.contains(&(s.proc.pid, s.proc.start_time)) {
+                        continue;
+                    }
                     if !excluded(s.proc.pid) {
                         stack.push(s.proc.pid);
                         found.ours.push(s.proc.clone());
@@ -174,7 +179,7 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
                 }
             }
         }
-        Boundary::Marker if rule.run_id.is_empty() => {}
+        Boundary::Marker if rule.run_id.is_empty() || rule.wrapper == 0 => {}
         Boundary::Marker => {
             for s in after.iter().filter(|s| !excluded(s.proc.pid)) {
                 match &s.marker {
@@ -280,6 +285,36 @@ mod tests {
             let found = classify(&HashSet::new(), &after, &r);
             assert!(found.ours.is_empty());
         }
+    }
+
+    #[test]
+    fn a_child_the_wrapper_had_before_is_not_ours_nor_its_children() {
+        let after = vec![
+            // Started before the run (in `before`), with a child of its own.
+            seen(101, 100, 900, EnvRead::Absent, "/"),
+            seen(102, 101, 1001, EnvRead::Absent, "/"),
+            // A sibling started during the run.
+            seen(103, 100, 1001, EnvRead::Absent, "/"),
+        ];
+        let mut known = HashSet::new();
+        known.insert((101, 900));
+        let found = classify(&known, &after, &rule(Boundary::Descendants, &[]));
+        assert_eq!(pids(&found.ours), vec![103]);
+    }
+
+    #[test]
+    fn as_pid_1_the_marker_boundary_still_finds_marked_processes() {
+        let after = vec![
+            seen(1, 0, 1000, EnvRead::Value("ab12".into()), "/"),
+            seen(7, 1, 1001, EnvRead::Value("ab12".into()), "/"),
+            seen(8, 1, 1001, EnvRead::Value("zz99".into()), "/"),
+        ];
+        let mut r = rule(Boundary::Marker, &[]);
+        r.wrapper = 1;
+        let found = classify(&HashSet::new(), &after, &r);
+        assert_eq!(pids(&found.ours), vec![7]);
+        r.wrapper = 0;
+        assert!(classify(&HashSet::new(), &after, &r).ours.is_empty());
     }
 
     #[test]

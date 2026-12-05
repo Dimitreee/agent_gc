@@ -9,10 +9,11 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 
+use super::boundary::{owns, EnvRead, Seen};
 use super::{Item, Kind, Outcome};
 use crate::artifacts::{disk_usage, find_caches, in_linked_worktree};
 use crate::budget::repo_root;
-use crate::gc::graveyard::Graveyard;
+use crate::gc::graveyard::{Graveyard, PutError};
 use crate::model::GarbageKind;
 use crate::worktrees::{holds_work, list};
 
@@ -206,14 +207,19 @@ fn count_entries(dir: &Path) -> usize {
     fs::read_dir(dir).map_or(0, |d| d.flatten().count())
 }
 
-/// Measure and (with `act`) delete the run directory. `None` when the agent
-/// left nothing in either folder; the empty directory is deleted then.
-pub fn temp_item(dir: &RunDir, act: bool) -> Option<Item> {
+/// Measure and (with `act`) delete the run directory. While a process of
+/// the run is left it is kept, even when empty: it is that process's
+/// `TMPDIR`. `None` when the agent left nothing in either folder; the empty
+/// directory is then deleted, unless it is kept.
+pub fn temp_item(dir: &RunDir, act: bool, process_left: bool) -> Option<Item> {
     let entries = count_entries(&dir.tmp) + count_entries(&dir.agent_tmp);
     if entries == 0 {
-        let _ = fs::remove_dir_all(&dir.root);
+        if !process_left {
+            let _ = fs::remove_dir_all(&dir.root);
+        }
         return None;
     }
+    let act = act && !process_left;
     let bytes = disk_usage(&dir.tmp) + disk_usage(&dir.agent_tmp);
     let (outcome, error) = if act {
         match fs::remove_dir_all(&dir.root) {
@@ -234,12 +240,60 @@ pub fn temp_item(dir: &RunDir, act: bool) -> Option<Item> {
         bytes: Some(bytes),
         entries: Some(entries),
         error,
+        reason: None,
     })
 }
 
-/// New linked worktrees. One that holds work is left alone; a clean one is
-/// moved into the graveyard (with `act`), the same way the cleaner does it.
-pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool) -> Vec<Item> {
+/// What `new_worktrees` may consult besides the project.
+pub struct WorktreeContext<'a> {
+    pub graveyard: &'a Graveyard,
+    pub ttl: Duration,
+    /// False in report mode: nothing is moved.
+    pub act: bool,
+    /// The last snapshot of the process table.
+    pub processes: &'a [Seen],
+    /// The marker of this run.
+    pub run_id: &'a str,
+    pub wrapper: u32,
+    /// Where run directories are made.
+    pub base: &'a Path,
+    /// Whether a process with this pid and start time is alive.
+    pub alive: &'a dyn Fn(u32, u64) -> bool,
+}
+
+/// Whether another run is in progress in the same base: a run directory
+/// whose owner is a live process other than this wrapper.
+fn another_run_in_progress(c: &WorktreeContext) -> bool {
+    let Ok(entries) = fs::read_dir(c.base) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        is_run_id(&entry.file_name().to_string_lossy())
+            && read_owner(&entry.path())
+                .is_some_and(|(pid, start)| pid != c.wrapper && (c.alive)(pid, start))
+    })
+}
+
+/// Whether a live process that is not this run's works inside `path`.
+fn a_stranger_works_in(c: &WorktreeContext, path: &Path) -> bool {
+    c.processes.iter().any(|s| {
+        let ours =
+            s.proc.pid == c.wrapper || matches!(&s.marker, EnvRead::Value(v) if owns(v, c.run_id));
+        !ours
+            && s.proc
+                .cwd
+                .as_ref()
+                .is_some_and(|cwd| canonical(cwd).starts_with(path))
+    })
+}
+
+/// New linked worktrees, and what happens to each, in this order: locked,
+/// holding work, a process of someone else working in it: left; another
+/// run in progress in the same base: kept (it may be that run's); report
+/// mode: left; otherwise moved into the graveyard, the same way the
+/// cleaner does it. One on another file system than the graveyard is left
+/// without an error.
+pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
     let (Some(project), Some(before)) = (&b.project, &b.worktrees) else {
         return vec![];
     };
@@ -251,6 +305,7 @@ pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool
         .map(|w| canonical(&w.path))
         .into_iter()
         .collect();
+    let mut other_run: Option<bool> = None;
     let mut items = vec![];
     for w in all.iter().filter(|w| !w.main && !w.prunable) {
         if listed_before(before, &w.path) {
@@ -261,18 +316,33 @@ pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool
             continue;
         }
         let bytes = disk_usage(&path);
-        let (outcome, error) = if !act || w.locked {
-            (Outcome::Left, None)
+        let left = |reason: &str| (Outcome::Left, None, Some(reason.to_string()));
+        // The check for work sits right next to the move.
+        let (outcome, error, reason) = if w.locked {
+            left("locked")
+        } else if holds_work(&path) {
+            left("has work that exists nowhere else")
+        } else if a_stranger_works_in(c, &path) {
+            left("a process is working in it")
+        } else if *other_run.get_or_insert_with(|| another_run_in_progress(c)) {
+            (
+                Outcome::Kept,
+                None,
+                Some("another run is in progress; it may be that run's".to_string()),
+            )
+        } else if !c.act {
+            left("report mode")
         } else {
             let label = format!("worktree of a run · {}", path.display());
-            // The check for work sits right next to the move.
-            if holds_work(&path) {
-                (Outcome::Left, None)
-            } else {
-                match graveyard.put_path(GarbageKind::Worktree, &path, &label, ttl, &repos) {
-                    Ok(_) => (Outcome::Removed, None),
-                    Err(e) => (Outcome::Left, Some(e.to_string())),
+            match c
+                .graveyard
+                .put_path(GarbageKind::Worktree, &path, &label, c.ttl, &repos)
+            {
+                Ok(_) => (Outcome::Removed, None, None),
+                Err(PutError::CrossDevice) => {
+                    left("on another file system than the quarantine; not moved")
                 }
+                Err(e) => (Outcome::Left, Some(e.to_string()), None),
             }
         };
         items.push(Item {
@@ -286,6 +356,7 @@ pub fn new_worktrees(b: &Before, graveyard: &Graveyard, ttl: Duration, act: bool
             bytes: Some(bytes),
             entries: None,
             error,
+            reason,
         });
     }
     items
@@ -330,6 +401,7 @@ pub fn new_caches(b: &Before, home: &Path) -> Vec<Item> {
             path: Some(path),
             entries: None,
             error: None,
+            reason: None,
         })
         .collect()
 }
@@ -369,6 +441,7 @@ mod tests {
     use super::*;
     use crate::artifacts::CACHE_SIGNATURE;
     use crate::gc::graveyard::TTL_FILES;
+    use crate::run::boundary::{EnvRead, Seen};
     use crate::worktrees::git;
     use std::time::Duration;
 
@@ -430,7 +503,7 @@ mod tests {
         fs::write(dir.tmp.join("a"), "0123456789").unwrap();
         fs::create_dir(dir.agent_tmp.join("s")).unwrap();
         fs::write(dir.agent_tmp.join("s/b"), "x").unwrap();
-        let item = temp_item(&dir, true).unwrap();
+        let item = temp_item(&dir, true, false).unwrap();
         assert_eq!(item.kind, Kind::Temp);
         assert_eq!(item.entries, Some(2));
         assert!(item.bytes.unwrap() > 0);
@@ -442,7 +515,7 @@ mod tests {
     fn temp_item_in_report_mode_keeps_the_directory() {
         let (_base, dir) = run_dir();
         fs::write(dir.tmp.join("a"), "x").unwrap();
-        let item = temp_item(&dir, false).unwrap();
+        let item = temp_item(&dir, false, false).unwrap();
         assert_eq!(item.outcome, Outcome::Left);
         assert_eq!(item.error, None);
         assert!(dir.tmp.join("a").exists());
@@ -451,8 +524,27 @@ mod tests {
     #[test]
     fn empty_run_dir_is_deleted_and_gives_no_item() {
         let (_base, dir) = run_dir();
-        assert!(temp_item(&dir, false).is_none());
+        assert!(temp_item(&dir, false, false).is_none());
         assert!(!dir.root.exists());
+    }
+
+    #[test]
+    fn empty_run_dir_stays_while_a_process_of_the_run_is_left() {
+        for act in [true, false] {
+            let (_base, dir) = run_dir();
+            assert!(temp_item(&dir, act, true).is_none());
+            assert!(dir.tmp.is_dir(), "act {act}: the directory was deleted");
+        }
+    }
+
+    #[test]
+    fn a_run_dir_with_files_stays_while_a_process_of_the_run_is_left() {
+        let (_base, dir) = run_dir();
+        fs::write(dir.tmp.join("a"), "x").unwrap();
+        let item = temp_item(&dir, true, true).unwrap();
+        assert_eq!(item.outcome, Outcome::Left);
+        assert_eq!(item.error, None);
+        assert!(dir.tmp.join("a").exists());
     }
 
     #[test]
@@ -541,12 +633,177 @@ mod tests {
         let wt = add_worktree(&repo, "feature");
         git(&repo, &["worktree", "lock", wt.to_str().unwrap()]).unwrap();
         let (_g, graveyard) = graveyard();
-        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        let items = new_worktrees(&b, &context(&graveyard, true));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].outcome, Outcome::Left);
         assert_eq!(items[0].error, None);
         assert!(wt.exists());
         assert!(graveyard.list().is_empty());
+    }
+
+    /// What `new_worktrees` may consult in a test: no process, no other
+    /// run, nothing alive.
+    fn context(graveyard: &Graveyard, act: bool) -> WorktreeContext<'_> {
+        WorktreeContext {
+            graveyard,
+            ttl: TTL_FILES,
+            act,
+            processes: &[],
+            run_id: "ab12cd34",
+            wrapper: 1,
+            base: Path::new("/no/such/base"),
+            alive: &|_, _| false,
+        }
+    }
+
+    fn seen_in(cwd: &Path, marker: EnvRead) -> Seen {
+        Seen {
+            proc: crate::procs::Proc {
+                pid: 3_999_999,
+                ppid: 1,
+                name: "x".into(),
+                cmdline: "x".into(),
+                start_time: 1,
+                cwd: Some(cwd.to_path_buf()),
+                rss: 0,
+                stopped: false,
+            },
+            uid: Some(0),
+            marker,
+        }
+    }
+
+    /// A repository with one new clean linked worktree made after `before`.
+    fn with_a_new_worktree() -> (tempfile::TempDir, Before, PathBuf) {
+        let (t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        let b = before(&repo, &home);
+        let wt = add_worktree(&repo, "feature");
+        (t, b, wt)
+    }
+
+    fn only(items: Vec<Item>) -> Item {
+        assert_eq!(items.len(), 1, "{items:?}");
+        items.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn new_worktree_reasons() {
+        // Locked, and holding work: left, each with its reason.
+        let (_t, repo) = repo();
+        let home = repo.parent().unwrap().to_path_buf();
+        let b = before(&repo, &home);
+        let locked = add_worktree(&repo, "locked");
+        git(&repo, &["worktree", "lock", locked.to_str().unwrap()]).unwrap();
+        let work = add_worktree(&repo, "work");
+        fs::write(work.join("new.txt"), "work").unwrap();
+        let (_g, graveyard) = graveyard();
+        let items = new_worktrees(&b, &context(&graveyard, true));
+        let reason = |path: &Path| {
+            let i = items
+                .iter()
+                .find(|i| i.path.as_deref() == Some(path))
+                .unwrap();
+            assert_eq!(i.outcome, Outcome::Left, "{i:?}");
+            assert_eq!(i.error, None, "{i:?}");
+            i.reason.clone().unwrap()
+        };
+        assert_eq!(reason(&locked), "locked");
+        assert_eq!(reason(&work), "has work that exists nowhere else");
+        assert!(graveyard.list().is_empty());
+    }
+
+    #[test]
+    fn a_new_worktree_a_stranger_works_in_is_left() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let processes = [seen_in(&wt.join("src"), EnvRead::Absent)];
+        let c = WorktreeContext {
+            processes: &processes,
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Left);
+        assert_eq!(item.reason.as_deref(), Some("a process is working in it"));
+        assert_eq!(item.error, None);
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_process_of_this_run_working_in_a_new_worktree_does_not_keep_it() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let processes = [seen_in(&wt, EnvRead::Value("ab12cd34".into()))];
+        let c = WorktreeContext {
+            processes: &processes,
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
+        assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_new_worktree_is_kept_while_another_run_is_in_progress() {
+        use crate::procs::ProcessTable;
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        // Another run directory, owned by this test process: alive.
+        let base = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let start = crate::procs::SystemProcesses
+            .list_light()
+            .into_iter()
+            .find(|p| p.pid == me)
+            .unwrap()
+            .start_time;
+        make(base.path(), "0123abcd", me, start).unwrap();
+        let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
+        let c = WorktreeContext {
+            base: base.path(),
+            alive: &alive,
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Kept, "{item:?}");
+        assert_eq!(
+            item.reason.as_deref(),
+            Some("another run is in progress; it may be that run's")
+        );
+        assert!(wt.exists());
+        // The same directory owned by this run's own wrapper does not count.
+        let c = WorktreeContext {
+            base: base.path(),
+            alive: &alive,
+            wrapper: me,
+            ..context(&graveyard, true)
+        };
+        assert_eq!(only(new_worktrees(&b, &c)).outcome, Outcome::Removed);
+    }
+
+    #[test]
+    fn report_mode_leaves_a_new_worktree() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let item = only(new_worktrees(&b, &context(&graveyard, false)));
+        assert_eq!(item.outcome, Outcome::Left);
+        assert_eq!(item.reason.as_deref(), Some("report mode"));
+        assert!(wt.exists());
+    }
+
+    #[test]
+    fn a_new_worktree_on_another_file_system_is_left_without_an_error() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let g = tempfile::tempdir().unwrap();
+        let graveyard = Graveyard::cross_device(g.path().join("graveyard"));
+        let item = only(new_worktrees(&b, &context(&graveyard, true)));
+        assert_eq!(item.outcome, Outcome::Left);
+        assert_eq!(item.error, None, "{item:?}");
+        assert_eq!(
+            item.reason.as_deref(),
+            Some("on another file system than the quarantine; not moved")
+        );
+        assert!(wt.exists());
     }
 
     fn graveyard() -> (tempfile::TempDir, Graveyard) {
@@ -562,7 +819,7 @@ mod tests {
         let b = before(&repo, &home);
         let wt = add_worktree(&repo, "feature");
         let (_g, graveyard) = graveyard();
-        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        let items = new_worktrees(&b, &context(&graveyard, true));
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, Kind::Worktree);
         assert_eq!(items[0].outcome, Outcome::Removed, "{:?}", items[0].error);
@@ -578,7 +835,7 @@ mod tests {
         let wt = add_worktree(&repo, "feature");
         fs::write(wt.join("new.txt"), "work").unwrap();
         let (_g, graveyard) = graveyard();
-        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        let items = new_worktrees(&b, &context(&graveyard, true));
         assert_eq!(items[0].outcome, Outcome::Left);
         assert_eq!(items[0].error, None);
         assert!(wt.exists());
@@ -591,7 +848,7 @@ mod tests {
         add_worktree(&repo, "old");
         let b = before(&repo, &home);
         let (_g, graveyard) = graveyard();
-        assert!(new_worktrees(&b, &graveyard, TTL_FILES, true).is_empty());
+        assert!(new_worktrees(&b, &context(&graveyard, true)).is_empty());
     }
 
     #[test]
@@ -648,7 +905,7 @@ mod tests {
             caches: BTreeSet::new(),
         };
         let (_g, graveyard) = graveyard();
-        assert!(new_worktrees(&b, &graveyard, TTL_FILES, true).is_empty());
+        assert!(new_worktrees(&b, &context(&graveyard, true)).is_empty());
         assert!(old.exists());
         assert!(graveyard.list().is_empty());
     }
@@ -709,7 +966,7 @@ mod tests {
         let (b, _home, wt) =
             worktree_listed_through_a_link_and_missing_before(&repo, repo.parent().unwrap());
         let (_g, graveyard) = graveyard();
-        let items = new_worktrees(&b, &graveyard, TTL_FILES, true);
+        let items = new_worktrees(&b, &context(&graveyard, true));
         assert!(items.is_empty(), "{items:?}");
         assert!(wt.join("a.txt").exists());
         assert!(graveyard.list().is_empty());

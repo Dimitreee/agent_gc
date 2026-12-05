@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::boundary::{classify, Rule, RunTable};
+use super::boundary::{classify, Rule, RunTable, Seen};
 use super::{Boundary, Ended, Item, Kind, Outcome};
 use crate::procs::{self, Proc, SystemProcesses};
 
@@ -189,6 +189,12 @@ pub fn start_and_wait(s: &Start) -> Ended {
         pass_on_signals(pid);
         let now = Instant::now();
         if timed_out.is_none() && deadline.is_some_and(|d| now >= d) {
+            // A child that ended by itself since the last look did not
+            // time out.
+            if let Some(ended) = ended_by_now(&mut child, s.reap_adopted) {
+                clear_flags();
+                return ended_from(None, ended);
+            }
             procs::signal(pid, libc::SIGTERM);
             timed_out = Some(now);
         }
@@ -213,7 +219,7 @@ fn ended_from(timed_out: Option<Instant>, waited: Waited) -> Ended {
     let status = match waited {
         Waited::Done(status) => status,
         Waited::Running | Waited::Lost => {
-            eprintln!("agent-gc: the exit status of the command was lost");
+            note_lost_status();
             return Ended::Exited(125);
         }
     };
@@ -222,9 +228,26 @@ fn ended_from(timed_out: Option<Instant>, waited: Waited) -> Ended {
         (None, Some(code), _) => Ended::Exited(code),
         (None, None, Some(sig)) => Ended::Signaled(sig),
         (None, None, None) => {
-            eprintln!("agent-gc: the exit status of the command was lost");
+            note_lost_status();
             Ended::Exited(125)
         }
+    }
+}
+
+/// One line on standard error; a closed or broken stream is ignored, since
+/// a panic here would replace the status with 101.
+fn note_lost_status() {
+    use std::io::Write as _;
+    let _ = std::io::stderr()
+        .lock()
+        .write_all(b"agent-gc: the exit status of the command was lost\n");
+}
+
+/// The child's end when it has ended, looked at once more.
+fn ended_by_now(child: &mut Child, reap_adopted: bool) -> Option<Waited> {
+    match poll(child, reap_adopted) {
+        Waited::Running => None,
+        ended => Some(ended),
     }
 }
 
@@ -275,36 +298,77 @@ fn process_item(p: &Proc, outcome: Outcome, attributed_by: &str, ports: Vec<u16>
         bytes: None,
         entries: None,
         error: None,
+        reason: None,
     }
 }
 
+/// How long a process gets between SIGTERM and SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(5);
+const TERM_POLL: Duration = Duration::from_millis(200);
+
+/// Ends every target in one loop, without a thread per process: SIGTERM
+/// to each that is still the same process (pid and start time), then a
+/// look every 200 ms for up to five seconds, then SIGKILL to each still
+/// alive whose identity is checked once more. A pid whose start time
+/// changed belongs to another process and is never signalled. Returns the
+/// errors by `(pid, start time)`.
+fn end_all(targets: &[(u32, u64)]) -> Vec<((u32, u64), String)> {
+    use procs::ProcessTable;
+    let same = |pid: u32, start: u64| SystemProcesses.alive(pid, start);
+    let mut errors = vec![];
+    let mut waiting: Vec<(u32, u64)> = vec![];
+    for &(pid, start) in targets {
+        if !same(pid, start) {
+            continue;
+        }
+        if procs::signal(pid, libc::SIGTERM) {
+            waiting.push((pid, start));
+        } else {
+            errors.push(((pid, start), format!("process {pid} cannot be signalled")));
+        }
+    }
+    let until = Instant::now() + TERM_GRACE;
+    while !waiting.is_empty() && Instant::now() < until {
+        std::thread::sleep(TERM_POLL);
+        waiting.retain(|&(pid, start)| same(pid, start));
+    }
+    for (pid, start) in waiting {
+        if same(pid, start) {
+            procs::signal(pid, libc::SIGKILL);
+        }
+    }
+    errors
+}
+
 /// Finds the run's processes and, when `act`, ends them: SIGTERM, then
-/// SIGKILL after five seconds, several at a time. Finding and ending is
-/// repeated, at most five rounds, so that what a process starts while it
-/// ends is ended too. Processes attributed only by place are reported as
-/// left and never signalled. Returns the items and how many processes
-/// could not be attributed.
+/// SIGKILL after five seconds. Finding and ending is repeated, at most
+/// five rounds, so that what a process starts while it ends is ended too.
+/// Processes attributed only by place are reported as left and never
+/// signalled; only those still there at the end are reported. With
+/// `reap`, ended children are reaped before each look (the wrapper adopts
+/// the run's orphans under the descendants boundary or as pid 1). Returns
+/// the items, how many processes could not be attributed, and the last
+/// snapshot of the process table.
 pub fn end_processes(
     table: &dyn RunTable,
     before: &HashSet<(u32, u64)>,
     rule: &Rule,
     act: bool,
-) -> (Vec<Item>, usize) {
+    reap: bool,
+) -> (Vec<Item>, usize, Vec<Seen>) {
     let attributed_by = match rule.boundary {
         Boundary::Descendants => "descendants",
         Boundary::Marker => "marker",
     };
-    if rule.boundary == Boundary::Descendants {
+    if reap {
         reap_ended_children();
     }
-    let first = classify(before, &table.snapshot(), rule);
+    let mut rows = table.snapshot();
+    let first = classify(before, &rows, rule);
     let unattributed = first.unattributed;
-    let by_place: Vec<Item> = first
-        .by_place
-        .iter()
-        .map(|p| process_item(p, Outcome::Left, "place", vec![]))
-        .collect();
+    let place_item = |p: &Proc| process_item(p, Outcome::Left, "place", vec![]);
     if !act {
+        let by_place: Vec<Item> = first.by_place.iter().map(place_item).collect();
         let mut items: Vec<Item> = first
             .ours
             .iter()
@@ -318,7 +382,7 @@ pub fn end_processes(
             })
             .collect();
         items.extend(by_place);
-        return (items, unattributed);
+        return (items, unattributed, rows);
     }
     // Keyed by (pid, start time) so that a reused pid is a new item.
     let mut ended: BTreeMap<(u32, u64), Item> = BTreeMap::new();
@@ -337,32 +401,17 @@ pub fn end_processes(
                 )
             });
         }
-        let errors: Vec<(u32, u64, String)> = std::thread::scope(|scope| {
-            let workers: Vec<_> = found
-                .iter()
-                .map(|p| {
-                    let (pid, start) = (p.pid, p.start_time);
-                    scope.spawn(move || {
-                        procs::terminate(&SystemProcesses, pid, start)
-                            .err()
-                            .map(|e| (pid, start, e.to_string()))
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .filter_map(|w| w.join().ok().flatten())
-                .collect()
-        });
-        for (pid, start, error) in errors {
-            if let Some(item) = ended.get_mut(&(pid, start)) {
+        let targets: Vec<(u32, u64)> = found.iter().map(|p| (p.pid, p.start_time)).collect();
+        for (key, error) in end_all(&targets) {
+            if let Some(item) = ended.get_mut(&key) {
                 item.error = Some(error);
             }
         }
-        if rule.boundary == Boundary::Descendants {
+        if reap {
             reap_ended_children();
         }
-        found = classify(before, &table.snapshot(), rule).ours;
+        rows = table.snapshot();
+        found = classify(before, &rows, rule).ours;
     }
     let still: HashSet<(u32, u64)> = found.iter().map(|p| (p.pid, p.start_time)).collect();
     for p in &found {
@@ -384,14 +433,26 @@ pub fn end_processes(
             item
         })
         .collect();
-    items.extend(by_place);
-    (items, unattributed)
+    // A process found by place may have ended with the processes it hung
+    // under: only one still there, the same one, is reported as left.
+    let present: HashSet<(u32, u64)> = rows
+        .iter()
+        .map(|s| (s.proc.pid, s.proc.start_time))
+        .collect();
+    items.extend(
+        first
+            .by_place
+            .iter()
+            .filter(|p| present.contains(&(p.pid, p.start_time)))
+            .map(place_item),
+    );
+    (items, unattributed, rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::boundary::{classify, SystemRunTable, MARKER_VARIABLE};
+    use crate::run::boundary::{classify, EnvRead, Seen, SystemRunTable, MARKER_VARIABLE};
     use crate::run::testing::{
         alive, launch_leftover, marker_rule as rule, ours, unique_marker, Sweep, DISPOSITIONS,
         HELPER,
@@ -584,12 +645,75 @@ mod tests {
         );
     }
 
+    /// The first snapshot holds a marked process and a hidden one working in
+    /// the place; every later snapshot is empty: both are gone. Neither pid
+    /// is a real process of this test, so nothing is signalled.
+    struct GoneAfterFirst(std::sync::atomic::AtomicUsize);
+    impl RunTable for GoneAfterFirst {
+        fn snapshot(&self) -> Vec<Seen> {
+            if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+                return vec![];
+            }
+            let row = |pid: u32, marker: EnvRead| Seen {
+                proc: Proc {
+                    pid,
+                    ppid: 1,
+                    name: "x".into(),
+                    cmdline: "x".into(),
+                    start_time: u64::MAX / 2,
+                    cwd: Some("/work/project".into()),
+                    rss: 0,
+                    stopped: false,
+                },
+                uid: Some(unsafe { libc::geteuid() }),
+                marker,
+            };
+            vec![
+                row(3_999_998, EnvRead::Value("gone-run".into())),
+                row(3_999_999, EnvRead::Unreadable),
+            ]
+        }
+    }
+
+    #[test]
+    fn a_process_found_by_place_that_went_away_is_not_reported() {
+        let places = [std::path::PathBuf::from("/work/project")];
+        let mut r = rule("gone-run");
+        r.places = &places;
+        let table = GoneAfterFirst(std::sync::atomic::AtomicUsize::new(0));
+        let (items, _, _) = end_processes(&table, &HashSet::new(), &r, true, false);
+        let pids: Vec<Option<u32>> = items.iter().map(|i| i.pid).collect();
+        assert_eq!(pids, vec![Some(3_999_998)], "{items:?}");
+        assert_eq!(items[0].outcome, Outcome::Removed);
+        // In report mode nothing is ended: the single snapshot stands.
+        let table = GoneAfterFirst(std::sync::atomic::AtomicUsize::new(0));
+        let (items, _, _) = end_processes(&table, &HashSet::new(), &r, false, false);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items.iter().all(|i| i.outcome == Outcome::Left));
+    }
+
+    #[test]
+    fn a_child_that_ended_by_the_deadline_is_not_timed_out() {
+        let mut child = Command::new("sh").args(["-c", "exit 5"]).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        match ended_by_now(&mut child, false) {
+            Some(Waited::Done(status)) => assert_eq!(status.code(), Some(5)),
+            _ => panic!("the ended child was not seen"),
+        }
+    }
+
     #[test]
     fn detached_leftover_is_found_and_ended() {
         let marker = unique_marker();
         let _sweep = Sweep(marker.clone());
         leave_behind(&marker, "sleep");
-        let (items, _) = end_processes(&SystemRunTable, &HashSet::new(), &rule(&marker), true);
+        let (items, _, _) = end_processes(
+            &SystemRunTable,
+            &HashSet::new(),
+            &rule(&marker),
+            true,
+            false,
+        );
         assert_eq!(items.len(), 1, "{items:?}");
         let item = &items[0];
         assert_eq!(item.kind, Kind::Process);
@@ -606,7 +730,13 @@ mod tests {
         let marker = unique_marker();
         let _sweep = Sweep(marker.clone());
         leave_behind(&marker, "sleep");
-        let (items, _) = end_processes(&SystemRunTable, &HashSet::new(), &rule(&marker), false);
+        let (items, _, _) = end_processes(
+            &SystemRunTable,
+            &HashSet::new(),
+            &rule(&marker),
+            false,
+            false,
+        );
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].outcome, Outcome::Left);
         assert_eq!(items[0].error, None);
@@ -618,7 +748,13 @@ mod tests {
         let marker = unique_marker();
         let _sweep = Sweep(marker.clone());
         leave_behind(&marker, "ignore-term");
-        let (items, _) = end_processes(&SystemRunTable, &HashSet::new(), &rule(&marker), true);
+        let (items, _, _) = end_processes(
+            &SystemRunTable,
+            &HashSet::new(),
+            &rule(&marker),
+            true,
+            false,
+        );
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(items[0].outcome, Outcome::Removed);
         assert!(!alive(items[0].pid.unwrap()));
@@ -629,7 +765,13 @@ mod tests {
         let marker = unique_marker();
         let _sweep = Sweep(marker.clone());
         leave_behind(&marker, "respawn");
-        let (items, _) = end_processes(&SystemRunTable, &HashSet::new(), &rule(&marker), true);
+        let (items, _, _) = end_processes(
+            &SystemRunTable,
+            &HashSet::new(),
+            &rule(&marker),
+            true,
+            false,
+        );
         assert!(
             items.len() >= 2,
             "the respawned process was missed: {items:?}"

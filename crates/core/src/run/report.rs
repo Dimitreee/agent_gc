@@ -89,16 +89,16 @@ fn item_line(i: &Item) -> String {
             ("temp", detail, action)
         }
         Kind::Worktree => {
-            let action = if removed {
-                "quarantined"
-            } else {
-                "left (has work or is locked)"
+            let word = match i.outcome {
+                Outcome::Removed => "quarantined",
+                Outcome::Left => "left",
+                Outcome::Kept => "kept",
             };
-            (
-                "worktree",
-                format!("{}  {}", bytes(), path()),
-                action.to_string(),
-            )
+            let action = match (&i.reason, removed) {
+                (Some(reason), false) => format!("{word}: {reason}"),
+                _ => word.to_string(),
+            };
+            ("worktree", format!("{}  {}", bytes(), path()), action)
         }
         Kind::Cache => (
             "cache",
@@ -200,6 +200,7 @@ mod tests {
             bytes: None,
             entries: None,
             error: None,
+            reason: None,
         }
     }
 
@@ -427,5 +428,31 @@ mod tests {
             first_line(&r),
             "agent-gc run 7f3a01bc: left 1 process, 1 directory — left in place"
         );
+    }
+
+    #[test]
+    fn a_worktree_line_says_why_it_was_left_or_kept() {
+        let tree = |outcome: Outcome, reason: Option<&str>, error: Option<&str>| {
+            let mut i = item(Kind::Worktree, outcome);
+            i.path = Some(PathBuf::from("/work/wt"));
+            i.bytes = Some(2048);
+            i.reason = reason.map(str::to_string);
+            i.error = error.map(str::to_string);
+            item_line(&i)
+        };
+        let line = tree(
+            Outcome::Left,
+            Some("has work that exists nowhere else"),
+            None,
+        );
+        assert!(
+            line.ends_with("left: has work that exists nowhere else"),
+            "{line}"
+        );
+        let line = tree(Outcome::Kept, Some("another run is in progress"), None);
+        assert!(line.ends_with("kept: another run is in progress"), "{line}");
+        let line = tree(Outcome::Left, None, Some("permission denied"));
+        assert!(line.ends_with("left (permission denied)"), "{line}");
+        assert!(tree(Outcome::Removed, None, None).ends_with("quarantined"));
     }
 }

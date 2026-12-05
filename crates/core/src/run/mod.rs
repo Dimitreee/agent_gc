@@ -98,6 +98,9 @@ pub struct Item {
     pub entries: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why something was left or kept, when the outcome alone does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// The machine-readable result of a run.
@@ -135,13 +138,14 @@ pub fn verdict(items: &[Item], unknown: &[String]) -> Verdict {
 }
 
 /// The status `agent-gc run` exits with. The agent's own status always
-/// wins; otherwise 90 (left) is decided before 91 (unknown).
+/// wins; otherwise 90 (left) is decided before 91 (something could not be
+/// checked: `unknown` holds a reason, whatever the verdict).
 pub fn exit_status(
     ended: &Ended,
     mode: Mode,
     on_unknown: OnUnknown,
     items: &[Item],
-    verdict: Verdict,
+    unknown: bool,
 ) -> i32 {
     match *ended {
         Ended::Exited(status) if status != 0 => return status,
@@ -159,7 +163,7 @@ pub fn exit_status(
     };
     if failed {
         90
-    } else if verdict == Verdict::Unknown && on_unknown == OnUnknown::Fail {
+    } else if unknown && on_unknown == OnUnknown::Fail {
         91
     } else {
         0
@@ -226,13 +230,19 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
     }
     // A signal received during the cleanup must not end the wrapper.
     let _hold = exec::hold_signals();
-    let boundary = if host.boundary == Boundary::Descendants && exec::become_reaper() {
-        Boundary::Descendants
+    let wrapper = std::process::id();
+    // As pid 1 (a container's first process) every orphan of the system is
+    // a descendant, so the run's processes are told by their marker
+    // (environments are readable on Linux); the orphans the wrapper adopts
+    // are still reaped while it waits and before each look.
+    let (boundary, reap) = if wrapper == 1 {
+        (Boundary::Marker, true)
+    } else if host.boundary == Boundary::Descendants && exec::become_reaper() {
+        (Boundary::Descendants, true)
     } else {
-        Boundary::Marker
+        (Boundary::Marker, false)
     };
     let act = matches!(opts.mode, Mode::Clean | Mode::Strict);
-    let wrapper = std::process::id();
     files::sweep_stale(
         host.base,
         &|pid, start| crate::procs::SystemProcesses.alive(pid, start),
@@ -280,7 +290,7 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         command,
         env: &env,
         timeout: opts.timeout,
-        reap_adopted: boundary == Boundary::Descendants,
+        reap_adopted: reap,
     });
     let seconds = clock.elapsed().as_secs_f64();
 
@@ -293,21 +303,31 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         uid: unsafe { libc::geteuid() },
         places: &places,
     };
-    let (mut items, unattributed) = exec::end_processes(host.table, &processes, &rule, act);
-    // After the processes, so that nothing writes into it any more; kept
-    // while a process of the run is still there.
+    let (mut items, unattributed, last) =
+        exec::end_processes(host.table, &processes, &rule, act, reap);
+    // After the processes, so that nothing writes into it any more; kept,
+    // even empty, while a process of the run is still there: it is that
+    // process's `TMPDIR`.
     let process_left = items.iter().any(|i| i.outcome == Outcome::Left);
-    let temp = files::temp_item(&dir, act && !process_left);
-    let kept_run_dir = temp
-        .as_ref()
-        .filter(|i| i.outcome == Outcome::Left)
-        .map(|_| dir.root.clone());
+    let temp = files::temp_item(&dir, act, process_left);
+    let kept_run_dir = match &temp {
+        Some(item) => (item.outcome == Outcome::Left).then(|| dir.root.clone()),
+        None => process_left.then(|| dir.root.clone()),
+    };
     items.extend(temp);
+    let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
     items.extend(files::new_worktrees(
         &before,
-        host.graveyard,
-        crate::gc::graveyard::TTL_FILES,
-        act,
+        &files::WorktreeContext {
+            graveyard: host.graveyard,
+            ttl: crate::gc::graveyard::TTL_FILES,
+            act,
+            processes: &last,
+            run_id: &marker,
+            wrapper,
+            base: host.base,
+            alive: &alive,
+        },
     ));
     items.extend(files::new_caches(&before, host.home));
 
@@ -327,7 +347,13 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         not_checked.insert(0, "worktrees".to_string());
     }
     let verdict = verdict(&items, &unknown);
-    let status = exit_status(&ended, opts.mode, opts.on_unknown, &items, verdict);
+    let status = exit_status(
+        &ended,
+        opts.mode,
+        opts.on_unknown,
+        &items,
+        !unknown.is_empty(),
+    );
     let report = Report {
         schema: 1,
         run: id,
@@ -370,6 +396,7 @@ mod tests {
             bytes: None,
             entries: None,
             error: error.map(str::to_string),
+            reason: None,
         }
     }
 
@@ -402,9 +429,9 @@ mod tests {
         let left_error = [item(Outcome::Left, Some("denied"))];
         let kept = [item(Outcome::Kept, None)];
         let ok = Ended::Exited(0);
-        let v = Verdict::Clean;
+        let v = false;
         assert_eq!(
-            exit_status(&Ended::Exited(3), Strict, Fail, &left, Verdict::Left),
+            exit_status(&Ended::Exited(3), Strict, Fail, &left, false),
             3
         );
         assert_eq!(exit_status(&Ended::Signaled(15), Clean, Fail, &[], v), 143);
@@ -417,25 +444,21 @@ mod tests {
             exit_status(&Ended::NotStarted(126), Clean, Fail, &[], v),
             126
         );
-        assert_eq!(exit_status(&ok, Report, Fail, &left, Verdict::Left), 0);
-        assert_eq!(exit_status(&ok, Clean, Fail, &removed, Verdict::Cleaned), 0);
-        assert_eq!(exit_status(&ok, Clean, Fail, &left, Verdict::Left), 0);
-        assert_eq!(
-            exit_status(&ok, Clean, Fail, &left_error, Verdict::Left),
-            90
-        );
-        assert_eq!(
-            exit_status(&ok, Strict, Fail, &removed, Verdict::Cleaned),
-            90
-        );
+        assert_eq!(exit_status(&ok, Report, Fail, &left, false), 0);
+        assert_eq!(exit_status(&ok, Clean, Fail, &removed, false), 0);
+        assert_eq!(exit_status(&ok, Clean, Fail, &left, false), 0);
+        assert_eq!(exit_status(&ok, Clean, Fail, &left_error, false), 90);
+        assert_eq!(exit_status(&ok, Strict, Fail, &removed, false), 90);
         assert_eq!(exit_status(&ok, Strict, Fail, &kept, v), 0);
-        assert_eq!(exit_status(&ok, Clean, Fail, &[], Verdict::Unknown), 91);
-        assert_eq!(exit_status(&ok, Clean, Warn, &[], Verdict::Unknown), 0);
-        assert_eq!(exit_status(&ok, Report, Fail, &[], Verdict::Unknown), 0);
-        assert_eq!(
-            exit_status(&ok, Strict, Fail, &removed, Verdict::Unknown),
-            90
-        );
+        assert_eq!(exit_status(&ok, Clean, Fail, &[], true), 91);
+        assert_eq!(exit_status(&ok, Clean, Warn, &[], true), 0);
+        assert_eq!(exit_status(&ok, Report, Fail, &[], true), 0);
+        assert_eq!(exit_status(&ok, Strict, Fail, &removed, true), 90);
+        // An unknown reason with something left but not failing: 91.
+        assert_eq!(exit_status(&ok, Clean, Fail, &left, true), 91);
+        assert_eq!(exit_status(&ok, Clean, Warn, &left, true), 0);
+        assert_eq!(exit_status(&ok, Clean, Fail, &left_error, true), 90);
+        assert_eq!(exit_status(&Ended::Exited(3), Clean, Fail, &left, true), 3);
     }
 
     #[test]
@@ -654,6 +677,28 @@ mod tests {
                 text.lines().next().unwrap().ends_with("— left in place"),
                 "{text}"
             );
+        }
+
+        #[test]
+        fn an_empty_run_directory_stays_while_a_process_of_the_run_is_left() {
+            for mode in [Mode::Clean, Mode::Report] {
+                let p = place();
+                make_project(&p);
+                let table = hidden_in(&p.cwd.join("sub"), false);
+                let finished = run_with(&p, &table, &unique_marker(), &options(mode), "exit 0");
+                let r = &finished.report;
+                assert!(r.items.iter().all(|i| i.kind != Kind::Temp), "{r:?}");
+                let kept = finished
+                    .kept_run_dir
+                    .clone()
+                    .expect("the directory is kept");
+                assert!(kept.join("tmp").is_dir(), "{mode:?}: the TMPDIR is gone");
+                let text = report::text(r, Some(&kept));
+                assert!(
+                    text.contains(&format!("run directory kept at {}", kept.display())),
+                    "{text}"
+                );
+            }
         }
 
         /// Filtered: the test counts the unattributed processes exactly,
