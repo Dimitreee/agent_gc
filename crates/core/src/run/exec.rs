@@ -391,54 +391,18 @@ pub fn end_processes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run::boundary::{classify, Rule, SystemRunTable, MARKER_VARIABLE};
-    use crate::run::{Boundary, Ended, Kind, Outcome};
+    use crate::run::boundary::{classify, SystemRunTable, MARKER_VARIABLE};
+    use crate::run::testing::{
+        alive, launch_leftover, marker_rule as rule, ours, unique_marker, Sweep, DISPOSITIONS,
+        HELPER,
+    };
+    use crate::run::{Ended, Kind, Outcome};
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
-
-    const HELPER: &str = "run::exec::tests::leftover_helper";
-    const MODE_VARIABLE: &str = "AGENT_GC_TEST_LEFTOVER";
-
-    fn unique_marker() -> String {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        format!(
-            "t{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )
-    }
-
-    fn rule(marker: &str) -> Rule<'_> {
-        Rule {
-            boundary: Boundary::Marker,
-            wrapper: std::process::id(),
-            run_id: marker,
-            started: 0,
-            uid: unsafe { libc::getuid() },
-            places: &[],
-        }
-    }
-
-    /// Kills, when dropped, every process still carrying the test's marker.
-    struct Sweep(String);
-    impl Drop for Sweep {
-        fn drop(&mut self) {
-            let found = classify(&HashSet::new(), &SystemRunTable.snapshot(), &rule(&self.0));
-            for p in found.ours {
-                crate::procs::signal(p.pid, libc::SIGKILL);
-            }
-        }
-    }
 
     fn sh(script: &str) -> Vec<String> {
         vec!["sh".into(), "-c".into(), script.into()]
     }
-
-    /// Tests that change this process's signal dispositions take it for
-    /// writing; every other wait takes it for reading, so no handler is
-    /// installed while such a test runs.
-    static DISPOSITIONS: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     fn run(command: &[String], env: &[(String, String)], timeout: Option<Duration>) -> Ended {
         let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
@@ -454,19 +418,19 @@ mod tests {
         vec![(MARKER_VARIABLE.into(), marker.into())]
     }
 
-    /// Runs a shell that leaves this test binary's `leftover_helper` behind,
+    /// Runs a shell that leaves the shared `leftover_helper` behind,
     /// detached, in the given mode; returns once the leftover can be seen
     /// by its marker.
     fn leave_behind(marker: &str, mode: &str) {
-        let exe = std::env::current_exe().unwrap();
-        let mut env = marker_env(marker);
-        env.push(("LEFTOVER_EXE".into(), exe.to_string_lossy().into()));
-        env.push((MODE_VARIABLE.into(), mode.into()));
+        let ready = tempfile::tempdir().unwrap();
         let script = format!(
-            "nohup \"$LEFTOVER_EXE\" --exact {HELPER} --ignored --nocapture \
-             >/dev/null 2>&1 </dev/null & exit 0"
+            "{} exit 0",
+            launch_leftover(mode, &ready.path().join("ready"))
         );
-        assert_eq!(run(&sh(&script), &env, None), Ended::Exited(0));
+        assert_eq!(
+            run(&sh(&script), &marker_env(marker), None),
+            Ended::Exited(0)
+        );
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let found = classify(&HashSet::new(), &SystemRunTable.snapshot(), &rule(marker));
@@ -475,61 +439,6 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "the leftover never showed up");
             std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn ours(marker: &str) -> Vec<crate::procs::Proc> {
-        classify(&HashSet::new(), &SystemRunTable.snapshot(), &rule(marker)).ours
-    }
-
-    fn alive(pid: u32) -> bool {
-        use crate::procs::ProcessTable;
-        crate::procs::SystemProcesses
-            .list_light()
-            .into_iter()
-            .find(|p| p.pid == pid)
-            .is_some_and(|p| crate::procs::SystemProcesses.alive(pid, p.start_time))
-    }
-
-    static TERM_RECEIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    extern "C" fn note_term(_: libc::c_int) {
-        TERM_RECEIVED.store(true, Ordering::SeqCst);
-    }
-
-    /// A leftover for the tests above, started as a copy of this test
-    /// binary so that its environment can be read on macOS too. The mode
-    /// comes from `AGENT_GC_TEST_LEFTOVER`: `sleep` sleeps, `ignore-term`
-    /// sleeps and ignores SIGTERM, `respawn` starts a `sleep` leftover on
-    /// SIGTERM and then exits.
-    #[test]
-    #[ignore]
-    fn leftover_helper() {
-        let Ok(mode) = std::env::var(MODE_VARIABLE) else {
-            return;
-        };
-        let until = Instant::now() + Duration::from_secs(60);
-        match mode.as_str() {
-            "ignore-term" => unsafe {
-                libc::signal(libc::SIGTERM, libc::SIG_IGN);
-            },
-            "respawn" => unsafe {
-                libc::signal(libc::SIGTERM, note_term as *const () as libc::sighandler_t);
-            },
-            _ => {}
-        }
-        while Instant::now() < until {
-            if TERM_RECEIVED.load(Ordering::SeqCst) {
-                std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", HELPER, "--ignored", "--nocapture"])
-                    .env(MODE_VARIABLE, "sleep")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .unwrap();
-                std::process::exit(0);
-            }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

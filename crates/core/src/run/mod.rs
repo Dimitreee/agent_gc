@@ -1,6 +1,8 @@
 //! `agent-gc run`: types, modes and decisions.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,6 +11,9 @@ pub mod boundary;
 pub mod config;
 pub mod exec;
 pub mod files;
+pub mod report;
+#[cfg(test)]
+pub(crate) mod testing;
 
 /// What the run does about what the agent left behind.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +174,170 @@ pub fn default_on_unknown(ci: Option<&str>) -> OnUnknown {
     }
 }
 
+/// How `agent-gc run` was asked to behave.
+pub struct Options {
+    pub mode: Mode,
+    pub on_unknown: OnUnknown,
+    pub timeout: Option<Duration>,
+    /// Handled by the caller, which decides whether to print the text.
+    pub quiet: bool,
+}
+
+/// What a run needs from the machine it runs on.
+pub struct Host<'a> {
+    pub table: &'a dyn boundary::RunTable,
+    pub graveyard: &'a crate::gc::graveyard::Graveyard,
+    pub cwd: &'a Path,
+    pub home: &'a Path,
+    /// Where run directories are made.
+    pub base: &'a Path,
+    /// The marker of a run this one runs inside, if any.
+    pub outer_marker: Option<&'a str>,
+    /// `platform_boundary()` outside tests.
+    pub boundary: Boundary,
+}
+
+/// A run's report, and the run directory when it was kept.
+pub struct Finished {
+    pub report: Report,
+    pub kept_run_dir: Option<PathBuf>,
+}
+
+/// When this process started, in the unit of `Proc::start_time`.
+fn own_start_time() -> u64 {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+    let pid = Pid::from_u32(std::process::id());
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    sys.process(pid).map_or(0, |p| p.start_time())
+}
+
+/// Runs the command and removes, according to the mode, what it left.
+/// Fails only before the command starts; after that a report always comes
+/// back.
+pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Finished> {
+    use crate::procs::ProcessTable;
+    if command.is_empty() {
+        anyhow::bail!("no command to run");
+    }
+    // A signal received during the cleanup must not end the wrapper.
+    let _hold = exec::hold_signals();
+    let boundary = if host.boundary == Boundary::Descendants && exec::become_reaper() {
+        Boundary::Descendants
+    } else {
+        Boundary::Marker
+    };
+    let act = matches!(opts.mode, Mode::Clean | Mode::Strict);
+    let wrapper = std::process::id();
+    files::sweep_stale(
+        host.base,
+        &|pid, start| crate::procs::SystemProcesses.alive(pid, start),
+        SystemTime::now(),
+    );
+    let id = files::new_id();
+    let dir = files::make(host.base, &id, wrapper, own_start_time())?;
+    let marker = match host.outer_marker {
+        Some(outer) => format!("{outer}/{id}"),
+        None => id.clone(),
+    };
+    let env = vec![
+        (boundary::MARKER_VARIABLE.to_string(), marker.clone()),
+        ("TMPDIR".to_string(), dir.tmp.to_string_lossy().to_string()),
+        (
+            "CLAUDE_CODE_TMPDIR".to_string(),
+            dir.agent_tmp.to_string_lossy().to_string(),
+        ),
+    ];
+    let before = files::before(host.cwd, host.home);
+    let places: Vec<PathBuf> = before
+        .project
+        .iter()
+        .cloned()
+        .chain([dir.root.clone()])
+        .collect();
+    let processes: HashSet<(u32, u64)> = host
+        .table
+        .snapshot()
+        .iter()
+        .map(|s| (s.proc.pid, s.proc.start_time))
+        .collect();
+    let started_at = Utc::now();
+    let started = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let clock = Instant::now();
+    let ended = exec::start_and_wait(&exec::Start {
+        command,
+        env: &env,
+        timeout: opts.timeout,
+        reap_adopted: boundary == Boundary::Descendants,
+    });
+    let seconds = clock.elapsed().as_secs_f64();
+
+    let rule = boundary::Rule {
+        boundary,
+        wrapper,
+        run_id: &marker,
+        started,
+        // SAFETY: geteuid has no preconditions.
+        uid: unsafe { libc::geteuid() },
+        places: &places,
+    };
+    let (mut items, unattributed) = exec::end_processes(host.table, &processes, &rule, act);
+    // After the processes, so that nothing writes into it any more.
+    let temp = files::temp_item(&dir, act);
+    let kept_run_dir = temp
+        .as_ref()
+        .filter(|i| i.outcome == Outcome::Left)
+        .map(|_| dir.root.clone());
+    items.extend(temp);
+    items.extend(files::new_worktrees(
+        &before,
+        host.graveyard,
+        crate::gc::graveyard::TTL_FILES,
+        act,
+    ));
+    items.extend(files::new_caches(&before, host.home));
+
+    let mut unknown = vec![];
+    if unattributed > 0 {
+        unknown.push(format!(
+            "{unattributed} new processes could not be attributed"
+        ));
+    }
+    let verdict = verdict(&items, unattributed, &unknown);
+    let status = exit_status(&ended, opts.mode, opts.on_unknown, &items, verdict);
+    let (checked, not_checked) = files::checked(&before);
+    let report = Report {
+        schema: 1,
+        run: id,
+        command: command.to_vec(),
+        started: started_at,
+        seconds,
+        agent_status: match ended {
+            Ended::Exited(code) => Some(code),
+            _ => None,
+        },
+        status,
+        mode: opts.mode,
+        boundary,
+        verdict,
+        items,
+        checked,
+        not_checked,
+        unattributed_processes: unattributed,
+        unknown,
+    };
+    Ok(Finished {
+        report,
+        kept_run_dir,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +471,185 @@ mod tests {
         }
         assert!(!json.contains("ports"), "empty ports are skipped: {json}");
         assert!(!json.contains("bytes"), "None fields are skipped: {json}");
+    }
+
+    mod whole_run {
+        use super::super::*;
+        use crate::gc::graveyard::Graveyard;
+        use crate::run::boundary::{EnvRead, RunTable, Seen, SystemRunTable};
+        use crate::run::testing::{
+            alive, launch_leftover, ours, unique_marker, Sweep, DISPOSITIONS, HELPER,
+        };
+        use std::path::Path;
+
+        /// The system's processes without those whose environment cannot be
+        /// read: other tests and the system start such processes at any
+        /// time, and they would make a run of these tests "unknown".
+        struct Readable;
+        impl RunTable for Readable {
+            fn snapshot(&self) -> Vec<Seen> {
+                SystemRunTable
+                    .snapshot()
+                    .into_iter()
+                    .filter(|s| s.marker != EnvRead::Unreadable)
+                    .collect()
+            }
+        }
+
+        struct Place {
+            _root: tempfile::TempDir,
+            base: std::path::PathBuf,
+            cwd: std::path::PathBuf,
+            home: std::path::PathBuf,
+            graveyard: Graveyard,
+        }
+
+        fn place() -> Place {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().canonicalize().unwrap();
+            let (base, cwd, home) = (path.join("runs"), path.join("work"), path.join("home"));
+            std::fs::create_dir(&cwd).unwrap();
+            std::fs::create_dir(&home).unwrap();
+            Place {
+                graveyard: Graveyard::new(path.join("graveyard")),
+                _root: root,
+                base,
+                cwd,
+                home,
+            }
+        }
+
+        fn options(mode: Mode) -> Options {
+            Options {
+                mode,
+                on_unknown: OnUnknown::Warn,
+                timeout: None,
+                quiet: false,
+            }
+        }
+
+        fn run_in(p: &Place, outer: &str, mode: Mode, script: &str) -> Finished {
+            let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
+            let host = Host {
+                table: &Readable,
+                graveyard: &p.graveyard,
+                cwd: &p.cwd,
+                home: &p.home,
+                base: &p.base,
+                outer_marker: Some(outer),
+                boundary: Boundary::Marker,
+            };
+            let command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
+            run(&host, &options(mode), &command).unwrap()
+        }
+
+        fn kinds(report: &Report) -> Vec<Kind> {
+            report.items.iter().map(|i| i.kind).collect()
+        }
+
+        fn leftover_script(ready: &Path, status: i32, temp_file: bool) -> String {
+            let write = if temp_file {
+                "echo x > \"$TMPDIR/f\"; "
+            } else {
+                ""
+            };
+            format!("{write}{} exit {status}", launch_leftover("sleep", ready))
+        }
+
+        #[test]
+        fn clean_run_reports_clean() {
+            let p = place();
+            let outer = unique_marker();
+            let finished = run_in(&p, &outer, Mode::Clean, "exit 0");
+            let r = &finished.report;
+            assert_eq!(r.verdict, Verdict::Clean, "{r:?}");
+            assert_eq!(r.status, 0);
+            assert_eq!(r.agent_status, Some(0));
+            assert!(r.items.is_empty(), "{:?}", r.items);
+            assert_eq!(r.boundary, Boundary::Marker);
+            assert_eq!(finished.kept_run_dir, None);
+            assert_eq!(std::fs::read_dir(&p.base).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn leftover_process_and_temp_file_are_cleaned() {
+            for (mode, status) in [(Mode::Clean, 0), (Mode::Strict, 90)] {
+                let p = place();
+                let outer = unique_marker();
+                let _sweep = Sweep(outer.clone());
+                let ready = p.cwd.join("ready");
+                let finished = run_in(&p, &outer, mode, &leftover_script(&ready, 0, true));
+                let r = &finished.report;
+                assert_eq!(r.verdict, Verdict::Cleaned, "{mode:?} {r:?}");
+                assert_eq!(r.status, status, "{mode:?}");
+                assert_eq!(kinds(r), vec![Kind::Process, Kind::Temp], "{r:?}");
+                assert!(r.items.iter().all(|i| i.outcome == Outcome::Removed));
+                let process = &r.items[0];
+                assert!(process.command.as_deref().unwrap().contains(HELPER));
+                assert!(!alive(process.pid.unwrap()));
+                assert!(ours(&outer).is_empty());
+                assert_eq!(finished.kept_run_dir, None);
+                assert_eq!(std::fs::read_dir(&p.base).unwrap().count(), 0);
+            }
+        }
+
+        #[test]
+        fn report_mode_leaves_the_process_and_the_file() {
+            let p = place();
+            let outer = unique_marker();
+            let _sweep = Sweep(outer.clone());
+            let ready = p.cwd.join("ready");
+            let finished = run_in(&p, &outer, Mode::Report, &leftover_script(&ready, 0, true));
+            let r = &finished.report;
+            assert_eq!(r.verdict, Verdict::Left, "{r:?}");
+            assert_eq!(r.status, 0);
+            assert_eq!(kinds(r), vec![Kind::Process, Kind::Temp], "{r:?}");
+            assert!(r.items.iter().all(|i| i.outcome == Outcome::Left));
+            assert!(alive(r.items[0].pid.unwrap()));
+            let kept = finished.kept_run_dir.expect("the run directory is kept");
+            assert_eq!(kept, p.base.join(&r.run));
+            assert!(kept.join("tmp/f").is_file());
+        }
+
+        #[test]
+        fn failing_agent_keeps_its_status() {
+            let p = place();
+            let outer = unique_marker();
+            let _sweep = Sweep(outer.clone());
+            let ready = p.cwd.join("ready");
+            let finished = run_in(&p, &outer, Mode::Clean, &leftover_script(&ready, 3, false));
+            let r = &finished.report;
+            assert_eq!(r.status, 3);
+            assert_eq!(r.agent_status, Some(3));
+            assert_eq!(r.verdict, Verdict::Cleaned, "{r:?}");
+            assert!(ours(&outer).is_empty());
+        }
+
+        #[test]
+        fn nested_marker_is_outer_slash_inner() {
+            let p = place();
+            let script = "printf %s \"$AGENT_GC_RUN\" | grep -Eq '^aa11/[0-9a-f]{8}$' \
+                          && test -d \"$TMPDIR\" && test -d \"$CLAUDE_CODE_TMPDIR\" \
+                          && test \"$TMPDIR\" != \"$CLAUDE_CODE_TMPDIR\"";
+            let r = run_in(&p, "aa11", Mode::Clean, script).report;
+            assert_eq!(r.agent_status, Some(0), "the child saw another marker");
+            assert_eq!(r.run.len(), 8);
+            assert!(r.run.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+
+        #[test]
+        fn empty_command_is_an_error_before_the_start() {
+            let p = place();
+            let host = Host {
+                table: &Readable,
+                graveyard: &p.graveyard,
+                cwd: &p.cwd,
+                home: &p.home,
+                base: &p.base,
+                outer_marker: None,
+                boundary: Boundary::Marker,
+            };
+            assert!(run(&host, &options(Mode::Clean), &[]).is_err());
+        }
     }
 }
