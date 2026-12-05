@@ -50,7 +50,8 @@ impl RunTable for SystemRunTable {
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         sys.processes()
             .values()
-            .filter(|p| p.thread_kind().is_none())
+            // Threads are not processes, and a zombie has already ended.
+            .filter(|p| p.thread_kind().is_none() && p.status() != sysinfo::ProcessStatus::Zombie)
             .map(|p| {
                 let pid = p.pid().as_u32();
                 Seen {
@@ -415,6 +416,25 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    #[test]
+    fn snapshot_leaves_out_ended_processes_not_yet_reaped() {
+        let mut child = Guard(
+            Command::new("sh")
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        // Not waited for yet: it stays in the table as a zombie.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let listed = SystemRunTable.snapshot().iter().any(|s| s.proc.pid == pid);
+        let _ = child.0.wait();
+        assert!(!listed, "the zombie {pid} was listed");
     }
 
     #[test]

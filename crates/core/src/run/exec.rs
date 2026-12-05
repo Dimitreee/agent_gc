@@ -55,45 +55,76 @@ extern "C" fn note_signal(sig: libc::c_int) {
 
 const PASSED_ON: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
-/// How many waits have the handlers installed, and the dispositions they
-/// replaced. Several waits can run at once in one process (tests): the
-/// first one installs, the last one restores.
-static HANDLERS: Mutex<(usize, Vec<libc::sigaction>)> = Mutex::new((0, Vec::new()));
-
-/// The handlers for SIGTERM, SIGHUP and SIGINT, installed while it lives.
-struct Handlers;
-
-impl Handlers {
-    fn install() -> Handlers {
-        let mut state = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == 0 {
-            state.1.clear();
-            for sig in PASSED_ON {
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = note_signal as extern "C" fn(libc::c_int) as usize;
-                    action.sa_flags = libc::SA_RESTART;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    let mut previous: libc::sigaction = std::mem::zeroed();
-                    libc::sigaction(sig, &action, &mut previous);
-                    state.1.push(previous);
-                }
-            }
-        }
-        state.0 += 1;
-        Handlers
-    }
+/// The dispositions a hold replaced: `(signal, previous)`.
+struct Saved {
+    users: usize,
+    previous: Vec<(libc::c_int, libc::sigaction)>,
 }
 
-impl Drop for Handlers {
-    fn drop(&mut self) {
-        let mut state = HANDLERS.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 -= 1;
-        if state.0 == 0 {
-            for (sig, previous) in PASSED_ON.iter().zip(state.1.iter()) {
-                unsafe { libc::sigaction(*sig, previous, std::ptr::null_mut()) };
+/// Several holds can be alive at once (a run's hold and the wait inside
+/// it, or tests in one process): the first one installs, the last one
+/// restores.
+static HELD: Mutex<Saved> = Mutex::new(Saved {
+    users: 0,
+    previous: Vec::new(),
+});
+
+/// While it lives, SIGTERM, SIGHUP and SIGINT only set flags instead of
+/// ending this process, and SIGCHLD has its default disposition so that
+/// the child's exit status can be waited for. A signal this process
+/// inherited as ignored stays ignored, and is so never passed on: the
+/// child inherits it ignored too (`nohup agent-gc run …` keeps working).
+/// The orchestrator holds one across the whole run, so that a signal
+/// received after the command ended does not interrupt the cleanup; while
+/// no child is being waited for, flagged signals are swallowed. Dropping
+/// the last hold restores the previous dispositions and clears the flags.
+pub struct SignalHold {
+    _private: (),
+}
+
+pub fn hold_signals() -> SignalHold {
+    let mut state = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    if state.users == 0 {
+        state.previous.clear();
+        for sig in PASSED_ON {
+            unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(sig, std::ptr::null(), &mut current);
+                if current.sa_sigaction == libc::SIG_IGN {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = note_signal as extern "C" fn(libc::c_int) as usize;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(sig, &action, std::ptr::null_mut());
+                state.previous.push((sig, current));
             }
-            state.1.clear();
+        }
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut action.sa_mask);
+            let mut current: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGCHLD, &action, &mut current);
+            state.previous.push((libc::SIGCHLD, current));
+        }
+    }
+    state.users += 1;
+    SignalHold { _private: () }
+}
+
+impl Drop for SignalHold {
+    fn drop(&mut self) {
+        let mut state = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        state.users -= 1;
+        if state.users == 0 {
+            for (sig, previous) in state.previous.drain(..) {
+                unsafe { libc::sigaction(sig, &previous, std::ptr::null_mut()) };
+            }
+            for flag in [&RECEIVED_TERM, &RECEIVED_HUP, &RECEIVED_INT] {
+                flag.store(false, Ordering::SeqCst);
+            }
         }
     }
 }
@@ -124,7 +155,7 @@ pub fn start_and_wait(s: &Start) -> Ended {
     let Some((program, args)) = s.command.split_first() else {
         return Ended::NotStarted(127);
     };
-    let _handlers = Handlers::install();
+    let _hold = hold_signals();
     let mut child = match Command::new(program)
         .args(args)
         .envs(s.env.iter().map(|(k, v)| (k, v)))
@@ -139,13 +170,9 @@ pub fn start_and_wait(s: &Start) -> Ended {
     let mut timed_out: Option<Instant> = None;
     let mut killed = false;
     loop {
-        if let Some(status) = poll(&mut child, s.reap_adopted) {
-            return match (timed_out, status.code(), status.signal()) {
-                (Some(_), _, _) => Ended::TimedOut,
-                (None, Some(code), _) => Ended::Exited(code),
-                (None, None, Some(sig)) => Ended::Signaled(sig),
-                (None, None, None) => Ended::Exited(0),
-            };
+        match poll(&mut child, s.reap_adopted) {
+            Waited::Running => {}
+            ended => return ended_from(timed_out, ended),
         }
         pass_on_signals(pid);
         let now = Instant::now();
@@ -161,15 +188,42 @@ pub fn start_and_wait(s: &Start) -> Ended {
     }
 }
 
-/// The child's status once it has ended. With `reap_adopted`, every other
-/// ended child (adopted orphans) is reaped and discarded on the way.
-fn poll(child: &mut Child, reap_adopted: bool) -> Option<ExitStatus> {
+enum Waited {
+    Running,
+    Done(ExitStatus),
+    /// The child cannot be waited for: its status is gone.
+    Lost,
+}
+
+/// What the run reports for a child that has ended. A status that was lost
+/// is 125, never a success.
+fn ended_from(timed_out: Option<Instant>, waited: Waited) -> Ended {
+    let status = match waited {
+        Waited::Done(status) => status,
+        Waited::Running | Waited::Lost => {
+            eprintln!("agent-gc: the exit status of the command was lost");
+            return Ended::Exited(125);
+        }
+    };
+    match (timed_out, status.code(), status.signal()) {
+        (Some(_), _, _) => Ended::TimedOut,
+        (None, Some(code), _) => Ended::Exited(code),
+        (None, None, Some(sig)) => Ended::Signaled(sig),
+        (None, None, None) => {
+            eprintln!("agent-gc: the exit status of the command was lost");
+            Ended::Exited(125)
+        }
+    }
+}
+
+/// Whether the child has ended. With `reap_adopted`, every other ended
+/// child (adopted orphans) is reaped and discarded on the way.
+fn poll(child: &mut Child, reap_adopted: bool) -> Waited {
     if !reap_adopted {
-        // An error here means the child cannot be waited for at all;
-        // treat it as ended rather than wait forever.
         return match child.try_wait() {
-            Ok(status) => status,
-            Err(_) => Some(ExitStatus::from_raw(0)),
+            Ok(Some(status)) => Waited::Done(status),
+            Ok(None) => Waited::Running,
+            Err(_) => Waited::Lost,
         };
     }
     let main = child.id() as libc::pid_t;
@@ -177,16 +231,15 @@ fn poll(child: &mut Child, reap_adopted: bool) -> Option<ExitStatus> {
         let mut raw: libc::c_int = 0;
         let pid = unsafe { libc::waitpid(-1, &mut raw, libc::WNOHANG) };
         if pid == main {
-            return Some(ExitStatus::from_raw(raw));
+            return Waited::Done(ExitStatus::from_raw(raw));
         }
         if pid > 0 {
             continue;
         }
         if pid == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-            return None;
+            return Waited::Running;
         }
-        // No child left to wait for: the main child was reaped elsewhere.
-        return Some(ExitStatus::from_raw(0));
+        return Waited::Lost;
     }
 }
 
@@ -229,6 +282,9 @@ pub fn end_processes(
         Boundary::Descendants => "descendants",
         Boundary::Marker => "marker",
     };
+    if rule.boundary == Boundary::Descendants {
+        reap_ended_children();
+    }
     let first = classify(before, &table.snapshot(), rule);
     let unattributed = first.unattributed;
     let by_place: Vec<Item> = first
@@ -367,7 +423,13 @@ mod tests {
         vec!["sh".into(), "-c".into(), script.into()]
     }
 
+    /// Tests that change this process's signal dispositions take it for
+    /// writing; every other wait takes it for reading, so no handler is
+    /// installed while such a test runs.
+    static DISPOSITIONS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     fn run(command: &[String], env: &[(String, String)], timeout: Option<Duration>) -> Ended {
+        let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
         start_and_wait(&Start {
             command,
             env,
@@ -457,6 +519,66 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    fn disposition(sig: libc::c_int) -> (usize, libc::c_int) {
+        unsafe {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut current);
+            (current.sa_sigaction, current.sa_flags)
+        }
+    }
+
+    #[test]
+    fn an_ignored_hangup_stays_ignored_for_the_child() {
+        let _alone = DISPOSITIONS.write().unwrap_or_else(|e| e.into_inner());
+        let previous = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        let ended = start_and_wait(&Start {
+            command: &sh("kill -HUP $$; exit 3"),
+            env: &[],
+            timeout: None,
+            reap_adopted: false,
+        });
+        let during = disposition(libc::SIGHUP).0;
+        unsafe { libc::signal(libc::SIGHUP, previous) };
+        assert_eq!(ended, Ended::Exited(3));
+        assert_eq!(during, libc::SIG_IGN, "the wrapper must leave it ignored");
+    }
+
+    #[test]
+    fn holding_signals_restores_the_previous_disposition() {
+        let _alone = DISPOSITIONS.write().unwrap_or_else(|e| e.into_inner());
+        let before = disposition(libc::SIGTERM);
+        let hold = hold_signals();
+        assert_eq!(
+            disposition(libc::SIGTERM).0,
+            note_signal as extern "C" fn(libc::c_int) as usize
+        );
+        let inner = hold_signals();
+        drop(inner);
+        assert_ne!(
+            disposition(libc::SIGTERM),
+            before,
+            "nested hold dropped too early"
+        );
+        drop(hold);
+        assert_eq!(disposition(libc::SIGTERM), before);
+    }
+
+    #[test]
+    fn a_lost_status_is_125_never_0() {
+        assert_eq!(ended_from(None, Waited::Lost), Ended::Exited(125));
+        assert_eq!(
+            ended_from(Some(Instant::now()), Waited::Lost),
+            Ended::Exited(125)
+        );
+        // A raw status that is neither an exit nor a signal (stopped).
+        let stopped = ExitStatus::from_raw(0x137f);
+        assert_eq!(ended_from(None, Waited::Done(stopped)), Ended::Exited(125));
+        assert_eq!(
+            ended_from(None, Waited::Done(ExitStatus::from_raw(0))),
+            Ended::Exited(0)
+        );
     }
 
     #[test]
