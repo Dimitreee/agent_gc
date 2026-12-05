@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub mod boundary;
 pub mod config;
 
 /// What the run does about what the agent left behind.

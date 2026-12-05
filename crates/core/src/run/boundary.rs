@@ -1,0 +1,364 @@
+//! Which live processes belong to a run: every descendant of the wrapper
+//! (where the wrapper is a child subreaper), or every process carrying the
+//! run's marker in its environment.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use super::Boundary;
+use crate::procs::Proc;
+
+/// The environment variable the wrapper sets in the command's environment.
+pub const MARKER_VARIABLE: &str = "AGENT_GC_RUN";
+
+/// What was learned about a process's marker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvRead {
+    Value(String),
+    /// The environment was read and has no marker.
+    Absent,
+    /// The environment could not be read.
+    Unreadable,
+}
+
+#[derive(Clone, Debug)]
+pub struct Seen {
+    pub proc: Proc,
+    pub uid: Option<u32>,
+    pub marker: EnvRead,
+}
+
+pub trait RunTable {
+    /// Every live process with the value of its `AGENT_GC_RUN`.
+    fn snapshot(&self) -> Vec<Seen>;
+}
+
+pub struct SystemRunTable;
+
+impl RunTable for SystemRunTable {
+    fn snapshot(&self) -> Vec<Seen> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new();
+        let mut kind = ProcessRefreshKind::nothing()
+            .with_cmd(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always)
+            .with_user(UpdateKind::Always)
+            .with_memory();
+        if cfg!(not(target_os = "linux")) {
+            kind = kind.with_environ(UpdateKind::Always);
+        }
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        sys.processes()
+            .values()
+            .map(|p| {
+                let pid = p.pid().as_u32();
+                Seen {
+                    proc: Proc {
+                        pid,
+                        ppid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
+                        name: p.name().to_string_lossy().to_string(),
+                        cmdline: p
+                            .cmd()
+                            .iter()
+                            .map(|a| a.to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        start_time: p.start_time(),
+                        cwd: p.cwd().map(|c| c.to_path_buf()),
+                        rss: p.memory(),
+                        stopped: p.status() == sysinfo::ProcessStatus::Stop,
+                    },
+                    uid: p.user_id().map(|u| **u),
+                    marker: read_marker(p, pid),
+                }
+            })
+            .collect()
+    }
+}
+
+/// On Linux `/proc/<pid>/environ` tells "read but empty" from "not ours to
+/// read"; elsewhere an empty environment is taken as unreadable.
+#[cfg(target_os = "linux")]
+fn read_marker(_p: &sysinfo::Process, pid: u32) -> EnvRead {
+    match std::fs::read(format!("/proc/{pid}/environ")) {
+        Ok(bytes) => marker_in(
+            bytes
+                .split(|b| *b == 0)
+                .filter_map(|e| std::str::from_utf8(e).ok().map(str::to_string)),
+        ),
+        Err(_) => EnvRead::Unreadable,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_marker(p: &sysinfo::Process, _pid: u32) -> EnvRead {
+    if p.environ().is_empty() {
+        return EnvRead::Unreadable;
+    }
+    marker_in(p.environ().iter().map(|e| e.to_string_lossy().to_string()))
+}
+
+fn marker_in(entries: impl Iterator<Item = String>) -> EnvRead {
+    let prefix = format!("{MARKER_VARIABLE}=");
+    for entry in entries {
+        if let Some(value) = entry.strip_prefix(&prefix) {
+            return EnvRead::Value(value.to_string());
+        }
+    }
+    EnvRead::Absent
+}
+
+pub struct Rule<'a> {
+    pub boundary: Boundary,
+    pub wrapper: u32,
+    pub run_id: &'a str,
+    /// Seconds, as `Proc::start_time`.
+    pub started: u64,
+    pub uid: u32,
+    /// The project root and the run directory.
+    pub places: &'a [PathBuf],
+}
+
+#[derive(Debug, Default)]
+pub struct Found {
+    pub ours: Vec<Proc>,
+    /// Unreadable newcomers whose working directory is inside a run place.
+    pub by_place: Vec<Proc>,
+    /// Unreadable newcomers that could be neither ruled in nor out.
+    pub unattributed: usize,
+}
+
+/// A marker belongs to the run when it is the run's id or a nested run's
+/// (`<id>/<inner>`).
+pub fn owns(marker: &str, run_id: &str) -> bool {
+    marker == run_id
+        || marker
+            .strip_prefix(run_id)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+pub fn platform_boundary() -> Boundary {
+    if cfg!(target_os = "linux") {
+        Boundary::Descendants
+    } else {
+        Boundary::Marker
+    }
+}
+
+pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Found {
+    let mut found = Found::default();
+    let excluded = |pid: u32| pid == 0 || pid == 1 || pid == rule.wrapper;
+    match rule.boundary {
+        Boundary::Descendants => {
+            let mut children: HashMap<u32, Vec<&Seen>> = HashMap::new();
+            for s in after {
+                children.entry(s.proc.ppid).or_default().push(s);
+            }
+            let mut visited = HashSet::new();
+            let mut stack = vec![rule.wrapper];
+            while let Some(parent) = stack.pop() {
+                for s in children.get(&parent).into_iter().flatten() {
+                    if !visited.insert(s.proc.pid) {
+                        continue;
+                    }
+                    stack.push(s.proc.pid);
+                    if !excluded(s.proc.pid) {
+                        found.ours.push(s.proc.clone());
+                    }
+                }
+            }
+        }
+        Boundary::Marker => {
+            for s in after.iter().filter(|s| !excluded(s.proc.pid)) {
+                match &s.marker {
+                    EnvRead::Value(v) if owns(v, rule.run_id) => found.ours.push(s.proc.clone()),
+                    EnvRead::Unreadable => {
+                        let new = !before.contains(&(s.proc.pid, s.proc.start_time))
+                            && s.proc.start_time >= rule.started
+                            && s.uid == Some(rule.uid);
+                        if !new {
+                            continue;
+                        }
+                        let inside = s
+                            .proc
+                            .cwd
+                            .as_ref()
+                            .is_some_and(|c| rule.places.iter().any(|p| c.starts_with(p)));
+                        if inside {
+                            found.by_place.push(s.proc.clone());
+                        } else {
+                            found.unattributed += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    fn seen(pid: u32, ppid: u32, start: u64, marker: EnvRead, cwd: &str) -> Seen {
+        Seen {
+            proc: Proc {
+                pid,
+                ppid,
+                name: "x".into(),
+                cmdline: "x".into(),
+                start_time: start,
+                cwd: Some(PathBuf::from(cwd)),
+                rss: 0,
+                stopped: false,
+            },
+            uid: Some(501),
+            marker,
+        }
+    }
+
+    fn rule<'a>(boundary: Boundary, places: &'a [PathBuf]) -> Rule<'a> {
+        Rule {
+            boundary,
+            wrapper: 100,
+            run_id: "ab12",
+            started: 1000,
+            uid: 501,
+            places,
+        }
+    }
+
+    fn pids(procs: &[Proc]) -> Vec<u32> {
+        let mut v: Vec<u32> = procs.iter().map(|p| p.pid).collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn owns_exact_and_nested() {
+        assert!(owns("ab12", "ab12"));
+        assert!(owns("ab12/cd34", "ab12"));
+        assert!(!owns("ab123", "ab12"));
+        assert!(!owns("cd34", "ab12"));
+    }
+
+    #[test]
+    fn descendants_boundary_takes_the_whole_tree_and_nothing_else() {
+        let after = vec![
+            seen(100, 1, 1000, EnvRead::Absent, "/"),
+            seen(101, 100, 1001, EnvRead::Absent, "/"),
+            seen(102, 101, 1002, EnvRead::Absent, "/"),
+            seen(200, 1, 1003, EnvRead::Value("ab12".into()), "/"),
+        ];
+        let found = classify(&HashSet::new(), &after, &rule(Boundary::Descendants, &[]));
+        assert_eq!(pids(&found.ours), vec![101, 102]);
+        assert!(found.by_place.is_empty());
+        assert_eq!(found.unattributed, 0);
+    }
+
+    #[test]
+    fn marker_boundary_takes_marked_processes_wherever_they_hang() {
+        let after = vec![
+            seen(200, 1, 1001, EnvRead::Value("ab12".into()), "/"),
+            seen(201, 1, 1001, EnvRead::Value("ab12/ff00".into()), "/"),
+            seen(202, 1, 1001, EnvRead::Value("zz99".into()), "/"),
+            seen(203, 1, 1001, EnvRead::Absent, "/"),
+        ];
+        let found = classify(&HashSet::new(), &after, &rule(Boundary::Marker, &[]));
+        assert_eq!(pids(&found.ours), vec![200, 201]);
+    }
+
+    #[test]
+    fn marker_boundary_unreadable_new_process_is_placed_or_counted() {
+        let places = [PathBuf::from("/work/project")];
+        let r = rule(Boundary::Marker, &places);
+        let inside = seen(300, 1, 1001, EnvRead::Unreadable, "/work/project/sub");
+        let outside = seen(301, 1, 1001, EnvRead::Unreadable, "/elsewhere");
+        let found = classify(&HashSet::new(), &[inside.clone(), outside.clone()], &r);
+        assert_eq!(pids(&found.by_place), vec![300]);
+        assert_eq!(found.unattributed, 1);
+        assert!(found.ours.is_empty());
+
+        let mut known = HashSet::new();
+        known.insert((300, 1001));
+        known.insert((301, 1001));
+        let found = classify(&known, &[inside.clone(), outside.clone()], &r);
+        assert!(found.by_place.is_empty());
+        assert_eq!(found.unattributed, 0);
+
+        let old = seen(302, 1, 999, EnvRead::Unreadable, "/work/project");
+        let mut other_user = seen(303, 1, 1001, EnvRead::Unreadable, "/work/project");
+        other_user.uid = Some(0);
+        let mut unknown_user = seen(304, 1, 1001, EnvRead::Unreadable, "/work/project");
+        unknown_user.uid = None;
+        let found = classify(&HashSet::new(), &[old, other_user, unknown_user], &r);
+        assert!(found.by_place.is_empty());
+        assert_eq!(found.unattributed, 0);
+    }
+
+    #[test]
+    fn never_takes_the_wrapper_or_pid_1() {
+        let after = vec![
+            seen(1, 0, 1000, EnvRead::Value("ab12".into()), "/"),
+            seen(100, 1, 1000, EnvRead::Value("ab12".into()), "/"),
+            seen(101, 100, 1001, EnvRead::Value("ab12".into()), "/"),
+        ];
+        for boundary in [Boundary::Descendants, Boundary::Marker] {
+            let found = classify(&HashSet::new(), &after, &rule(boundary, &[]));
+            assert_eq!(pids(&found.ours), vec![101]);
+        }
+    }
+
+    /// Sleeps so that a test can spawn this test binary as a child whose
+    /// environment is readable (system binaries hide theirs on macOS).
+    #[test]
+    #[ignore]
+    fn sleeper_helper() {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn system_table_reads_the_marker_of_a_real_child() {
+        let marker = format!("t-{}", std::process::id());
+        let child = Guard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::boundary::tests::sleeper_helper",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(MARKER_VARIABLE, &marker)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let mut read = None;
+        for _ in 0..40 {
+            let rows = SystemRunTable.snapshot();
+            read = rows
+                .into_iter()
+                .find(|s| s.proc.pid == pid)
+                .map(|s| s.marker);
+            if read == Some(EnvRead::Value(marker.clone())) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(read, Some(EnvRead::Value(marker)));
+    }
+}
