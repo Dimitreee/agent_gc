@@ -1882,3 +1882,161 @@ fn run_keeps_the_agent_status_when_its_streams_are_broken() {
     let status = spawn(&["--mode"], std::process::Stdio::null(), broken_pipe());
     assert_eq!(status.code(), Some(125));
 }
+
+/// Kills, when dropped, the wrapper started by a test and waits for it.
+struct WrapperGuard(Option<std::process::Child>);
+
+impl Drop for WrapperGuard {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn run_passes_sigterm_to_the_command_and_still_cleans_up() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let guard = HelperGuard(dir.path().join("ready"));
+    // Leaves the helper, then waits in `sleep`, which has no trap: SIGTERM
+    // ends it, and the run passes on 128 + 15.
+    let script = leaves_a_helper(&guard.0).replace("done; exit 0", "done; exec sleep 30");
+    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("agent-gc"))
+        .env("HOME", dir.path().join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", dir.path().join("data"))
+        .env("AGENT_GC_RUN_DIR", dir.path().join("runs"))
+        .env_remove("CI")
+        .env_remove("AGENT_GC_RUN")
+        .current_dir(&work)
+        .args(["run", "--", "sh", "-c", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut wrapper = WrapperGuard(Some(child));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while guard.pid().is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let helper = guard.pid().expect("the helper never ran");
+    let pid = wrapper.0.as_ref().unwrap().id() as i32;
+    // SAFETY: a plain signal to the wrapper this test started.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let out = wrapper.0.take().unwrap().wait_with_output().unwrap();
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(143), "{err}");
+    assert!(err.contains("left 1 process"), "{err}");
+    assert!(
+        err.lines()
+            .any(|l| l.contains(&helper.to_string()) && l.contains("ended")),
+        "{err}"
+    );
+    guard.assert_gone();
+}
+
+/// Kills, when dropped, the process whose pid a test wrote to a file.
+#[cfg(target_os = "linux")]
+struct KillOnDrop(std::path::PathBuf);
+
+#[cfg(target_os = "linux")]
+impl KillOnDrop {
+    fn pid(&self) -> i32 {
+        fs::read_to_string(&self.0)
+            .expect("no pid file")
+            .trim()
+            .parse()
+            .unwrap()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+        {
+            // SAFETY: a plain kill of the process this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_leaves_a_child_its_process_had_before_the_run() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let service = KillOnDrop(dir.path().join("service-pid"));
+    let report = dir.path().join("r.json");
+    // The shell starts a service, then becomes the wrapper: the service is
+    // the wrapper's child from the start, and not the run's.
+    let script = format!(
+        "sleep 300 >/dev/null 2>&1 & echo $! > {}; exec \"$AGENT_GC\" run --report {} -- true",
+        quoted(&service.0),
+        quoted(&report)
+    );
+    let out = std::process::Command::new("sh")
+        .args(["-c", &script])
+        .env("AGENT_GC", assert_cmd::cargo::cargo_bin("agent-gc"))
+        .env("HOME", dir.path().join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("AGENT_GC_DATA_DIR", dir.path().join("data"))
+        .env("AGENT_GC_RUN_DIR", dir.path().join("runs"))
+        .env_remove("CI")
+        .env_remove("AGENT_GC_RUN")
+        .current_dir(&work)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(v["boundary"], "descendants", "{v}");
+    assert_eq!(v["verdict"], "clean", "{v}");
+    assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
+    assert!(alive(service.pid()), "the service was ended: {err}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn run_report_mode_under_descent_leaves_the_leftover_running() {
+    let dir = run_fixture();
+    let work = dir.path().join("work");
+    let leftover = KillOnDrop(dir.path().join("leftover-pid"));
+    let report = dir.path().join("r.json");
+    let script = format!(
+        "sleep 300 >/dev/null 2>&1 & echo $! > {}; exit 0",
+        quoted(&leftover.0)
+    );
+    let out = run_command(
+        dir.path(),
+        &work,
+        &[
+            "--mode",
+            "report",
+            "--report",
+            report.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(v["boundary"], "descendants", "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["kind"], "process", "{v}");
+    assert_eq!(items[0]["outcome"], "left", "{v}");
+    assert_eq!(items[0]["attributed_by"], "descendants", "{v}");
+    assert_eq!(items[0]["pid"], leftover.pid(), "{v}");
+    assert!(alive(leftover.pid()), "report mode ended the leftover");
+}
