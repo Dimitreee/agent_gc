@@ -50,6 +50,7 @@ impl RunTable for SystemRunTable {
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
         sys.processes()
             .values()
+            .filter(|p| p.thread_kind().is_none())
             .map(|p| {
                 let pid = p.pid().as_u32();
                 Seen {
@@ -131,10 +132,11 @@ pub struct Found {
 /// A marker belongs to the run when it is the run's id or a nested run's
 /// (`<id>/<inner>`).
 pub fn owns(marker: &str, run_id: &str) -> bool {
-    marker == run_id
-        || marker
-            .strip_prefix(run_id)
-            .is_some_and(|rest| rest.starts_with('/'))
+    !run_id.is_empty()
+        && (marker == run_id
+            || marker
+                .strip_prefix(run_id)
+                .is_some_and(|rest| rest.starts_with('/')))
 }
 
 pub fn platform_boundary() -> Boundary {
@@ -147,6 +149,9 @@ pub fn platform_boundary() -> Boundary {
 
 pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Found {
     let mut found = Found::default();
+    if rule.wrapper <= 1 {
+        return found;
+    }
     let excluded = |pid: u32| pid == 0 || pid == 1 || pid == rule.wrapper;
     match rule.boundary {
         Boundary::Descendants => {
@@ -161,13 +166,14 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
                     if !visited.insert(s.proc.pid) {
                         continue;
                     }
-                    stack.push(s.proc.pid);
                     if !excluded(s.proc.pid) {
+                        stack.push(s.proc.pid);
                         found.ours.push(s.proc.clone());
                     }
                 }
             }
         }
+        Boundary::Marker if rule.run_id.is_empty() => {}
         Boundary::Marker => {
             for s in after.iter().filter(|s| !excluded(s.proc.pid)) {
                 match &s.marker {
@@ -195,6 +201,8 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
             }
         }
     }
+    found.ours.sort_by_key(|p| p.pid);
+    found.by_place.sort_by_key(|p| p.pid);
     found
 }
 
@@ -232,8 +240,7 @@ mod tests {
     }
 
     fn pids(procs: &[Proc]) -> Vec<u32> {
-        let mut v: Vec<u32> = procs.iter().map(|p| p.pid).collect();
-        v.sort();
+        let v: Vec<u32> = procs.iter().map(|p| p.pid).collect();
         v
     }
 
@@ -243,6 +250,88 @@ mod tests {
         assert!(owns("ab12/cd34", "ab12"));
         assert!(!owns("ab123", "ab12"));
         assert!(!owns("cd34", "ab12"));
+        assert!(!owns("", ""));
+        assert!(!owns("/x", ""));
+        assert!(!owns("ab12", ""));
+    }
+
+    #[test]
+    fn empty_run_id_owns_nothing_under_the_marker_boundary() {
+        let after = vec![
+            seen(200, 1, 1001, EnvRead::Value("".into()), "/"),
+            seen(201, 1, 1001, EnvRead::Value("/x".into()), "/"),
+        ];
+        let mut r = rule(Boundary::Marker, &[]);
+        r.run_id = "";
+        assert!(classify(&HashSet::new(), &after, &r).ours.is_empty());
+    }
+
+    #[test]
+    fn a_wrapper_of_0_or_1_finds_nothing() {
+        let after = vec![
+            seen(1, 0, 1000, EnvRead::Absent, "/"),
+            seen(101, 1, 1001, EnvRead::Absent, "/"),
+            seen(102, 0, 1001, EnvRead::Absent, "/"),
+        ];
+        for wrapper in [0, 1] {
+            let mut r = rule(Boundary::Descendants, &[]);
+            r.wrapper = wrapper;
+            let found = classify(&HashSet::new(), &after, &r);
+            assert!(found.ours.is_empty());
+        }
+    }
+
+    #[test]
+    fn never_walks_through_pid_1_or_0() {
+        let after = vec![
+            seen(1, 100, 1000, EnvRead::Absent, "/"),
+            seen(0, 100, 1000, EnvRead::Absent, "/"),
+            seen(500, 1, 1001, EnvRead::Absent, "/"),
+            seen(501, 0, 1001, EnvRead::Absent, "/"),
+            seen(101, 100, 1001, EnvRead::Absent, "/"),
+        ];
+        let found = classify(&HashSet::new(), &after, &rule(Boundary::Descendants, &[]));
+        assert_eq!(pids(&found.ours), vec![101]);
+    }
+
+    #[test]
+    fn results_are_sorted_by_pid() {
+        let after = vec![
+            seen(103, 100, 1001, EnvRead::Absent, "/"),
+            seen(101, 100, 1001, EnvRead::Absent, "/"),
+            seen(102, 101, 1001, EnvRead::Absent, "/"),
+        ];
+        let found = classify(&HashSet::new(), &after, &rule(Boundary::Descendants, &[]));
+        assert_eq!(pids(&found.ours), vec![101, 102, 103]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_lists_processes_not_threads() {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+        let me = std::process::id();
+        let thread_ids: Vec<u32> = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|tid| *tid != me)
+            .collect();
+        assert!(!thread_ids.is_empty());
+        let rows = SystemRunTable.snapshot();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        thread.join().unwrap();
+        for row in rows {
+            assert!(
+                !thread_ids.contains(&row.proc.pid),
+                "thread {} listed as a process",
+                row.proc.pid
+            );
+        }
     }
 
     #[test]
