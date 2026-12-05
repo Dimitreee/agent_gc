@@ -21,6 +21,7 @@
 - Leftover process: `SIGTERM`, `SIGKILL` after 5 seconds (`procs::terminate` already does this). `--timeout`: `SIGTERM`, `SIGKILL` 10 seconds later.
 - JSON report: `"schema": 1`, field names exactly as in the spec.
 - Wording rule of the repository: full words in user-facing text, no personal or company names anywhere.
+- **Tests inside `agent-gc-core` never use the `Descendants` boundary with real processes and never call `become_reaper` or `waitpid(-1)`:** the test binary would then own, reap and end the children of every other test running beside it. In-process tests pass `Boundary::Marker` (it works on Linux too). The `Descendants` path with real processes is tested only through the built `agent-gc` binary (Task 6), which is a wrapper of its own.
 - Unix only (`#[cfg(unix)]`), as the rest of the process code. Linux and macOS both pass `cargo test --workspace`.
 
 ## Decisions the spec left to the builder
@@ -190,6 +191,8 @@ Run: `cargo test -p agent-gc-core run::boundary` — Expected: PASS on the local
 pub struct Start<'a> {
     pub command: &'a [String], pub env: &'a [(String, String)],
     pub timeout: Option<Duration>,
+    pub reap_adopted: bool,     // true only with Boundary::Descendants: wait with waitpid(-1) and discard adopted children;
+                                // false: wait for the one child only (Child::try_wait)
 }
 pub fn become_reaper() -> bool;                       // prctl(PR_SET_CHILD_SUBREAPER) on Linux; false elsewhere
 pub fn start_and_wait(s: &Start) -> Ended;            // stdio inherited; signals passed on; reaps adopted children
@@ -217,17 +220,16 @@ fn leftover_that_ignores_sigterm_is_killed()      // sh -c "(trap '' TERM; sleep
 fn leftover_that_respawns_is_ended_too()
 //   a leftover shell that on TERM starts another `sleep 300` before exiting; after end_processes
 //   no process of the run is alive (classify again returns empty `ours`)
-#[cfg(target_os = "linux")]
-fn env_cleared_leftover_is_still_ours_on_linux()  // sh -c 'env -i sleep 300 & exit 0' -> one Removed item
+// every test above passes Boundary::Marker and reap_adopted = false (see Global Constraints)
 ```
 
 - [ ] **Step 2: Run** `cargo test -p agent-gc-core run::exec` — Expected: FAIL (module missing).
 - [ ] **Step 3: Implement.**
-  - `start_and_wait`: `std::process::Command` with the extra environment; spawn errors map `NotFound` → 127, anything else → 126. Handlers for `SIGTERM`, `SIGHUP`, `SIGINT` only set flags; the wait loop polls `waitpid(-1, WNOHANG)` every 50 ms, keeps the status of the main child, discards the others, forwards flagged signals per the signal rule above, and applies the timeout (`SIGTERM`, then `SIGKILL` after 10 s).
+  - `start_and_wait`: `std::process::Command` with the extra environment; spawn errors map `NotFound` → 127, anything else → 126. Handlers for `SIGTERM`, `SIGHUP`, `SIGINT` only set flags; the wait loop polls every 50 ms (`waitpid(-1, WNOHANG)` keeping the main child's status and discarding the others when `reap_adopted`, else `Child::try_wait`), forwards flagged signals per the signal rule above, and applies the timeout (`SIGTERM`, then `SIGKILL` after 10 s).
   - `end_processes`: snapshot, `classify`, read `listening_ports` for each of `ours`, then `procs::terminate` each; repeat snapshot and classify until `ours` is empty, at most 5 rounds; a process still alive after that is `Left` with an `error`. `by_place` processes become `Left` items with `attributed_by: "place"` and are never signalled.
   - `listening_ports`: Linux — socket inodes from `/proc/<pid>/fd`, matched against listening rows of `/proc/net/tcp` and `/proc/net/tcp6`; macOS — `lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN -Fn`. Any failure: empty.
   - Unit test for the two parsers with fixed text: `fn parses_listening_rows()` (Linux row with state `0A` and port hex `1F40` → 8000; `lsof` line `n*:8000` → 8000).
-- [ ] **Step 4: Run** `cargo test -p agent-gc-core run::exec procs::` — Expected: PASS.
+- [ ] **Step 4: Run** `cargo test -p agent-gc-core run::exec` and `cargo test -p agent-gc-core procs::` — Expected: PASS.
 - [ ] **Step 5: Commit** `feat(run): start the command, hold its descendants, end what is left`
 
 ### Task 4: Files: run directory, worktrees, build caches
@@ -297,13 +299,14 @@ pub struct Host<'a> {
     pub table: &'a dyn RunTable, pub graveyard: &'a Graveyard,
     pub cwd: &'a Path, pub home: &'a Path, pub base: &'a Path,     // base of run directories
     pub outer_marker: Option<&'a str>,
+    pub boundary: Boundary,     // the CLI passes platform_boundary(); core tests pass Marker
 }
 pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Report>;  // Err only before the command starts
 // report.rs
 pub fn text(r: &Report, run_dir_kept: Option<&Path>) -> String;
 ```
 
-Order inside `run`: `become_reaper` → `sweep_stale` → `make` → `before` and process snapshot → `start_and_wait` → `end_processes` → `temp_item` (after the processes) → `new_worktrees` → `new_caches` → `verdict` → `exit_status` → `Report`.
+Order inside `run`: `become_reaper` (only when `host.boundary` is `Descendants`; if it returns false, fall back to `Marker`) → `sweep_stale` → `make` → `before` and process snapshot → `start_and_wait` → `end_processes` → `temp_item` (after the processes) → `new_worktrees` → `new_caches` → `verdict` → `exit_status` → `Report`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -376,6 +379,10 @@ fn run_without_command_is_125()               // `run`, `run --`, `run --mode cl
 fn run_unknown_command_is_127()
 fn run_timeout_is_124()                       // run --timeout 1s -- sleep 30 -> 124 in under 15 s
 fn run_quiet_clean_prints_nothing()           // run --quiet -- true -> stderr empty
+#[cfg(target_os = "linux")]
+fn run_ends_an_env_cleared_leftover_on_linux()
+//   run --report r.json -- sh -c 'env -i sleep 300 >/dev/null 2>&1 & exit 0'
+//   -> r.json: boundary "descendants", one process item, outcome "removed", attributed_by "descendants"
 fn run_help_shows_usage()                     // run --help -> status 0, stdout contains "agent-gc run [options] -- <command>"
 ```
 
