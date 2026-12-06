@@ -28,8 +28,8 @@ export default defineConfig({
 				{
 					label: 'Features',
 					items: [
-						{ label: 'Start cost & context sources', slug: 'features/start-cost' },
 						{ label: 'agent-gc run', slug: 'features/run' },
+						{ label: 'Start cost & context sources', slug: 'features/start-cost' },
 						{ label: 'Automatic cleaning', slug: 'features/cleaning' },
 						{ label: 'Repository budget', slug: 'features/repo-budget' },
 						{ label: 'agent-gc top', slug: 'features/top' },

@@ -12,7 +12,7 @@ Agent GC cleans up after coding agents and shows that it did.
 agent-gc run -- claude -p "fix the failing test"
 ```
 
-`agent-gc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. In the default mode the exit status is the agent's own unless something could not be removed (then 90) or something could not be checked (then 91, by default only when `CI` is set); with `--mode strict` the run also fails when the agent left anything at all, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/).
+`agent-gc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. In the default mode the exit status is the agent's own unless something could not be removed (then 90) or something could not be checked (then 91, by default only when `CI` is set and not empty); with `--mode strict` the run also fails when the agent left anything at all, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/).
 
 ## On your machine
 
@@ -62,9 +62,9 @@ Every green build of `main` is published as a release; checksums are in `SHA256S
 
 ## What it won't do without asking
 
-- **Nothing is removed or switched off** until you confirm automatic mode once (**Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`).
+- **Nothing is removed or switched off** until you confirm automatic mode once (**Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`). `agent-gc run` is the one command that removes without that confirmation, and only what the run you started with it left behind.
 - **Everything is reversible**: removed items stay restorable for a while (temp files and build caches a day, the rest a week), and a switched-off source can be switched back on at any time.
-- **It never kills an agent session**, never touches agent memory and never deletes a config.
+- **It never ends an agent session**, never touches agent memory and never deletes a config.
 
 The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee.github.io/agent_gc/features/cleaning/).
 

@@ -1,15 +1,18 @@
 ---
 title: Agent GC
-description: Your coding agent pays for everything it loads before you type a word. Agent GC measures it, shows where it goes, and switches off what you don't use.
+description: Agent GC cleans up after coding agents and shows that it did. Run an agent through it and get a report of what the run left, with an exit status a job can act on.
 template: splash
 hero:
-  title: Your coding agent pays for everything it loads before you type a word.
-  tagline: Often 50–70k tokens per session — plugins, skills and MCP servers you forgot you installed. Agent GC measures it, shows where it goes, and switches off what you don't use.
+  title: Agent GC cleans up after coding agents and shows that it did.
+  tagline: Put it in front of an agent's command. It ends the processes the run left, deletes its temp files, removes the empty worktrees, and reports what it found with an exit status a CI job can act on.
   actions:
-    - text: Quick start
-      link: /agent_gc/quick-start/
+    - text: agent-gc run
+      link: /agent_gc/features/run/
       icon: right-arrow
       variant: primary
+    - text: Quick start
+      link: /agent_gc/quick-start/
+      variant: secondary
     - text: GitHub
       link: https://github.com/Dimitreee/agent_gc
       icon: github
@@ -18,6 +21,27 @@ hero:
 
 import { Tabs, TabItem, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 import Receipt from '../../components/Receipt.astro';
+
+## One line in front of the agent
+
+```sh
+agent-gc run -- claude -p "fix the failing test"
+```
+
+```
+agent-gc run 7f3a01bc: left 2 processes, 1 directory — removed
+  process  48211  python3 -m http.server 8000   listening on :8000  ended
+  process  48230  node watch.js                          ended
+  temp     411 MB in 3 entries                           deleted
+checked: processes (by marker), temp files, worktrees, build caches
+not checked: files outside the project, shared stores (Docker, uv, npm)
+```
+
+The agent's own output and exit status pass through untouched. With `--mode strict` the run fails when the agent left anything at all; `--report <file>` writes the same as JSON. What it could not look at, it names: "clean" never stands for a place that was not checked. It works with any agent and reads no transcripts. [agent-gc run](/agent_gc/features/run/)
+
+## On your machine
+
+Your coding agent also pays for everything it loads before you type a word: plugins, skills and MCP servers you forgot you installed. Agent GC measures that, shows where it goes, and switches off what you don't use.
 
 <Receipt />
 
@@ -50,14 +74,17 @@ Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent
 
 ## What it won't do without asking
 
-- **Nothing is removed or switched off** until you confirm once.
+- **Nothing is removed or switched off** until you confirm once. `agent-gc run` is the one command that removes without that confirmation, and only what the run you started with it left behind.
 - **Everything it removes or switches off can be brought back for a while** — a switched-off source can be switched back on at any time.
-- **It never kills an agent session**, never touches agent memory and never deletes a config.
+- **It never ends an agent session**, never touches agent memory and never deletes a config.
 - **Nothing leaves your machine** — no telemetry, no network calls.
 
 ## What it does
 
 <CardGrid>
+	<Card title="agent-gc run" icon="approve-check">
+		Run an agent's command, remove what the run left, and get a report and an exit status for CI. [agent-gc run](/agent_gc/features/run/)
+	</Card>
 	<Card title="Measure" icon="magnifier">
 		What a session start really costs, from your agent's own transcripts. [Start cost](/agent_gc/features/start-cost/)
 	</Card>

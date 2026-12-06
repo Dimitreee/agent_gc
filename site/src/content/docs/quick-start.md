@@ -1,6 +1,6 @@
 ---
 title: "Quick start"
-description: "Install Agent GC, see your own start cost, and switch off what you don't use — in five minutes."
+description: "Install Agent GC, run an agent through it, see your own start cost, and switch off what you don't use — in five minutes."
 ---
 
 ## 1. Install
@@ -11,7 +11,27 @@ brew install dimitreee/tap/agent-gc
 
 No Homebrew? `npm i -g agent-gc-cli`. To try it without installing, `npx agent-gc-cli scan` — but the steps below need a permanent install. All options: [Install](/agent_gc/install/).
 
-## 2. See your receipt
+## 2. Run an agent and leave the place clean
+
+Put `agent-gc run --` in front of the command that starts your agent:
+
+```sh
+agent-gc run -- claude -p "fix the failing test"
+```
+
+The agent runs as usual. When it exits, Agent GC ends the processes the run left running, deletes its temp files, removes the new worktrees with no work in them, and prints on standard error what it found and what it did:
+
+```
+agent-gc run 7c3f992b: clean
+checked: processes (by marker), temp files, worktrees, build caches
+not checked: files outside the project, shared stores (Docker, uv, npm)
+```
+
+Commits, branches and files in the project are never touched. To only look, add `--mode report`; to make a job fail when the agent left anything, `--mode strict`. In CI, `--report agent-gc.json` writes the same report for a machine. [agent-gc run](/agent_gc/features/run/)
+
+The rest of this page is about your own machine.
+
+## 3. See your receipt
 
 ```sh
 agent-gc scan
@@ -34,7 +54,7 @@ agent-gc scan
 
 Nothing has been changed yet. `scan` only looks.
 
-## 3. Switch something off
+## 4. Switch something off
 
 The easiest way is the terminal screen:
 
@@ -52,7 +72,7 @@ agent-gc toggle claude:~/.claude mcp:global:meshy on
 
 `agent-gc scan --json` lists the installation and source ids.
 
-## 4. Let it run on its own (optional)
+## 5. Let it run on its own (optional)
 
 ```sh
 agent-gc auto on

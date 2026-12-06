@@ -13,7 +13,26 @@ One line in a job:
 agent-gc run --report agent-gc.json -- claude -p "fix the failing test"
 ```
 
-When the `CI` environment variable is set, a check that could not be made fails a run whose agent exited 0 (status 91), unless the mode is `report`; see `--unknown` below.
+When the `CI` environment variable is set and not empty, a check that could not be made fails a run whose agent exited 0 (status 91), unless the mode is `report`; see `--unknown` below.
+
+In a GitHub Actions job, with the agent itself already installed:
+
+```yaml
+- name: Install Agent GC
+  run: |
+    curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
+    echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+- name: Run the agent
+  run: agent-gc run --mode strict --report agent-gc.json -- claude -p "fix the failing test"
+- name: Keep the report
+  if: always()
+  uses: actions/upload-artifact@v4
+  with:
+    name: agent-gc-report
+    path: agent-gc.json
+```
+
+The report is written whatever the agent's exit status was. A hosted runner is thrown away after the job, so there the report is what you gain; on a self-hosted runner or a long-lived host the cleaning matters too.
 
 ## On your machine
 
@@ -75,7 +94,7 @@ The result of the work is never removed: commits, branches, files in the project
 - **`strict`**: as `clean`, and the run fails when the agent left anything at all, removed or not. A process reported as left because it may belong to something that ran before the run also fails a strict run.
 - **`report`**: change nothing, report, exit with the agent's status. The run directory is kept and its path printed when the agent left files in it or a process is reported as left; otherwise the empty directory is removed.
 
-`--unknown fail|warn` says what happens when something could not be checked: today that is a project whose worktree list could not be read. The default is `fail` when `CI` is set and `warn` otherwise. With `fail` the run exits 91, but only when the agent exited 0 and the mode is not `report`.
+`--unknown fail|warn` says what happens when something could not be checked: today that is a project whose worktree list could not be read. The default is `fail` when `CI` is set and not empty, and `warn` otherwise. With `fail` the run exits 91, but only when the agent exited 0 and the mode is not `report`.
 
 ## Exit status
 
@@ -102,7 +121,7 @@ In `report` mode the status is always the agent's own (or 124, 126, 127 or 128 +
 - **On macOS, strangers that start inside the project.** Anything with a hidden environment that starts inside the project during a run (a new terminal tab, an editor running git) is reported as left by place; in `strict` that fails the run. A project whose root is the home folder makes this common.
 - **Processes that could not be attributed.** New processes of the same user whose environment cannot be read and that do not work in one of those places are only counted (`could not be attributed: N processes`). They are information, never a reason for `unknown`, and never fail a run.
 
-On Linux every descendant of the wrapper is found and ended, whatever program it is, with two exceptions. What the wrapper's process already had before the run, and anything below it, is neither reported nor ended. New direct children of the wrapper that do not carry the run's marker, when there were such earlier children (they may be orphans of those), are reported as left and not ended, and anything below them is not reported. What the run started through a daemon that was already running (a tmux server, `systemd-run`, `docker run -d`) is not a descendant and is not found. When the wrapper is pid 1 it uses the marker instead, as above. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
+On Linux every descendant of the wrapper is found and ended, whatever program it is, with two exceptions. A child the wrapper's process already had before the run, and what runs below that child, is neither reported nor ended. New direct children of the wrapper that do not carry the run's marker, when there were such earlier children (they may be orphans of those), are reported as left and not ended, and anything below them is not reported. What the run started through a daemon that was already running (a tmux server, `systemd-run`, `docker run -d`) is not a descendant and is not found. When the wrapper is pid 1 it uses the marker instead, as above. If the system refuses to make the wrapper the reaper of orphaned processes, the wrapper falls back to the marker and the report says so (`"boundary": "marker"`).
 
 `agent-gc run` is not a sandbox: it does not stop an agent from doing anything, it cleans up after it. For cleaning the rest of a Mac, use a general cleaner such as Mole.
 
