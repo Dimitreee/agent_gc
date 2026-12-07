@@ -276,7 +276,6 @@ pub fn value_is_ours(v: &Value) -> bool {
         .is_some_and(|c| is_ours(c) || is_legacy_sched(c))
 }
 
-/// The status line binary: refuses a temporary npx copy.
 /// This binary's path as other programs should call it. Run through the
 /// `agc` link (macOS reports the link's own path), it is the `agent-gc`
 /// beside the link, so settings and services never point at the short name.
@@ -295,6 +294,7 @@ fn long_name(exe: PathBuf) -> PathBuf {
     exe
 }
 
+/// The status line binary: refuses a temporary npx copy.
 pub fn installable_exe() -> anyhow::Result<PathBuf> {
     let exe = self_exe()?;
     if exe.components().any(|c| c.as_os_str() == "_npx") {

@@ -5,7 +5,6 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use agent_gc_core::procs::{ProcessTable, SystemProcesses};
@@ -18,18 +17,6 @@ const STDIN_MAX: u64 = 64 * 1024;
 pub fn run(kind: &str) {
     std::panic::set_hook(Box::new(|_| {}));
     let _ = std::panic::catch_unwind(|| body(kind));
-}
-
-/// This binary, with the short `agc` link mapped to `agent-gc`.
-fn self_exe() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    if exe.file_name().is_some_and(|n| n == "agc") {
-        let full = exe.with_file_name("agent-gc");
-        if full.exists() {
-            return Some(full);
-        }
-    }
-    Some(exe)
 }
 
 fn body(kind: &str) {
@@ -87,7 +74,7 @@ fn work(
 
 /// `agent-gc watch --run <id>` in its own session, detached from the hook.
 fn spawn_worker(id: &str) -> anyhow::Result<()> {
-    let exe = self_exe().ok_or_else(|| anyhow::anyhow!("cannot find the agent-gc binary"))?;
+    let exe = crate::status_line_owner::self_exe()?;
     let mut cmd = Command::new(exe);
     cmd.args(["watch", "--run", id])
         // Never inside a project: a process working in a worktree keeps it.

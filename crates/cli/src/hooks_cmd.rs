@@ -8,7 +8,6 @@ use agent_gc_core::claude::hooks_install::{command_for, is_agent_gc_command, set
 use agent_gc_core::config_edit::edit_json;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::watch::state;
-use anyhow::Context as _;
 
 use crate::sched::{claude_installs, confirm, hooks_installed};
 
@@ -132,7 +131,7 @@ pub fn command(engine: &Engine, args: &[String]) -> anyhow::Result<()> {
             );
         }
         Some("off") => {
-            let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+            let exe = crate::status_line_owner::self_exe()?;
             let n = hooks_off(engine, &exe)?;
             println!("hooks are off ({n} installation(s) checked); sessions already watched still finish");
         }
