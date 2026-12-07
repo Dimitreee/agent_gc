@@ -3,7 +3,7 @@ title: "Session hooks"
 description: "Clean up before and after every Claude Code session, however it was started, with one switch and nothing asked of the agent."
 ---
 
-`agent-gc hooks on` makes every Claude Code session start and end on a clean place. Agent GC takes a note of what exists when a session starts. When Claude Code exits, it ends the processes the session left, deletes its temp files and quarantines the new worktrees with no work in them. It does not matter how the session was started: from a terminal, an editor, a script. The agent is asked nothing and never sees it.
+`agent-gc hooks on` makes every Claude Code session start and end on a clean place. Agent GC takes a note of what exists when a session starts. When Claude Code exits, it ends the processes the session left, deletes its temp files and quarantines the new worktrees with no work in them. It does not depend on how the session was started: from a terminal and from scripts it is tested; from an editor or the desktop app it should work the same way (one Claude Code process per session) but has not been verified. The agent is asked nothing and never sees it.
 
 ```sh
 agent-gc hooks on      # asks first; --yes skips the question
@@ -35,11 +35,14 @@ What you start with `!` is found in the session's transcript, matched by its com
 
 On `/clear` and `/resume` the session does not end, so only part of the cleanup happens then; the rest waits for the real exit.
 
+A Claude Code started from inside a session (in a kept tmux, a terminal or an editor the session opened, or `claude -p` run by the agent) is watched on its own. While it runs, the outer session's cleanup leaves it and what it started alone.
+
 ## Limits
 
 - macOS hides the environment of its own system programs, so `AGENT_GC_KEEP` and Agent GC's marker cannot be read for them. One started during the session in the project or its temp dir is found by place and reported, never ended.
 - The macOS `mktemp` ignores `TMPDIR`, so the files it makes cannot be attributed to a session.
 - MCP servers are found only through the process tree.
+- A Claude Code started inside `agent-gc run` is not watched on its own: the run cleans after it.
 - `!` commands are recognised by their words; one with quoted arguments containing spaces may not be. Use `AGENT_GC_KEEP=1` for that.
 
 Whatever cannot be checked is named in the result, not silently skipped.
