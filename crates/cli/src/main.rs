@@ -4,6 +4,7 @@
 mod args;
 mod heap;
 mod heap_all;
+mod hooks_cmd;
 mod limits;
 mod log;
 mod notice;
@@ -191,6 +192,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Some("limits") => limits::limits(&engine, args.get(1).map(String::as_str)),
         Some("notify") => notice::notify(&engine, args.get(1).map(String::as_str)),
         Some("sched") => sched::command(&engine, &args),
+        Some("hooks") => hooks_cmd::command(&engine, &args),
         Some("daemon") => daemon(&engine),
         Some("log") => log::run(&engine, &args),
         Some("heap") => heap::run(&engine, &args),

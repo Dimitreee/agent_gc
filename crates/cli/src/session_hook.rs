@@ -90,6 +90,8 @@ fn spawn_worker(id: &str) -> anyhow::Result<()> {
     let exe = self_exe().ok_or_else(|| anyhow::anyhow!("cannot find the agent-gc binary"))?;
     let mut cmd = Command::new(exe);
     cmd.args(["watch", "--run", id])
+        // Never inside a project: a process working in a worktree keeps it.
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
