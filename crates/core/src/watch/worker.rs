@@ -24,6 +24,32 @@ pub struct WorkerHost<'a> {
     pub alive: &'a dyn Fn(u32, u64) -> bool,
 }
 
+/// Build a [`WorkerHost`] from what a process has (the store, the
+/// environment for the run directory) and run `f` with it. Shared by the
+/// detached worker and the background service.
+pub fn with_host<R>(
+    store: &crate::store::Store,
+    home: &Path,
+    env: &HashMap<String, String>,
+    alive: &dyn Fn(u32, u64) -> bool,
+    f: impl FnOnce(&WorkerHost) -> R,
+) -> R {
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let run_base =
+        crate::run::files::base_dir(env.get("AGENT_GC_RUN_DIR").map(String::as_str), euid);
+    let graveyard = crate::gc::graveyard::Graveyard::new(store.root().join("graveyard"));
+    let host = WorkerHost {
+        table: &crate::run::boundary::SystemRunTable,
+        graveyard: &graveyard,
+        store,
+        home,
+        run_base: &run_base,
+        alive,
+    };
+    f(&host)
+}
+
 /// How often the descendants are sampled.
 const TICK: Duration = Duration::from_secs(5);
 /// After Claude Code exits: its own shutdown (MCP servers, background

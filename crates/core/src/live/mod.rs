@@ -80,6 +80,10 @@ pub trait Host {
     /// Give back what was quarantined to whoever came back for it. Cheap;
     /// called at start and whenever new agents are looked for.
     fn returned(&self) {}
+    /// Finish the watches nobody finished. Errors are journaled by the
+    /// implementation, never fatal. Called at start and after each agent
+    /// exit (after the grace).
+    fn finish_stale(&self) {}
 }
 
 impl Host for Engine {
@@ -106,6 +110,9 @@ impl Host for Engine {
     fn sample(&self) {
         Engine::sample_starts(self);
     }
+    fn finish_stale(&self) {
+        Engine::finish_stale_watches(self);
+    }
 }
 
 /// An engine shared with others (the tray app): locked per call.
@@ -127,6 +134,9 @@ impl<H: Host> Host for std::sync::Mutex<H> {
     }
     fn sample(&self) {
         lock(self).sample()
+    }
+    fn finish_stale(&self) {
+        lock(self).finish_stale()
     }
 }
 
@@ -199,6 +209,7 @@ pub fn run(
         }
     };
     host.returned();
+    host.finish_stale();
     // Catch up: what the pacer says is due, and young garbage (cheap).
     if let Some(g) = host.pending() {
         run_one(g, &mut left);
@@ -246,6 +257,7 @@ pub fn run(
         let mut not_before = SystemTime::now();
         if ready(agent_exit, cfg.grace, now) {
             agent_exit = None;
+            host.finish_stale();
             run_one(Generation::Young, &mut left);
             recompute = true;
         }
@@ -362,6 +374,7 @@ mod tests {
         watch: Vec<PathBuf>,
         samples: Mutex<u32>,
         returned: Mutex<u32>,
+        stale: Mutex<u32>,
     }
     impl Fake {
         fn new(due: Option<Due>) -> Arc<Fake> {
@@ -375,6 +388,7 @@ mod tests {
                 watch: vec![],
                 samples: Mutex::new(0),
                 returned: Mutex::new(0),
+                stale: Mutex::new(0),
             })
         }
         fn log(&self) -> Vec<String> {
@@ -396,6 +410,9 @@ mod tests {
         }
         fn returned(&self) {
             *self.returned.lock().unwrap() += 1;
+        }
+        fn finish_stale(&self) {
+            *self.stale.lock().unwrap() += 1;
         }
         fn collect(&self, g: Generation) -> Result<CleanedSummary> {
             if !self.confirmed {
@@ -495,6 +512,25 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         t.join().unwrap();
         assert_eq!(host.log(), ["Young", "Young"]);
+    }
+
+    #[test]
+    fn stale_watches_are_finished_at_start_and_after_each_agent_exit() {
+        let mut agent = crate::testchild::sleep();
+        let host = Fake::new(far());
+        *host.agents.lock().unwrap() = vec![agent.id()];
+        let stop = Arc::new(AtomicBool::new(false));
+        let (h, s) = (host.clone(), stop.clone());
+        let t = std::thread::spawn(move || run(h.as_ref(), &fast(), &s, &|_, _| {}).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(*host.stale.lock().unwrap(), 1, "at start");
+        host.agents.lock().unwrap().clear();
+        agent.kill().unwrap();
+        agent.wait().unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        stop.store(true, Ordering::Relaxed);
+        t.join().unwrap();
+        assert_eq!(*host.stale.lock().unwrap(), 2, "and after the exit");
     }
 
     #[test]

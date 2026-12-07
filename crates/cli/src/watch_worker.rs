@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_gc_core::procs::{ProcessTable, SystemProcesses};
-use agent_gc_core::run::{boundary, files};
 use agent_gc_core::store::Store;
 use agent_gc_core::watch::{hook, worker};
 
@@ -45,18 +44,8 @@ pub fn run(args: &[String]) {
 
 fn work(id: &str, env: &HashMap<String, String>, store: &Store) -> anyhow::Result<()> {
     let home = hook::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
-    // SAFETY: geteuid has no preconditions.
-    let euid = unsafe { libc::geteuid() };
-    let run_base = files::base_dir(env.get("AGENT_GC_RUN_DIR").map(String::as_str), euid);
-    let graveyard = agent_gc_core::gc::graveyard::Graveyard::new(store.root().join("graveyard"));
     let alive = |pid: u32, start: u64| SystemProcesses.alive(pid, start);
-    let host = worker::WorkerHost {
-        table: &boundary::SystemRunTable,
-        graveyard: &graveyard,
-        store,
-        home: &home,
-        run_base: &run_base,
-        alive: &alive,
-    };
-    worker::work(id, &host, &STOP)
+    worker::with_host(store, &home, env, &alive, |host| {
+        worker::work(id, host, &STOP)
+    })
 }
