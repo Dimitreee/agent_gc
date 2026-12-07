@@ -1074,3 +1074,81 @@ fn stale_pass_completes_a_finish_cut_short() {
     assert_eq!(p.graveyard.list().len(), buried, "moved twice");
     assert_eq!(finish_stale(&h), 0);
 }
+
+/// The system's processes, with one shown as a Claude Code carrying
+/// `marker` (a fake one: a shell).
+struct AsClaude<'a> {
+    pid: u32,
+    marker: &'a str,
+}
+impl RunTable for AsClaude<'_> {
+    fn snapshot(&self) -> Vec<Seen> {
+        let mut rows = SystemRunTable.snapshot();
+        for s in rows.iter_mut().filter(|s| s.proc.pid == self.pid) {
+            s.proc.name = "claude".into();
+            s.proc.cmdline = "claude".into();
+            s.marker = EnvRead::Value(self.marker.to_string());
+        }
+        rows
+    }
+}
+
+/// Review round 2, I1: a Claude Code started from inside watch A's session
+/// (in a kept tmux) carries A's marker, and so do what it starts outside
+/// Bash. While it lives, A's partial and finish leave what is below it and
+/// what its own watch recorded; a loose process of A is still ended.
+#[test]
+fn the_outer_watch_leaves_what_a_nested_claude_code_owns() {
+    let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
+    let f = fx();
+    let a = watch(&f, (DEAD, uniq()), None, 1);
+    let _sweep = Sweep(state::marker(&a.id));
+    let m1 = state::session_marker(&a.id, 1);
+    let ready = f.work.join("ready-inner");
+    let body = format!("AGENT_GC_RUN=\"$M\" {}", launch_leftover("sleep", &ready));
+    let (_inner, inner, go) = fake_claude(&f, "inner", &body);
+    std::fs::write(&go, &m1).unwrap();
+    wait_for(&ready);
+    let below = helper_with(&m1, Some(inner.0));
+    // Came loose from the inner Claude Code, recorded by its own watch.
+    let theirs = orphan(&f, &m1);
+    let b = watch(&f, inner, None, 1);
+    state::record(
+        &dir(&f),
+        &b.id,
+        &[Recorded {
+            pid: theirs,
+            start: row(theirs).unwrap().proc.start_time,
+            cwd: None,
+        }],
+    )
+    .unwrap();
+    // Recorded by A too, before it detached: still the inner one's.
+    state::record(&dir(&f), &a.id, &sample(&SystemRunTable.snapshot(), inner)).unwrap();
+    // `orphan` waits for its ready file, named after the marker.
+    std::fs::remove_file(f.work.join(format!("ready-{m1}").replace('/', "_"))).unwrap();
+    let loose = orphan(&f, &m1);
+    let tmp = state::temp_dir(&f.runs, &a.id, 1);
+    std::fs::write(tmp.join("f"), "x").unwrap();
+
+    let p = parts(&f);
+    let table = AsClaude {
+        pid: inner.0,
+        marker: &m1,
+    };
+    let h = host(&f, &p, &table, &system_alive);
+    let items = partial(&a, 1, &h);
+    assert_eq!(process_items(&items), vec![(loose, Outcome::Removed)]);
+    let r = finish(&a, &h);
+    assert!(
+        process_items(&r.items)
+            .iter()
+            .all(|(_, o)| *o != Outcome::Removed),
+        "{r:?}"
+    );
+    assert!(alive(inner.0), "the inner Claude Code itself");
+    assert!(alive(below), "below the inner Claude Code");
+    assert!(alive(theirs), "recorded by the inner watch");
+    assert!(!alive(loose));
+    assert!(tmp.join("f").exists(), "the inner one's TMPDIR");
+}

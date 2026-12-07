@@ -120,6 +120,65 @@ impl RunTable for Detached<'_> {
     }
 }
 
+/// The processes of another live Claude Code: any Claude Code process but
+/// the watch's, everything below one, and what another watch whose Claude
+/// Code lives has recorded. A Claude Code started from inside the session
+/// (in a kept tmux) carries the session's marker, and so does what it
+/// starts outside Bash; while it lives, none of it is this watch's.
+struct Others<'a> {
+    table: &'a dyn RunTable,
+    claude: (u32, u64),
+    /// Recorded by other live watches, and what the first look found.
+    known: HashSet<(u32, u64)>,
+}
+
+impl<'a> Others<'a> {
+    fn new(table: &'a dyn RunTable, w: &Watch, h: &WorkerHost) -> Self {
+        let dir = watches(h);
+        let mut known: HashSet<(u32, u64)> = state::list(&dir)
+            .iter()
+            .filter(|o| o.id != w.id && (h.alive)(o.claude_pid, o.claude_start))
+            .flat_map(|o| state::recorded(&dir, &o.id))
+            .map(|r| (r.pid, r.start))
+            .collect();
+        let claude = (w.claude_pid, w.claude_start);
+        known.extend(below_other_claudes(&table.snapshot(), claude));
+        Others {
+            table,
+            claude,
+            known,
+        }
+    }
+}
+
+fn below_other_claudes(rows: &[Seen], claude: (u32, u64)) -> HashSet<(u32, u64)> {
+    rows.iter()
+        .filter(|s| key(s) != claude && super::hook::is_claude(&s.proc))
+        .flat_map(|s| {
+            sample(rows, key(s))
+                .into_iter()
+                .map(|r| (r.pid, r.start))
+                .chain([key(s)])
+        })
+        .collect()
+}
+
+/// Theirs are shown without a marker: never this watch's, and strangers
+/// to its worktrees.
+impl RunTable for Others<'_> {
+    fn snapshot(&self) -> Vec<Seen> {
+        let mut rows = self.table.snapshot();
+        let now = below_other_claudes(&rows, self.claude);
+        for s in rows.iter_mut() {
+            if self.known.contains(&key(s)) || now.contains(&key(s)) {
+                s.marker = EnvRead::Absent;
+                s.keep = false;
+            }
+        }
+        rows
+    }
+}
+
 fn rule<'a>(
     w: &Watch,
     run_id: &'a str,
@@ -188,10 +247,11 @@ pub fn partial(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
 fn partial_noting(w: &Watch, n: u32, h: &WorkerHost) -> (Vec<Item>, bool) {
     let marker = state::session_marker(&w.id, n);
     let none = HashSet::new();
-    let table = Detached {
+    let detached = Detached {
         table: h.table,
         claude: (w.claude_pid, w.claude_start),
     };
+    let table = Others::new(&detached, w, h);
     let (typed, unread) = typed(w, h);
     let rule = rule(w, &marker, &none, &[], &typed);
     let (mut items, _, _) = exec::end_processes(&table, &none, &rule, true, false);
@@ -204,6 +264,8 @@ fn partial_noting(w: &Watch, n: u32, h: &WorkerHost) -> (Vec<Item>, bool) {
             .snapshot()
             .iter()
             .any(|s| matches!(&s.marker, EnvRead::Value(v) if owns(v, &marker)));
+    // (The unfiltered table: another Claude Code's process with this
+    // session's marker may use the temp dir too.)
     items.extend(files::temp_item(&session_dir(h.run_base, w, n), true, left));
     (items, unread)
 }
@@ -444,9 +506,34 @@ fn is_unclaimed_worktree(i: &Item) -> bool {
 /// busy (another live watch there, a run in progress) is deferred, and a
 /// later finish in the project decides it once nothing is busy.
 pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
+    let others = Others::new(h.table, w, h);
+    // Session markers another Claude Code's processes carry: their
+    // `TMPDIR` is that session's temp dir.
+    let held: Vec<String> = {
+        let rows = h.table.snapshot();
+        let now = below_other_claudes(&rows, others.claude);
+        rows.into_iter()
+            .filter(|s| others.known.contains(&key(s)) || now.contains(&key(s)))
+            .filter_map(|s| match s.marker {
+                EnvRead::Value(v) => Some(v),
+                _ => None,
+            })
+            .collect()
+    };
+    let h = &WorkerHost {
+        table: &others,
+        graveyard: h.graveyard,
+        store: h.store,
+        home: h.home,
+        run_base: h.run_base,
+        alive: h.alive,
+    };
     let dir = watches(h);
     let w = &scan_caches(w, h);
-    let recorded = state::recorded(&dir, &w.id);
+    let recorded: Vec<Recorded> = state::recorded(&dir, &w.id)
+        .into_iter()
+        .filter(|r| !others.known.contains(&(r.pid, r.start)))
+        .collect();
     let set: HashSet<(u32, u64)> = recorded.iter().map(|r| (r.pid, r.start)).collect();
     let cwds: Vec<PathBuf> = recorded
         .iter()
@@ -457,6 +544,9 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
         .iter()
         .map(|s| session_dir(h.run_base, w, s.n))
         .collect();
+    let (held, temps): (Vec<files::RunDir>, Vec<files::RunDir>) = temps
+        .into_iter()
+        .partition(|t| held.iter().any(|v| owns(v, &t.id)));
     let places: Vec<PathBuf> = w
         .before
         .project
@@ -496,6 +586,7 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
         busy: &is_busy,
     });
     let mut items = a.items;
+    items.extend(held.iter().filter_map(|t| files::temp_item(t, true, true)));
     if let Some(project) = &w.before.project {
         // A deferred worktree is another watch's, waiting to be decided:
         // not reported as one this watch has no evidence for.
