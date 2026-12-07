@@ -43,11 +43,14 @@ fn watches(h: &WorkerHost) -> PathBuf {
 }
 
 /// Descendants of the Claude Code process now, to be recorded. Nothing
-/// when that process (pid and start time) is not in the rows.
+/// when that process (pid and start time) is not in the rows. Never this
+/// process: the worker is the hook's child, so a descendant of Claude
+/// Code, until the hook exits.
 pub fn sample(rows: &[Seen], claude: (u32, u64)) -> Vec<Recorded> {
     if !rows.iter().any(|s| key(s) == claude) {
         return vec![];
     }
+    let me = std::process::id();
     let mut children: HashMap<u32, Vec<&Seen>> = HashMap::new();
     for s in rows {
         children.entry(s.proc.ppid).or_default().push(s);
@@ -57,7 +60,7 @@ pub fn sample(rows: &[Seen], claude: (u32, u64)) -> Vec<Recorded> {
     let mut stack = vec![claude.0];
     while let Some(parent) = stack.pop() {
         for s in children.get(&parent).into_iter().flatten() {
-            if s.proc.pid <= 1 || !visited.insert(s.proc.pid) {
+            if s.proc.pid <= 1 || s.proc.pid == me || !visited.insert(s.proc.pid) {
                 continue;
             }
             stack.push(s.proc.pid);
@@ -99,7 +102,9 @@ fn rule<'a>(
 ) -> Rule<'a> {
     Rule {
         boundary: Boundary::Recorded,
-        wrapper: 0,
+        // Under the recorded boundary the wrapper is only excluded: this
+        // process is never ended, even when recorded or marked.
+        wrapper: std::process::id(),
         run_id,
         started: w.claude_start,
         // SAFETY: geteuid has no preconditions.
@@ -187,14 +192,16 @@ pub(crate) fn scan_caches(w: &Watch, h: &WorkerHost) -> Watch {
 }
 
 /// Another run in progress, or another live watch in the project: either
-/// may own a new worktree.
+/// may own a new worktree. Run directories record no project, so a run
+/// anywhere on the machine counts.
 fn busy(h: &WorkerHost, dir: &Path, me: &str, project: &Path) -> bool {
     state::other_live_watch(dir, project, me, h.alive)
         || files::another_run_in_progress(h.run_base, 0, h.alive)
 }
 
 /// Worktrees deferred by earlier watches of the project, decided by the
-/// same rules; one still busy is deferred again.
+/// same rules. They stay in the list until decided: one left busy stays
+/// deferred, every other one is forgotten.
 fn decide_deferred(
     h: &WorkerHost,
     dir: &Path,
@@ -202,7 +209,7 @@ fn decide_deferred(
     me: &str,
     project: &Path,
 ) -> Vec<Item> {
-    let deferred = state::take_deferred(dir, project);
+    let deferred = state::deferred(dir, project);
     if deferred.is_empty() {
         return vec![];
     }
@@ -222,7 +229,7 @@ fn decide_deferred(
     let last = h.table.snapshot();
     let claimed = |p: &Path| deferred.iter().any(|d| d == p);
     let busy = |p: &Path| busy(h, dir, me, p);
-    files::new_worktrees(
+    let items = files::new_worktrees(
         &before,
         &files::WorktreeContext {
             graveyard: h.graveyard,
@@ -234,13 +241,28 @@ fn decide_deferred(
             claimed: Some(&claimed),
             busy: &busy,
         },
-    )
+    );
+    let decided: Vec<PathBuf> = deferred
+        .into_iter()
+        .filter(|d| {
+            !items
+                .iter()
+                .any(|i| is_busy_worktree(i) && i.path.as_ref() == Some(d))
+        })
+        .collect();
+    let _ = state::forget_deferred(dir, project, &decided);
+    items
+}
+
+fn is_busy_worktree(i: &Item) -> bool {
+    i.kind == Kind::Worktree && i.reason.as_deref() == Some(files::BUSY)
 }
 
 /// Claude Code has exited: `run::after` with the recorded boundary and
 /// this watch's marker. A new worktree is the watch's only with evidence
-/// (a recorded descendant worked in it); one left while another watch of
-/// the project lives is deferred to the last watch there.
+/// (a recorded descendant worked in it); one left because the project is
+/// busy (another live watch there, a run in progress) is deferred, and a
+/// later finish in the project decides it once nothing is busy.
 pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
     let dir = watches(h);
     let w = &scan_caches(w, h);
@@ -283,16 +305,7 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
     });
     let mut items = a.items;
     if let Some(project) = &w.before.project {
-        if state::other_live_watch(&dir, project, &w.id, h.alive) {
-            for i in items
-                .iter()
-                .filter(|i| i.kind == Kind::Worktree && i.reason.as_deref() == Some(files::BUSY))
-            {
-                if let Some(path) = &i.path {
-                    let _ = state::defer_worktree(&dir, project, path);
-                }
-            }
-        } else {
+        if !busy(h, &dir, &w.id, project) {
             let mine: Vec<PathBuf> = items.iter().filter_map(|i| i.path.clone()).collect();
             let theirs = decide_deferred(h, &dir, &marker, &w.id, project);
             items.extend(
@@ -300,6 +313,11 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
                     .into_iter()
                     .filter(|i| i.path.as_ref().is_none_or(|p| !mine.contains(p))),
             );
+        }
+        for i in items.iter().filter(|i| is_busy_worktree(i)) {
+            if let Some(path) = &i.path {
+                let _ = state::defer_worktree(&dir, project, path);
+            }
         }
     }
     let mut not_checked = a.not_checked;
@@ -333,9 +351,11 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
 
 /// Every unfinished watch whose Claude Code is gone and whose worker is
 /// gone too (machine slept, worker killed) is finished and marked done.
-/// Returns how many.
+/// Returns how many. A folder marked done but not moved (a worker died in
+/// between) is moved first.
 pub fn finish_stale(h: &WorkerHost) -> usize {
     let dir = watches(h);
+    state::move_done(&dir);
     let Some(start) = crate::run::own_start_time() else {
         return 0;
     };
@@ -389,44 +409,63 @@ pub(crate) fn work_with(
         e.set(&[claude.0]);
     }
     let mut handled: HashSet<u32> = HashSet::new();
+    // A failed record is journaled once until one succeeds again.
+    let mut failing = false;
     loop {
-        if stop.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let rows = h.table.snapshot();
-        // A reused pid is another process: Claude Code has exited.
-        if !rows.iter().any(|s| key(s) == claude) {
-            break;
-        }
-        state::record(&dir, id, &sample(&rows, claude))?;
-        drop(rows);
-        if let Some(now) = state::get(&dir, id) {
-            for s in &now.sessions {
-                if !s.ended {
-                    // Resumed: its next end is handled again.
-                    handled.remove(&s.n);
-                } else if handled.insert(s.n) {
-                    let _items = partial(&now, s.n, h);
+        loop {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            let rows = h.table.light();
+            // An empty read is a failed read, not an empty machine.
+            if !rows.is_empty() {
+                // A reused pid is another process: Claude Code may have
+                // exited; the look after the grace tells.
+                if !rows.iter().any(|s| key(s) == claude) {
+                    break;
+                }
+                match state::record(&dir, id, &sample(&rows, claude)) {
+                    Ok(()) => failing = false,
+                    Err(e) if !failing => {
+                        failing = true;
+                        super::hook::journal_error(h.store, "watch", &e);
+                    }
+                    Err(_) => {}
+                }
+                drop(rows);
+                if let Some(now) = state::get(&dir, id) {
+                    for s in &now.sessions {
+                        if !s.ended {
+                            // Resumed: its next end is handled again.
+                            handled.remove(&s.n);
+                        } else if handled.insert(s.n) {
+                            let _items = partial(&now, s.n, h);
+                        }
+                    }
                 }
             }
-        }
-        let exited = match &mut exits {
-            Some(e) => e.wait(tick).contains(&claude.0),
-            None => {
-                std::thread::sleep(tick);
-                false
+            let exited = match &mut exits {
+                Some(e) => e.wait(tick).contains(&claude.0),
+                None => {
+                    std::thread::sleep(tick);
+                    false
+                }
+            };
+            if exited {
+                break;
             }
-        };
-        if exited {
+        }
+        let until = Instant::now() + grace;
+        while Instant::now() < until {
+            if stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50).min(grace));
+        }
+        // One read that missed it is not an exit.
+        if !(h.alive)(claude.0, claude.1) {
             break;
         }
-    }
-    let until = Instant::now() + grace;
-    while Instant::now() < until {
-        if stop.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(50).min(grace));
     }
     let w = state::get(&dir, id).unwrap_or(w);
     let _report = finish(&w, h);

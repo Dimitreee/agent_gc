@@ -541,7 +541,7 @@ fn busy_worktree_is_deferred_then_decided_by_last_watch() {
         "{r:?}"
     );
     assert!(!wt.exists());
-    assert!(state::take_deferred(&dir(&f), &repo).is_empty());
+    assert!(state::deferred(&dir(&f), &repo).is_empty());
 }
 
 /// The system's processes plus one that cannot be ended, marked with
@@ -640,4 +640,224 @@ fn caches_born_after_the_watch_started_are_not_before() {
         .map(|i| i.path.clone().unwrap())
         .collect();
     assert_eq!(caches, vec![new]);
+}
+
+/// Important 1: a worktree left because a run is in progress (no other
+/// watch) is deferred, and a later finish in the project decides it once
+/// the run is gone.
+#[test]
+fn worktree_left_for_a_live_run_is_deferred_then_decided() {
+    let f = fx();
+    let repo = project(&f);
+    let a = watch(&f, (DEAD, uniq()), Some(&repo), 1);
+    let b = watch(&f, (DEAD + 1, uniq()), Some(&repo), 1);
+    let wt = add_worktree(&repo, "made-by-a");
+    worked_in(&f, &a, DEAD + 2, &wt);
+    files::make(&f.runs, "abcdef01", DEAD + 5, 7).unwrap();
+    let p = parts(&f);
+    let run_lives = |pid: u32, _: u64| pid == DEAD + 5;
+    let r = finish(&a, &host(&f, &p, &SystemRunTable, &run_lives));
+    assert_eq!(
+        worktree_items(&r),
+        vec![(wt.clone(), Outcome::Left, Some(files::BUSY.to_string()))]
+    );
+    assert!(wt.is_dir());
+    assert_eq!(state::deferred(&dir(&f), &repo), vec![wt.clone()]);
+    state::mark_done(&dir(&f), &a.id).unwrap();
+    // While the run lives, B leaves it deferred.
+    let r = finish(&b, &host(&f, &p, &SystemRunTable, &run_lives));
+    assert!(worktree_items(&r).is_empty(), "{r:?}");
+    assert_eq!(state::deferred(&dir(&f), &repo), vec![wt.clone()]);
+    // The run is gone: the next finish decides it.
+    let r = finish(&b, &host(&f, &p, &SystemRunTable, &|_, _| false));
+    assert_eq!(
+        worktree_items(&r),
+        vec![(wt.clone(), Outcome::Removed, None)],
+        "{r:?}"
+    );
+    assert!(!wt.exists());
+    assert!(state::deferred(&dir(&f), &repo).is_empty());
+}
+
+/// Minor 5a: the deferred list is read without emptying it; only what was
+/// decided is forgotten.
+#[test]
+fn deferred_worktrees_stay_until_forgotten() {
+    let f = fx();
+    let repo = project(&f);
+    let (x, y) = (f.work.join("x"), f.work.join("y"));
+    state::defer_worktree(&dir(&f), &repo, &x).unwrap();
+    state::defer_worktree(&dir(&f), &repo, &y).unwrap();
+    assert_eq!(state::deferred(&dir(&f), &repo), vec![x.clone(), y.clone()]);
+    assert_eq!(state::deferred(&dir(&f), &repo), vec![x.clone(), y.clone()]);
+    state::forget_deferred(&dir(&f), &repo, std::slice::from_ref(&x)).unwrap();
+    assert_eq!(state::deferred(&dir(&f), &repo), vec![y]);
+}
+
+/// The system's processes, except that the first read is empty and the
+/// next two lack the Claude Code process.
+struct Flaky {
+    calls: std::sync::atomic::AtomicUsize,
+    claude: (u32, u64),
+}
+impl RunTable for Flaky {
+    fn snapshot(&self) -> Vec<Seen> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let rows = SystemRunTable.snapshot();
+        match n {
+            0 => vec![],
+            1 | 2 => rows.into_iter().filter(|s| key(s) != self.claude).collect(),
+            _ => rows,
+        }
+    }
+}
+
+/// Important 2: a read that is empty or lacks a live Claude Code does not
+/// finish the watch.
+#[test]
+fn a_partial_read_does_not_finish_a_live_watch() {
+    let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
+    let f = fx();
+    let (_kid, claude, _go) = fake_claude(&f, "c", "");
+    let w = watch(&f, claude, None, 1);
+    let _sweep = Sweep(state::marker(&w.id));
+    let leftover = orphan(&f, &state::session_marker(&w.id, 1));
+    let table = Flaky {
+        calls: Default::default(),
+        claude,
+    };
+    let tick = Duration::from_millis(50);
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let p = parts(&f);
+            let h = host(&f, &p, &table, &system_alive);
+            work_with(&w.id, &h, &stop, tick, tick)
+        });
+        std::thread::sleep(tick * 12);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap().unwrap();
+    });
+    assert!(alive(leftover), "ended while Claude Code lives");
+    assert!(state::get(&dir(&f), &w.id).is_some(), "finished too early");
+    assert!(!dir(&f).join("done").join(&w.id).exists());
+    assert!(table.calls.load(Ordering::SeqCst) >= 4, "the loop stopped");
+}
+
+/// Minor 3: the worker is the hook's child for a moment, so a descendant
+/// of Claude Code; it never records or ends itself.
+#[test]
+fn the_worker_never_records_or_ends_itself() {
+    let f = fx();
+    let me = std::process::id();
+    let mine = crate::run::own_start_time().unwrap();
+    let rows = vec![seen(DEAD, 1, 5), seen(me, DEAD, mine)];
+    assert!(sample(&rows, (DEAD, 5)).is_empty());
+    let w = watch(&f, (DEAD, 5), None, 0);
+    let marker = state::marker(&w.id);
+    let set: HashSet<(u32, u64)> = [(me, mine)].into();
+    let mut row = seen(me, 1, mine);
+    row.marker = EnvRead::Value(marker.clone());
+    let found =
+        crate::run::boundary::classify(&HashSet::new(), &[row], &rule(&w, &marker, &set, &[]));
+    assert!(found.ours.is_empty() && found.kept.is_empty());
+}
+
+/// Minor 4: the tick's light read has what `sample` needs.
+#[test]
+fn light_rows_carry_what_sample_needs() {
+    let me = std::process::id();
+    let light = SystemRunTable.light();
+    let full = row(me).unwrap();
+    let mine = light.iter().find(|s| s.proc.pid == me).expect("listed");
+    assert_eq!(mine.proc.ppid, full.proc.ppid);
+    assert_eq!(mine.proc.start_time, full.proc.start_time);
+    assert_eq!(mine.proc.cwd, full.proc.cwd);
+}
+
+/// Minor 5b: a folder marked done but not moved is moved by the next
+/// stale pass.
+#[test]
+fn a_folder_marked_done_but_not_moved_is_moved() {
+    let f = fx();
+    let w = watch(&f, (DEAD, uniq()), None, 0);
+    std::fs::write(dir(&f).join(&w.id).join("done"), "").unwrap();
+    let p = parts(&f);
+    finish_stale(&host(&f, &p, &SystemRunTable, &|_, _| false));
+    assert!(!dir(&f).join(&w.id).exists());
+    assert!(dir(&f).join("done").join(&w.id).is_dir());
+}
+
+/// Minor 6: a failed record is journaled and the loop goes on (it returns
+/// `Ok` on `stop` instead of the error).
+#[test]
+fn a_failed_record_is_journaled_and_the_loop_goes_on() {
+    let f = fx();
+    let (_kid, claude, _go) = fake_claude(&f, "c", "");
+    let w = watch(&f, claude, None, 0);
+    // `recorded.json` cannot be replaced: it is a directory.
+    std::fs::create_dir_all(dir(&f).join(&w.id).join("recorded.json/x")).unwrap();
+    let since = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let tick = Duration::from_millis(50);
+    let stop = AtomicBool::new(false);
+    let p = parts(&f);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let h = host(&f, &p, &SystemRunTable, &system_alive);
+            work_with(&w.id, &h, &stop, tick, tick)
+        });
+        std::thread::sleep(tick * 4);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap().unwrap();
+    });
+    let errors = p
+        .store
+        .journal_since(since)
+        .into_iter()
+        .filter(|e| e.action == "error")
+        .count();
+    // Once, not on every tick.
+    assert_eq!(errors, 1);
+}
+
+/// Minor 9: a watch whose Claude Code is gone but whose worker lives is
+/// the worker's.
+#[test]
+fn stale_pass_skips_a_watch_whose_worker_lives() {
+    let f = fx();
+    let w = watch(&f, (DEAD, uniq()), None, 1);
+    state::write_owner(&dir(&f), &w.id, DEAD + 4, 1).unwrap();
+    let p = parts(&f);
+    let worker_lives = |pid: u32, _: u64| pid == DEAD + 4;
+    assert_eq!(
+        finish_stale(&host(&f, &p, &SystemRunTable, &worker_lives)),
+        0
+    );
+    assert!(state::get(&dir(&f), &w.id).is_some());
+    assert!(state::temp_dir(&f.runs, &w.id, 1).is_dir());
+}
+
+/// Minor 9: a worker that died in the middle of `finish` (before marking
+/// done) is completed by the stale pass, without doing anything twice.
+#[test]
+fn stale_pass_completes_a_finish_cut_short() {
+    let f = fx();
+    let repo = project(&f);
+    let w = watch(&f, (DEAD, uniq()), Some(&repo), 1);
+    let wt = add_worktree(&repo, "ours");
+    worked_in(&f, &w, DEAD + 2, &wt);
+    state::write_owner(&dir(&f), &w.id, DEAD + 4, 1).unwrap();
+    let p = parts(&f);
+    let h = host(&f, &p, &SystemRunTable, &|_, _| false);
+    // The worker's finish, then it dies before `mark_done`.
+    let r = finish(&w, &h);
+    assert_eq!(
+        worktree_items(&r),
+        vec![(wt.clone(), Outcome::Removed, None)]
+    );
+    let buried = p.graveyard.list().len();
+    assert_eq!(finish_stale(&h), 1);
+    assert!(dir(&f).join("done").join(&w.id).is_dir());
+    assert_eq!(p.graveyard.list().len(), buried, "moved twice");
+    assert_eq!(finish_stale(&h), 0);
 }

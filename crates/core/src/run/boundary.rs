@@ -42,6 +42,13 @@ pub struct Seen {
 pub trait RunTable {
     /// Every live process with the value of its `AGENT_GC_RUN`.
     fn snapshot(&self) -> Vec<Seen>;
+    /// A cheaper read for frequent sampling: pid, parent, start time and
+    /// working directory are filled; the rest (command line, user,
+    /// marker) may be missing, so nothing is decided from it but who
+    /// descends from whom.
+    fn light(&self) -> Vec<Seen> {
+        self.snapshot()
+    }
 }
 
 pub struct SystemRunTable;
@@ -86,6 +93,34 @@ impl RunTable for SystemRunTable {
                     marker,
                     keep,
                 }
+            })
+            .collect()
+    }
+
+    /// Pid, parent, start time and working directory only: no command
+    /// line, user or environment.
+    fn light(&self) -> Vec<Seen> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new();
+        let kind = ProcessRefreshKind::nothing().with_cwd(UpdateKind::Always);
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, kind);
+        sys.processes()
+            .values()
+            .filter(|p| p.thread_kind().is_none() && p.status() != sysinfo::ProcessStatus::Zombie)
+            .map(|p| Seen {
+                proc: Proc {
+                    pid: p.pid().as_u32(),
+                    ppid: p.parent().map(|x| x.as_u32()).unwrap_or(0),
+                    name: p.name().to_string_lossy().to_string(),
+                    cmdline: String::new(),
+                    start_time: p.start_time(),
+                    cwd: p.cwd().map(|c| c.to_path_buf()),
+                    rss: 0,
+                    stopped: false,
+                },
+                uid: None,
+                marker: EnvRead::Unreadable,
+                keep: false,
             })
             .collect()
     }

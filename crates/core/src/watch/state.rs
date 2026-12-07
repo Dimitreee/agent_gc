@@ -360,6 +360,23 @@ pub fn mark_done(dir: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Moves to `done/` every folder marked done but not moved: its worker
+/// died between writing `done` and the rename. `list` hides such a folder.
+pub fn move_done(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name != "done"
+            && e.file_type().is_ok_and(|t| t.is_dir())
+            && e.path().join("done").exists()
+        {
+            let _ = mark_done(dir, &name);
+        }
+    }
+}
+
 /// "pid:start" of every process recorded by an unfinished watch.
 pub fn held_processes(dir: &Path) -> HashSet<String> {
     list(dir)
@@ -400,6 +417,33 @@ pub fn defer_worktree(dir: &Path, project: &Path, worktree: &Path) -> Result<()>
         let list = m.entry(project.to_string_lossy().into_owned()).or_default();
         if !list.iter().any(|p| p == worktree) {
             list.push(worktree.to_path_buf());
+        }
+    })
+}
+
+/// The worktrees deferred in this project, left in the list: they are
+/// forgotten only once decided (`forget_deferred`), so that a worker that
+/// dies while deciding loses none.
+pub fn deferred(dir: &Path, project: &Path) -> Vec<PathBuf> {
+    let project = canonical(project);
+    with_deferred(dir, |m| {
+        m.get(project.to_string_lossy().as_ref())
+            .cloned()
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+/// Removes `decided` from the project's deferred worktrees.
+pub fn forget_deferred(dir: &Path, project: &Path, decided: &[PathBuf]) -> Result<()> {
+    let project = canonical(project);
+    with_deferred(dir, |m| {
+        let key = project.to_string_lossy().into_owned();
+        if let Some(list) = m.get_mut(&key) {
+            list.retain(|p| !decided.contains(p));
+            if list.is_empty() {
+                m.remove(&key);
+            }
         }
     })
 }
