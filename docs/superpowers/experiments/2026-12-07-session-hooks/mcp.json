@@ -1,0 +1,1 @@
+{ "mcpServers": { "envprobe": { "type": "stdio", "command": "/usr/bin/python3", "args": ["/Users/barrylarge/Personal/agc-session/docs/superpowers/experiments/2026-12-07-session-hooks/env-mcp.py"] } } }

@@ -275,3 +275,112 @@ Decided by the owner on 2026-12-07:
   inside `run` is ignored; descendants that detach are ended after exit;
   nothing is ended while the process lives; an unfinished watch is finished
   at the next start; two concurrent watches in one repository.
+
+## Measured before building (2026-12-07)
+
+Claude Code 2.1.332 (native binary, Homebrew cask) on macOS 15 (Darwin
+24.4), model haiku. Scripts, logging settings and the stdio MCP probe are in
+`docs/superpowers/experiments/2026-12-07-session-hooks/`. Runs: two `-p`
+sessions (one ended by `SIGTERM` from `timeout`), one interactive session
+driven inside GNU `screen` (tmux is not installed on this machine) with
+`/clear`, `/resume`, `!` commands and `/exit`. The interactive session was
+started with a clean environment (`env -i`), so nothing was inherited from
+the outer Claude Code.
+
+1. **Claude Code is the hook's parent.** In `-p` and interactive (inside
+   `screen`), the hook's direct parent was the `claude` process, for
+   `SessionStart` and `SessionEnd` alike (pid, start time and command line
+   logged). It is recognised by `is_agent` (argv0 `claude`, `ps` comm
+   `claude`), not Codex. Better still, Claude Code puts `CLAUDE_PID=<its
+   pid>` into the hook's environment and into every Bash command's.
+   Caveat: MCP servers inherit Claude Code's own environment, so a nested
+   Claude Code's MCP server carried the *outer* session's `CLAUDE_PID`;
+   hooks got the right one. Also seen: other tools on this machine start
+   `claude` processes themselves (a memory plugin's worker runs
+   `claude --output-format stream-json …`); they load the user's hooks too.
+   *Changes Task 5:* `claude_ancestor` uses `CLAUDE_PID` when that pid is
+   among the hook's ancestors and `is_agent`, else the walk; test for a
+   stale `CLAUDE_PID` that is not an ancestor (nested launch). Nothing else.
+2. **`CLAUDE_ENV_FILE` reaches every Bash command, not MCP servers.**
+   Exports reached foreground commands, `run_in_background` tasks, a
+   `nohup … &` child, and `!` commands the user typed. Claude Code inlines
+   the file's lines into the wrapper's argv (`/bin/zsh -c "source
+   <snapshot> && export AGENT_GC_PROBE=1 … && eval '<cmd>'"`), so the
+   wrapper shows them in `ps` even where the environment is hidden. The
+   stdio MCP server did not get them (it starts with the session, before
+   the hook's exports apply). The file is
+   `<config dir>/session-env/<session_id>/sessionstart-hook-<n>.sh`, one per
+   session id; it stays on disk after exit. Bash commands also carry
+   `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PID` natively. *Changes:* none to
+   the design (MCP servers are caught by descendant sampling, Task 6, as
+   planned). Task 3 may treat `CLAUDE_PID=<watch's pid>` as a second marker
+   where the environment is readable (same macOS limits as the marker).
+3. **Redirecting `TMPDIR` is safe but not complete.** With
+   `export TMPDIR=<dir>` the agent still read its background task's output
+   (Claude Code keeps it under its own `/private/tmp/claude-<uid>/…/tasks/`),
+   in `-p` and interactive. But macOS `/usr/bin/mktemp` ignores `TMPDIR`
+   (writes to `/var/folders/…/T/`); Python's `tempfile` honours it.
+   *Changes Task 6/9:* none to the code; the docs and the "not checked"
+   list say temp files made by programs that ignore `TMPDIR` (macOS
+   `mktemp`) are not attributed.
+4. **A `!` command cannot be told from an agent's Bash call by process or
+   environment.** Both run as `claude → /bin/zsh -c "source <snapshot> …
+   eval '<cmd>'" → cmd`, and the two environment dumps were byte-identical
+   (same exports, `CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`). `!sleep 300 &`
+   and the agent's `sh -c '…; exec sleep 301' &` were both re-parented to
+   pid 1 within a second, with the wrapper gone. The only signal is the
+   transcript: a `!` command is a `type: "user"` entry whose content is the
+   string `<bash-input>CMD</bash-input>`; an agent call is a
+   `type: "assistant"` `tool_use` named `Bash` with `input.command`. Tying
+   a process to one of them means matching command text: the wrapper's
+   `eval '<cmd>'` (alive only while the command runs, usually missed by a
+   5 s sampler) or the leaf's command line (need not equal what was typed).
+   **No reliable per-process signal; owner decision needed** for the keep
+   rule "a command the user typed". Options: (a) drop that reason and
+   document `!AGENT_GC_KEEP=1 cmd &` (readable only where the environment
+   is: not for macOS system binaries); (b) keep a leftover whose command
+   line equals, or is the tail of, a `<bash-input>` of its session (text
+   match, can keep an agent's identical command or miss a typed one);
+   (c) keep every leftover of an interactive session whose transcript has
+   any `<bash-input>` with `&`. *Changes Task 3* (the reason and its test)
+   and Task 6 (finish reads the transcript if (b) or (c)).
+5. **A detached worker started from `SessionStart` survives.** A
+   `nohup perl -e 'POSIX::setsid(); exec sleep 600'` started by the hook
+   (stdio to `/dev/null`, hook returned at once) survived `-p` completion,
+   `-p` killed by `SIGTERM`, `/clear`, `/resume` and interactive `/exit`.
+   macOS has no `setsid(1)`; Rust's `pre_exec(setsid)` is equivalent.
+   *Changes:* none.
+6. **`/clear` and `/resume` stay in one process.** `/clear`: `SessionEnd`
+   (`reason: "clear"`) then `SessionStart` (`source: "clear"`, new
+   session id), same Claude Code pid, same second. `/resume`: `SessionEnd`
+   (`reason: "resume"`) then `SessionStart` (`source: "resume"`) carrying
+   the **earlier** session id again. Background tasks and the MCP server
+   lived on through both. Other `SessionEnd` reasons seen: `other` (`-p`
+   finished, and `-p` killed by `SIGTERM`), `prompt_input_exit`
+   (interactive `/exit`). *Changes Task 4:* `add_session` with a known
+   session id keeps its number **and re-opens it** (`ended = false`); test
+   `resumed_session_is_open_again`. Not measured: whether Bash commands
+   after `/clear` get the new session's env file only (both files held the
+   same values) — Task 10 checks it with distinct markers.
+7. **What Claude Code ends itself.** On `-p` completion and interactive
+   `/exit` ("Exit and stop tasks"): its MCP server and its
+   `run_in_background` tasks (with their wrapper shell) are ended;
+   processes started with `&`/`nohup` from Bash or `!`, and the hook's
+   detached process, survive. On `SIGTERM` (`-p`): the same, and the
+   `SessionEnd` hook still ran. `-p` does not exit while a
+   `run_in_background` task runs: it printed its answer and waited.
+   Interactive `/exit` with a background task running asks: "Exit and stop
+   tasks / Move to background and exit / Stay"; "Move to background" was
+   not measured (the process may outlive the terminal; still one process,
+   so the boundary holds). Interactive `SIGTERM` and `SIGKILL` not measured
+   (kill/crash leave background tasks to the watch, which the design
+   already covers). *Changes Task 6:* MCP servers and background tasks
+   gone within the 2 s grace are Claude Code's own shutdown and are not
+   reported as leftovers; nothing else.
+8. **Desktop app and IDE: not measured.** The desktop app (Claude.app) is
+   installed and ships its own Claude Code binary at
+   `~/Library/Application Support/Claude/claude-code/<ver>/claude.app/Contents/MacOS/claude`
+   (argv0 basename `claude`, so `is_agent` matches), but it was not
+   running and starting sessions needs the GUI. No Claude Code extension in
+   VS Code or Cursor. Whether one process serves one session or many
+   stays open; Task 10 or a later check covers it. *Changes:* none now.
