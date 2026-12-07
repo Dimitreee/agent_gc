@@ -154,6 +154,115 @@ pub fn partial(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
     items
 }
 
+/// One journal entry per item acted on or kept, then a summary.
+fn journal_run(
+    h: &WorkerHost,
+    w: &Watch,
+    sessions: &[&str],
+    items: &[Item],
+    label: String,
+    checked: &[String],
+    not_checked: &[String],
+) {
+    let ids = sessions.join(",");
+    let kind = |k: Kind| match k {
+        Kind::Process => "process",
+        Kind::Temp => "temp",
+        Kind::Worktree => "worktree",
+        Kind::Cache => "cache",
+    };
+    for i in items {
+        let action = match (i.outcome, i.kind) {
+            (Outcome::Kept, _) => "keep",
+            (Outcome::Left, _) => "left",
+            (Outcome::Removed, Kind::Process) => "end",
+            (Outcome::Removed, Kind::Worktree) => "quarantine-worktree",
+            (Outcome::Removed, _) => "delete",
+        };
+        let target = match (i.kind, i.pid) {
+            (Kind::Process, Some(pid)) => pid.to_string(),
+            _ => i
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        };
+        let what = i
+            .command
+            .clone()
+            .unwrap_or_else(|| kind(i.kind).to_string());
+        let mut detail = format!("watch {} · sessions {ids}", w.id);
+        if let Some(r) = &i.reason {
+            detail.push_str(&format!(" · {r}"));
+        }
+        let mut e = crate::store::JournalEntry::new(action, target)
+            .label(format!("session leftover · {what}"))
+            .detail(detail);
+        e.bytes = i.bytes.unwrap_or(0);
+        let _ = h.store.journal(&e);
+    }
+    let e = crate::store::JournalEntry::new("session", w.id.clone())
+        .label(label)
+        .detail(format!(
+            "checked: {}; not checked: {}",
+            checked.join(", "),
+            not_checked.join(", ")
+        ));
+    let _ = h.store.journal(&e);
+}
+
+/// The summary label: the verdict as serialized (lowercase).
+fn verdict_label(v: crate::run::Verdict) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+/// `partial`, journaled.
+pub fn partial_journaled(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
+    let items = partial(w, n, h);
+    let id = w
+        .sessions
+        .iter()
+        .find(|s| s.n == n)
+        .map(|s| s.session_id.as_str())
+        .unwrap_or_default();
+    let label = format!(
+        "{} · partial",
+        verdict_label(crate::run::verdict(&items, &[]))
+    );
+    journal_run(
+        h,
+        w,
+        &[id],
+        &items,
+        label,
+        &[
+            "processes marked with the session".to_string(),
+            "its temp dir".to_string(),
+        ],
+        &["everything else (decided when Claude Code exits)".to_string()],
+    );
+    items
+}
+
+/// `finish`, journaled.
+pub fn finish_journaled(w: &Watch, h: &WorkerHost) -> Report {
+    let r = finish(w, h);
+    let ids: Vec<&str> = w.sessions.iter().map(|s| s.session_id.as_str()).collect();
+    journal_run(
+        h,
+        w,
+        &ids,
+        &r.items,
+        verdict_label(r.verdict),
+        &r.checked,
+        &r.not_checked,
+    );
+    r
+}
+
 /// When a cache directory came to be: its birth time, else its last
 /// change.
 fn born(path: &Path) -> Option<SystemTime> {
@@ -372,7 +481,7 @@ pub fn finish_stale(h: &WorkerHost) -> usize {
         let Some(w) = state::get(&dir, &w.id) else {
             continue;
         };
-        let _report = finish(&w, h);
+        let _report = finish_journaled(&w, h);
         if state::mark_done(&dir, &w.id).is_ok() {
             finished += 1;
         }
@@ -439,7 +548,7 @@ pub(crate) fn work_with(
                             // Resumed: its next end is handled again.
                             handled.remove(&s.n);
                         } else if handled.insert(s.n) {
-                            let _items = partial(&now, s.n, h);
+                            let _items = partial_journaled(&now, s.n, h);
                         }
                     }
                 }
@@ -468,7 +577,7 @@ pub(crate) fn work_with(
         }
     }
     let w = state::get(&dir, id).unwrap_or(w);
-    let _report = finish(&w, h);
+    let _report = finish_journaled(&w, h);
     state::mark_done(&dir, id)?;
     finish_stale(h);
     Ok(())

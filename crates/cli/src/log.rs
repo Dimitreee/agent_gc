@@ -28,7 +28,8 @@ pub struct Query {
 /// Groups of actions people ask for.
 fn expand(name: &str) -> Vec<String> {
     let v: &[&str] = match name {
-        "processes" | "process" | "procs" => &["stop", "end", "end session"],
+        "processes" | "process" | "procs" => &["stop", "end", "end session", "keep", "left"],
+        "sessions" | "session" => &["session", "keep"],
         "files" => &[
             "quarantine",
             "quarantine-worktree",
@@ -36,6 +37,7 @@ fn expand(name: &str) -> Vec<String> {
             "delete",
             "reclaim",
             "worktree",
+            "left",
         ],
         "sources" => &["switch-off", "enable", "disable"],
         "restores" => &["restore"],
@@ -320,7 +322,7 @@ mod tests {
     #[test]
     fn groups_expand_and_since_shows_the_whole_window() {
         let q = parse(&args(&["--processes", "--since", "1d"]), now()).unwrap();
-        assert_eq!(q.actions, ["stop", "end", "end session"]);
+        assert_eq!(q.actions, ["stop", "end", "end session", "keep", "left"]);
         assert_eq!(q.limit, 0);
         let q = parse(&args(&["--action", "trash,sources", "-n", "5"]), now()).unwrap();
         assert!(
@@ -330,6 +332,16 @@ mod tests {
         assert_eq!(q.limit, 5);
         assert!(parse(&args(&["--since"]), now()).is_err());
         assert!(parse(&args(&["extra"]), now()).is_err());
+    }
+
+    #[test]
+    fn log_sessions_filter_shows_session_entries() {
+        let q = parse(&args(&["--action", "sessions"]), now()).unwrap();
+        assert_eq!(q.actions, ["session", "keep"]);
+        let s = JournalEntry::new("session", "1-2").label("left · partial");
+        assert!(matches(&q, &s));
+        assert!(matches(&q, &JournalEntry::new("keep", "/x")));
+        assert!(!matches(&q, &JournalEntry::new("end", "9")));
     }
 
     #[test]

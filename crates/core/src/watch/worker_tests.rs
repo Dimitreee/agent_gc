@@ -309,6 +309,47 @@ fn partial_deletes_the_temp_dir_when_nothing_of_the_session_is_left() {
 }
 
 #[test]
+fn finish_writes_one_entry_per_action_and_a_summary() {
+    let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
+    let f = fx();
+    let ready = f.work.join("ready-j");
+    let (mut kid, claude, go) = fake_claude(&f, "c", &launch_leftover("sleep", &ready));
+    let w = watch(&f, claude, None, 1);
+    let _sweep = Sweep(state::marker(&w.id));
+    std::fs::write(&go, "").unwrap();
+    wait_for(&ready);
+    let marked = orphan(&f, &state::session_marker(&w.id, 1));
+    std::fs::write(state::temp_dir(&f.runs, &w.id, 1).join("f"), "x").unwrap();
+    kid.0.kill().unwrap();
+    kid.0.wait().unwrap();
+
+    let p = parts(&f);
+    let r = finish_journaled(&w, &host(&f, &p, &SystemRunTable, &system_alive));
+    let all = p.store.journal_since(chrono::DateTime::UNIX_EPOCH);
+    let ends: Vec<_> = all.iter().filter(|e| e.action == "end").collect();
+    assert!(
+        ends.iter().any(|e| e.target == marked.to_string()),
+        "{all:?}"
+    );
+    let e = ends
+        .iter()
+        .find(|e| e.target == marked.to_string())
+        .unwrap();
+    assert!(e.label.starts_with("session leftover · "), "{e:?}");
+    let d = e.detail.clone().unwrap();
+    assert!(d.starts_with(&format!("watch {} · sessions ", w.id)), "{d}");
+    assert!(all.iter().any(|e| e.action == "delete"), "{all:?}");
+    let sums: Vec<_> = all.iter().filter(|e| e.action == "session").collect();
+    assert_eq!(sums.len(), 1, "{all:?}");
+    assert_eq!(sums[0].target, w.id);
+    assert_eq!(
+        sums[0].label,
+        serde_json::to_value(r.verdict).unwrap().as_str().unwrap()
+    );
+    assert!(sums[0].detail.clone().unwrap().contains("checked: "));
+}
+
+#[test]
 fn finish_ends_recorded_leftovers() {
     let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
     let f = fx();
