@@ -194,6 +194,47 @@ pub fn read_owner(dir: &Path, id: &str) -> Option<(u32, u64)> {
     crate::run::files::read_owner(&folder(dir, id).ok()?)
 }
 
+/// The watch as it is on disk now.
+pub fn get(dir: &Path, id: &str) -> Option<Watch> {
+    read_watch(&folder(dir, id).ok()?)
+}
+
+/// Becomes the watch's owner unless another live process already is;
+/// false when it is (that one does the work). Under the watch's lock, so
+/// two workers never both own it.
+pub fn take_ownership(
+    dir: &Path,
+    id: &str,
+    pid: u32,
+    start: u64,
+    alive: &dyn Fn(u32, u64) -> bool,
+) -> Result<bool> {
+    let f = folder(dir, id)?;
+    let _lock = lock(&f)?;
+    if crate::run::files::read_owner(&f).is_some_and(|(p, s)| (p, s) != (pid, start) && alive(p, s))
+    {
+        return Ok(false);
+    }
+    write_atomic(&f.join("owner"), format!("{pid} {start}\n").as_bytes())?;
+    Ok(true)
+}
+
+/// Fills `before.caches` once, under the lock, with what `scan` returns;
+/// a watch already scanned is left as it is. Returns the watch.
+pub fn scan_caches_once(
+    dir: &Path,
+    id: &str,
+    scan: impl FnOnce(&Watch) -> std::collections::BTreeSet<PathBuf>,
+) -> Result<Watch> {
+    update(dir, id, |w| {
+        if !w.caches_scanned {
+            w.before.caches = scan(w);
+            w.caches_scanned = true;
+        }
+        w.clone()
+    })
+}
+
 /// Change the watch under its lock; `f` returns what to hand back.
 fn update<T>(dir: &Path, id: &str, f: impl FnOnce(&mut Watch) -> T) -> Result<T> {
     let folder = folder(dir, id)?;

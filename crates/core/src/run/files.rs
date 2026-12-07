@@ -234,17 +234,21 @@ fn scan(cwd: &Path, home: Option<&Path>) -> Before {
             .flat_map(|w| [w.path.clone(), canonical(&w.path)])
             .collect()
     });
-    let caches = home.map_or_else(BTreeSet::new, |home| {
-        find_caches(&project, home)
-            .iter()
-            .map(|p| canonical(p))
-            .collect()
-    });
+    let caches = home.map_or_else(BTreeSet::new, |home| caches_of(&project, home));
     Before {
         project: Some(project),
         worktrees,
         caches,
     }
+}
+
+/// The tagged build caches under the project, canonical: the slow part of
+/// [`before`].
+pub fn caches_of(project: &Path, home: &Path) -> BTreeSet<PathBuf> {
+    find_caches(project, home)
+        .iter()
+        .map(|p| canonical(p))
+        .collect()
 }
 
 fn count_entries(dir: &Path) -> usize {
@@ -287,6 +291,9 @@ pub fn temp_item(dir: &RunDir, act: bool, process_left: bool) -> Option<Item> {
         reason: None,
     })
 }
+
+/// Why a new worktree was left for another run or a live watch.
+pub const BUSY: &str = "another run is in progress; it may be that run's";
 
 /// What `new_worktrees` may consult besides the project.
 pub struct WorktreeContext<'a> {
@@ -377,7 +384,7 @@ pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
         } else if a_stranger_works_in(c, &path) {
             left("a process is working in it")
         } else if *other_run.get_or_insert_with(|| (c.busy)(project)) {
-            left("another run is in progress; it may be that run's")
+            left(BUSY)
         } else if !c.act {
             left("report mode")
         } else {

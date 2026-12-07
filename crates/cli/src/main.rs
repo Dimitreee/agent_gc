@@ -16,6 +16,7 @@ mod status_line_owner;
 mod statusline;
 mod top;
 mod tui;
+mod watch_worker;
 
 use std::process::ExitCode;
 
@@ -86,6 +87,11 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     if args.first().map(String::as_str) == Some("hook") {
         session_hook::run(args.get(1).map_or("", String::as_str));
+        return Ok(());
+    }
+    // Hidden: started detached by the SessionStart hook.
+    if args.first().map(String::as_str) == Some("watch") && has("--run") {
+        watch_worker::run(&args);
         return Ok(());
     }
     // Before anything runs: `--help` only shows help, and an option a

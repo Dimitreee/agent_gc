@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use super::{boundary, exec, files, Item, Outcome};
+use super::{boundary, exec, files, Item, Kind, Outcome};
 
 /// What `after` needs to find and act on what an agent left behind.
 pub struct Leftovers<'a> {
@@ -44,9 +44,32 @@ pub fn after(l: &Leftovers) -> After {
     // After the processes, so that nothing writes into it any more; kept,
     // even empty, while a process of the run is still there: it is that
     // process's `TMPDIR`.
-    let process_left = items.iter().any(|i| i.outcome == Outcome::Left);
+    // A process kept on purpose may use it as well. With several temp
+    // dirs (a watch: one per session, `RunDir.id` = the session's marker),
+    // a process whose marker names one session keeps only that session's;
+    // one that names none keeps them all.
+    let markers: Vec<Option<&str>> = items
+        .iter()
+        .filter(|i| i.kind == Kind::Process && i.outcome != Outcome::Removed)
+        .map(|i| {
+            last.iter()
+                .find(|s| Some(s.proc.pid) == i.pid)
+                .and_then(|s| match &s.marker {
+                    boundary::EnvRead::Value(v) => Some(v.as_str()),
+                    _ => None,
+                })
+                .filter(|v| l.temps.iter().any(|d| boundary::owns(v, &d.id)))
+        })
+        .collect();
     let mut kept_run_dir = None;
     for dir in l.temps {
+        let process_left = if l.temps.len() == 1 {
+            !markers.is_empty()
+        } else {
+            markers
+                .iter()
+                .any(|m| m.is_none_or(|v| boundary::owns(v, &dir.id)))
+        };
         let temp = files::temp_item(dir, l.act, process_left);
         let kept = match &temp {
             Some(item) => item.outcome == Outcome::Left,

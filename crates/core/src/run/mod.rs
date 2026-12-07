@@ -206,6 +206,9 @@ pub struct Host<'a> {
     pub outer_marker: Option<&'a str>,
     /// `platform_boundary()` outside tests.
     pub boundary: Boundary,
+    /// The folder of the watched Claude Code processes: a new worktree is
+    /// left while a live one works in the same project.
+    pub watches: Option<&'a Path>,
 }
 
 /// A run's report, and the run directory when it was kept.
@@ -215,7 +218,7 @@ pub struct Finished {
 }
 
 /// When this process started, in the unit of `Proc::start_time`.
-fn own_start_time() -> Option<u64> {
+pub(crate) fn own_start_time() -> Option<u64> {
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
     let pid = Pid::from_u32(std::process::id());
     let mut sys = System::new();
@@ -320,7 +323,12 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         claude: None,
     };
     let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
-    let busy = |_project: &Path| files::another_run_in_progress(host.base, wrapper, &alive);
+    let busy = |project: &Path| {
+        files::another_run_in_progress(host.base, wrapper, &alive)
+            || host
+                .watches
+                .is_some_and(|dir| crate::watch::state::other_live_watch(dir, project, "", &alive))
+    };
     let After {
         items,
         unattributed,
@@ -532,6 +540,7 @@ mod tests {
             cwd: std::path::PathBuf,
             home: std::path::PathBuf,
             graveyard: Graveyard,
+            watches: Option<std::path::PathBuf>,
         }
 
         fn place() -> Place {
@@ -546,6 +555,7 @@ mod tests {
                 base,
                 cwd,
                 home,
+                watches: None,
             }
         }
 
@@ -578,6 +588,7 @@ mod tests {
                 base: &p.base,
                 outer_marker: Some(outer),
                 boundary: Boundary::Marker,
+                watches: p.watches.as_deref(),
             };
             let command = vec!["sh".to_string(), "-c".to_string(), script.to_string()];
             run(&host, opts, &command).unwrap()
@@ -758,6 +769,51 @@ mod tests {
             format!("{write}{} exit {status}", launch_leftover("sleep", ready))
         }
 
+        /// A live interactive session in the project may own a new
+        /// worktree: `run` leaves it.
+        #[test]
+        fn run_leaves_worktree_while_a_watch_lives_in_the_project() {
+            let mut p = place();
+            make_project(&p);
+            let watches = p.home.join("watches");
+            let start = own_start_time().unwrap();
+            let me = std::process::id();
+            crate::watch::state::open_or_create(
+                &watches,
+                crate::watch::state::Watch {
+                    id: format!("{me}-{start}"),
+                    claude_pid: me,
+                    claude_start: start,
+                    cwd: p.cwd.clone(),
+                    before: files::before_worktrees(&p.cwd),
+                    caches_scanned: true,
+                    sessions: vec![],
+                    created: Utc::now(),
+                },
+            )
+            .unwrap();
+            p.watches = Some(watches);
+            // Absolute paths: the command runs in the test's directory.
+            let script = format!(
+                "git -C '{}' worktree add -q '{}' -b wt",
+                p.cwd.display(),
+                p.cwd.parent().unwrap().join("wt").display()
+            );
+            let r = run_in(&p, &unique_marker(), Mode::Clean, &script).report;
+            let wt: Vec<&Item> = r
+                .items
+                .iter()
+                .filter(|i| i.kind == Kind::Worktree)
+                .collect();
+            assert_eq!(wt.len(), 1, "{r:?}");
+            assert_eq!(wt[0].outcome, Outcome::Left);
+            assert_eq!(
+                wt[0].reason.as_deref(),
+                Some("another run is in progress; it may be that run's")
+            );
+            assert!(p.cwd.parent().unwrap().join("wt").is_dir());
+        }
+
         #[test]
         fn clean_run_reports_clean() {
             let p = place();
@@ -850,6 +906,7 @@ mod tests {
                 base: &p.base,
                 outer_marker: None,
                 boundary: Boundary::Marker,
+                watches: None,
             };
             assert!(run(&host, &options(Mode::Clean), &[]).is_err());
         }

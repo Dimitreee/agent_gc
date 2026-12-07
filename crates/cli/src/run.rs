@@ -172,6 +172,7 @@ pub fn main(args: &[String]) -> u8 {
     let euid = unsafe { libc::geteuid() };
     let base = files::base_dir(non_empty_variable("AGENT_GC_RUN_DIR").as_deref(), euid);
     let outer_marker = non_empty_variable(boundary::MARKER_VARIABLE);
+    let watches = agent_gc_core::watch::state::watches_dir(engine.store.root());
     let host = Host {
         table: &boundary::SystemRunTable,
         graveyard: &graveyard,
@@ -180,6 +181,7 @@ pub fn main(args: &[String]) -> u8 {
         base: &base,
         outer_marker: outer_marker.as_deref(),
         boundary: boundary::platform_boundary(),
+        watches: Some(&watches),
     };
     let finished = match agent_gc_core::run::run(&host, &options, &parsed.command) {
         Ok(finished) => finished,
