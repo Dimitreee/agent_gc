@@ -39,6 +39,9 @@ pub struct Recorded {
     pub cwd: Option<PathBuf>,
 }
 
+/// An empty watch folder older than this was left by a dead creator.
+const STALE_EMPTY: Duration = Duration::from_secs(30);
+
 /// How long a finished watch is kept under `done/`.
 const DONE_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -119,23 +122,44 @@ pub fn open_or_create(dir: &Path, w: Watch) -> Result<(Watch, bool)> {
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    match fs::DirBuilder::new().mode(0o700).create(&f) {
-        Ok(()) => {
-            write_json(&f.join("watch.json"), &w)?;
-            Ok((w, true))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // The creator may not have written the file yet.
-            for _ in 0..200 {
-                if let Some(existing) = read_watch(&f) {
-                    return Ok((existing, false));
+    for attempt in 0..2 {
+        match fs::DirBuilder::new().mode(0o700).create(&f) {
+            Ok(()) => {
+                if let Err(e) = write_json(&f.join("watch.json"), &w) {
+                    let _ = fs::remove_dir_all(&f);
+                    return Err(e);
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                return Ok((w, true));
             }
-            bail!("watch {} exists but cannot be read", w.id)
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // The creator may not have written the file yet.
+                for _ in 0..200 {
+                    if let Some(existing) = read_watch(&f) {
+                        return Ok((existing, false));
+                    }
+                    // A folder that stays empty and old was left by a creator
+                    // that died: replace it, once.
+                    let stale = !f.join("watch.json").exists()
+                        && fs::metadata(&f)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| SystemTime::now().duration_since(t).ok())
+                            .is_some_and(|age| age > STALE_EMPTY);
+                    if stale {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if attempt == 0 && !f.join("watch.json").exists() {
+                    let _ = fs::remove_dir_all(&f);
+                    continue;
+                }
+                bail!("watch {} exists but cannot be read", w.id)
+            }
+            Err(e) => return Err(e).with_context(|| format!("create {}", f.display())),
         }
-        Err(e) => Err(e).with_context(|| format!("create {}", f.display())),
     }
+    bail!("watch {} exists but cannot be read", w.id)
 }
 
 /// Records the process that works for the watch in `<watch folder>/owner`
@@ -234,6 +258,7 @@ pub fn list(dir: &Path) -> Vec<Watch> {
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter(|e| e.file_name() != "done")
+        .filter(|e| !e.path().join("done").exists())
         .filter_map(|e| read_watch(&e.path()))
         .collect();
     out.sort_by(|a, b| a.created.cmp(&b.created).then(a.id.cmp(&b.id)));
@@ -244,6 +269,9 @@ pub fn list(dir: &Path) -> Vec<Watch> {
 /// days are removed.
 pub fn mark_done(dir: &Path, id: &str) -> Result<()> {
     let f = folder(dir, id)?;
+    if !f.is_dir() {
+        return Ok(());
+    }
     let done = dir.join("done");
     fs::DirBuilder::new()
         .recursive(true)
@@ -300,9 +328,14 @@ fn with_deferred<T>(
     Ok(out)
 }
 
+fn canonical(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
 /// A worktree that could not be removed yet because another watch of the
 /// project is alive; the last watch to end takes it.
 pub fn defer_worktree(dir: &Path, project: &Path, worktree: &Path) -> Result<()> {
+    let project = canonical(project);
     with_deferred(dir, |m| {
         let list = m.entry(project.to_string_lossy().into_owned()).or_default();
         if !list.iter().any(|p| p == worktree) {
@@ -312,6 +345,7 @@ pub fn defer_worktree(dir: &Path, project: &Path, worktree: &Path) -> Result<()>
 }
 
 pub fn take_deferred(dir: &Path, project: &Path) -> Vec<PathBuf> {
+    let project = canonical(project);
     with_deferred(dir, |m| {
         m.remove(project.to_string_lossy().as_ref())
             .unwrap_or_default()
@@ -326,9 +360,10 @@ pub fn other_live_watch(
     me: &str,
     alive: &dyn Fn(u32, u64) -> bool,
 ) -> bool {
+    let project = canonical(project);
     list(dir).iter().any(|w| {
         w.id != me
-            && w.before.project.as_deref() == Some(project)
+            && w.before.project.as_deref().map(canonical).as_deref() == Some(project.as_path())
             && alive(w.claude_pid, w.claude_start)
     })
 }
@@ -576,5 +611,57 @@ mod tests {
         w.id = "../x".into();
         assert!(open_or_create(d.path(), w).is_err());
         assert!(add_session(d.path(), "a/b", "s").is_err());
+    }
+
+    #[test]
+    fn stale_empty_watch_folder_is_replaced() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("1-1");
+        fs::create_dir(&f).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(120);
+        fs::File::open(&f).unwrap().set_modified(old).unwrap();
+        let (_, created) = open_or_create(d.path(), watch("1-1", None)).unwrap();
+        assert!(created);
+        assert_eq!(list(d.path()).len(), 1);
+    }
+
+    #[test]
+    fn failed_create_leaves_no_folder() {
+        let d = tempfile::tempdir().unwrap();
+        // Unwritable parent: creating the folder fails, nothing is left.
+        let mut w = watch("1-1", None);
+        w.id = "1-1".into();
+        let blocked = d.path().join("file");
+        fs::write(&blocked, "x").unwrap();
+        assert!(open_or_create(&blocked, w).is_err());
+        assert!(!blocked.join("1-1").exists());
+    }
+
+    #[test]
+    fn project_paths_match_through_a_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(d.path()).unwrap().join("proj");
+        fs::create_dir(&real).unwrap();
+        let link = real.parent().unwrap().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let w = d.path().join("watches");
+        open_or_create(&w, watch("1-1", Some(real.to_str().unwrap()))).unwrap();
+        open_or_create(&w, watch("2-2", Some(real.to_str().unwrap()))).unwrap();
+        assert!(other_live_watch(&w, &link, "1-1", &|pid, _| pid == 2));
+        defer_worktree(&w, &link, Path::new("/wt")).unwrap();
+        assert_eq!(take_deferred(&w, &real), vec![PathBuf::from("/wt")]);
+    }
+
+    #[test]
+    fn mark_done_twice_is_ok() {
+        let d = tempfile::tempdir().unwrap();
+        open_or_create(d.path(), watch("1-1", None)).unwrap();
+        mark_done(d.path(), "1-1").unwrap();
+        mark_done(d.path(), "1-1").unwrap();
+        mark_done(d.path(), "9-9").unwrap();
+        // A folder with a `done` file (crash before the rename) is not listed.
+        open_or_create(d.path(), watch("3-3", None)).unwrap();
+        fs::write(d.path().join("3-3/done"), "").unwrap();
+        assert!(list(d.path()).is_empty());
     }
 }
