@@ -11,6 +11,8 @@ npx agent-gc-cli                                    # or: npm i -g agent-gc-cli
 curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
 ```
 
+Every way of installing also gives you `agc`, the short name: `agc top`, `agc scan`, `agc run -- claude`.
+
 Or download the latest build straight from CI:
 
 | | |
