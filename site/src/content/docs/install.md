@@ -11,7 +11,7 @@ npx agent-gc-cli                                    # or: npm i -g agent-gc-cli
 curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
 ```
 
-Every way of installing also gives you `agc`, the short name: `agc top`, `agc scan`, `agc run -- claude`.
+The command is `agc` (`agc top`, `agc scan`, `agc run -- claude`); every way of installing gives you it. `agent-gc` is its full name and does the same, and settings that Agent GC writes for Claude Code always name `agent-gc`.
 
 Or download the latest build straight from CI:
 

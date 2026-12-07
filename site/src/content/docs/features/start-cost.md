@@ -7,7 +7,7 @@ Your coding agent pays for everything it loads before you type a word: plugins, 
 
 ## Measure
 
-Agent GC measures what a session start really costs, from your agent's own transcripts — not an estimate. `agent-gc scan` prints it per installation:
+Agent GC measures what a session start really costs, from your agent's own transcripts — not an estimate. `agc scan` prints it per installation:
 
 ```
 ~/.claude — 68k tokens at session start
@@ -32,10 +32,10 @@ Every plugin, skill, MCP server and hook is listed, heaviest first. Its share is
 
 ## Switch off and back on
 
-Any source can be switched off and back on — in the app, in the terminal screen (`agent-gc` with no arguments; space switches), or with `agent-gc toggle`. Or everything unused for 30 days at once (`o` in the terminal screen, `agent-gc toggle <install-id> unused off`). Nothing is deleted, and every config edit is backed up first.
+Any source can be switched off and back on — in the app, in the terminal screen (`agc` with no arguments; space switches), or with `agc toggle`. Or everything unused for 30 days at once (`o` in the terminal screen, `agc toggle <install-id> unused off`). Nothing is deleted, and every config edit is backed up first.
 
 Once you turn on [automatic mode](/agent_gc/features/cleaning/), sources unused for 30 days are switched off for you, and each one can be brought back in one step.
 
 ## Per-installation budget
 
-`agent-gc budget <install-id> <tokens>` sets a start-up budget for one installation: Agent GC switches off only the heaviest unused sources until the start cost fits. `agent-gc budget <install-id> off` removes it. For a budget that belongs to a repository instead, see [Repository budget](/agent_gc/features/repo-budget/).
+`agc budget <install-id> <tokens>` sets a start-up budget for one installation: Agent GC switches off only the heaviest unused sources until the start cost fits. `agc budget <install-id> off` removes it. For a budget that belongs to a repository instead, see [Repository budget](/agent_gc/features/repo-budget/).

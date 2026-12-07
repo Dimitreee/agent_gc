@@ -9,12 +9,12 @@ Agent GC cleans up after coding agents and shows that it did.
 ## Run an agent and leave the place clean
 
 ```sh
-agent-gc run -- claude -p "fix the failing test"
+agc run -- claude -p "fix the failing test"
 ```
 
-`agent-gc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. In the default mode the exit status is the agent's own unless something could not be removed (then 90) or something could not be checked (then 91, by default only when `CI` is set and not empty); with `--mode strict` the run also fails when the agent left anything at all, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/).
+`agc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. In the default mode the exit status is the agent's own unless something could not be removed (then 90) or something could not be checked (then 91, by default only when `CI` is set and not empty); with `--mode strict` the run also fails when the agent left anything at all, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agc run](https://dimitreee.github.io/agent_gc/features/run/).
 
-`agent-gc hooks on` does the same before and after every Claude Code session, however it was started, with nothing asked of the agent. Details: [session hooks](https://dimitreee.github.io/agent_gc/features/session-hooks/).
+`agc hooks on` does the same before and after every Claude Code session, however it was started, with nothing asked of the agent. Details: [session hooks](https://dimitreee.github.io/agent_gc/features/session-hooks/).
 
 ## On your machine
 
@@ -31,7 +31,7 @@ Agent GC looks only at what agents leave behind; for cleaning the rest of a Mac,
 
 Nothing leaves your machine. No telemetry, no network calls of its own. To look around it runs `git`, `ps` and, to count their tools, your configured stdio MCP servers (a repository's `.mcp.json` servers only in folders you trusted in Claude Code; remote servers are never contacted). A server started through `npx`/`uvx` may download its package, as it would in your agent. Opt-in features also run your own status line command (`limits`), `osascript`/`tmux` to type into a session you chose (`top`), and `launchctl`/`systemctl` for the login service (`auto on`).
 
-Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`), **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers) and **Hermes Agent** (`$HERMES_HOME`: start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, live sessions in `agent-gc top`). Cursor and Gemini CLI are next.
+Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`), **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers) and **Hermes Agent** (`$HERMES_HOME`: start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, live sessions in `agc top`). Cursor and Gemini CLI are next.
 
 **How it works:** [Agent GC: a garbage collector for what coding agents leave behind](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's model (roots, one mark function, a re-check before every action), the restorable quarantine that makes it safe, live mode, how it is tested, and which runtime GC terms it borrows and how loosely.
 
@@ -46,7 +46,7 @@ npm i -g agent-gc-cli                               # or try once: npx agent-gc-
 curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
 ```
 
-Every way of installing also gives you `agc`, the short name: `agc top`, `agc scan`, `agc run -- claude`.
+The command is `agc` (`agc top`, `agc scan`, `agc run -- claude`); every way of installing gives you it. `agent-gc` is its full name and does the same, and settings that Agent GC writes for Claude Code always name `agent-gc`.
 
 Or download the latest build straight from CI:
 
@@ -66,7 +66,7 @@ Every green build of `main` is published as a release; checksums are in `SHA256S
 
 ## What it won't do without asking
 
-- **Nothing is removed or switched off** until you confirm automatic mode once (**Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`). `agent-gc run` removes without that confirmation, and only what the run you started with it left behind; so do session hooks once you switch them on with `agent-gc hooks on`, and only what that session left.
+- **Nothing is removed or switched off** until you confirm automatic mode once (**Clean automatically** in the app or the TUI, `agc clean --yes` or `agc auto on`). `agc run` removes without that confirmation, and only what the run you started with it left behind; so do session hooks once you switch them on with `agc hooks on`, and only what that session left.
 - **Everything is reversible**: removed items stay restorable for a while (temp files and build caches a day, the rest a week), and a switched-off source can be switched back on at any time.
 - **It never ends an agent session**, never touches agent memory and never deletes a config.
 
@@ -74,17 +74,17 @@ The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee
 
 ## Documentation
 
-`agent-gc --help` lists every command; `agent-gc <command> --help` explains one.
+`agc --help` lists every command; `agc <command> --help` explains one.
 
 **https://dimitreee.github.io/agent_gc/**
 
-- [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/) — run an agent, end and delete what it left behind, report it with an exit status for CI
+- [agc run](https://dimitreee.github.io/agent_gc/features/run/) — run an agent, end and delete what it left behind, report it with an exit status for CI
 - [Quick start](https://dimitreee.github.io/agent_gc/quick-start/) — install, see your own start cost, switch something off, in five minutes
 - [Start cost & context sources](https://dimitreee.github.io/agent_gc/features/start-cost/) — what the notes mean, switching off and back on, per-installation budget
 - [Repository budget](https://dimitreee.github.io/agent_gc/features/repo-budget/) — `.agent-gc.toml`: how many tokens a session in this repo should cost
-- [agent-gc top](https://dimitreee.github.io/agent_gc/features/top/) — live view of running Claude Code sessions and subagents, what each holds on disk in build caches, plan limits per session, why a stalled session is stuck
+- [agc top](https://dimitreee.github.io/agent_gc/features/top/) — live view of running Claude Code sessions and subagents, what each holds on disk in build caches, plan limits per session, why a stalled session is stuck
 - [Session hooks](https://dimitreee.github.io/agent_gc/features/session-hooks/) — the same cleanup before and after every Claude Code session; what you started yourself is kept
-- [agent-gc sched](https://dimitreee.github.io/agent_gc/features/sched/) — warn and stop stuck or runaway agents
+- [agc sched](https://dimitreee.github.io/agent_gc/features/sched/) — warn and stop stuck or runaway agents
 - [CLI reference](https://dimitreee.github.io/agent_gc/cli/) — every command and flag
 - [How it works](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's design, safety argument and evaluation
 

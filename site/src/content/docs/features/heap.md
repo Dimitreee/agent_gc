@@ -1,9 +1,9 @@
 ---
-title: "agent-gc heap"
+title: "agc heap"
 description: "What is in one Claude Code session's context right now, entry by entry, in raw form."
 ---
 
-`agent-gc top` shows one number per session (`CTX 272k`). `agent-gc heap` shows what that number is made of: every entry of the session's context, in the order it entered, each one readable in raw form.
+`agc top` shows one number per session (`CTX 272k`). `agc heap` shows what that number is made of: every entry of the session's context, in the order it entered, each one readable in raw form.
 
 ```
 blog-18 · ctx 272,174 exact · base ≈52.3k · 245 entries
@@ -21,21 +21,21 @@ CONVERSATION
 ## Forms
 
 ```text
-agent-gc heap [<session>]               one line per entry
-agent-gc heap [<session>] --raw         every entry with its raw text (pipe it to less)
-agent-gc heap [<session>] --show <id>   one entry raw
-agent-gc heap [<session>] --grep <text> entries whose raw text contains text
-agent-gc heap [<session>] --jumps       the 10 turns that added the most, with their entries
-agent-gc heap --all                     every live session in one table
-agent-gc heap --config [<path>]         what a new session in a folder loads, per install
+agc heap [<session>]               one line per entry
+agc heap [<session>] --raw         every entry with its raw text (pipe it to less)
+agc heap [<session>] --show <id>   one entry raw
+agc heap [<session>] --grep <text> entries whose raw text contains text
+agc heap [<session>] --jumps       the 10 turns that added the most, with their entries
+agc heap --all                     every live session in one table
+agc heap --config [<path>]         what a new session in a folder loads, per install
 any form with --json                    the same as JSON
 ```
 
-`<session>` is a name as `agent-gc top` shows it, a session id prefix (4 characters or more), a pid, or a path to a transcript (`.jsonl`). Without one, the most recently active session in the current directory is used.
+`<session>` is a name as `agc top` shows it, a session id prefix (4 characters or more), a pid, or a path to a transcript (`.jsonl`). Without one, the most recently active session in the current directory is used.
 
 ## All sessions at once
 
-`agent-gc heap --all` reads every live Claude Code session and prints one line for each, the largest context first:
+`agc heap --all` reads every live Claude Code session and prints one line for each, the largest context first:
 
 ```
 SESSION        CTX     BASE     TEXT    TOOLS  RESULTS INJECTED  BIGGEST ENTRY
@@ -52,7 +52,7 @@ mcp_server    meshy                                          ×2       ≈876
 
 - `CTX` is the exact context of the session's last reply; `?` when it has not replied yet.
 - `BASE` is everything loaded before the conversation. `TEXT` is your messages, the agent's replies, the compaction summary and images. `TOOLS` is tool calls with their input, `RESULTS` is tool and subagent results, `INJECTED` is system reminders, hook output and file-change notices. Every entry is counted in exactly one column.
-- `BIGGEST ENTRY` is the heaviest entry of the conversation, with the number to pass to `agent-gc heap <session> --show <id>`.
+- `BIGGEST ENTRY` is the heaviest entry of the conversation, with the number to pass to `agc heap <session> --show <id>`.
 - **Shared base** lists what two or more sessions load, with the number of sessions and the cost summed over them, the costliest first: the same skill listing in nine sessions is paid for nine times. Listings are matched by name, whatever the count in them (`skills (105)` and `skills (98)` are one line). Entries with no measurable size are left out.
 - A column is marked `≈` as soon as one of its parts is an estimate. The columns do not add up to `CTX` exactly, for the same reason.
 - `--all` takes `--json` and nothing else.
