@@ -22,10 +22,11 @@ The same rules as [agent-gc run](/agent_gc/features/run/): processes the session
 - Processes started with `AGENT_GC_KEEP=1`.
 - A tmux or screen session the Claude session started, and what runs in it.
 - GUI apps the session opened, and their helper processes.
+- Commands you typed yourself with `!` in Claude Code, and what they started.
 
 Automation browsers are not kept: a headless one, one with remote debugging, or one driven by Playwright or Puppeteer is ended.
 
-Commands you typed yourself with `!` in Claude Code are not recognised yet. Prefix them with `AGENT_GC_KEEP=1` to keep them.
+What you start with `!` is found in the session's transcript, matched by its command line, kept, and reported. To keep anything else, start it with `AGENT_GC_KEEP=1`.
 
 On `/clear` and `/resume` the session does not end, so only part of the cleanup happens then; the rest waits for the real exit.
 

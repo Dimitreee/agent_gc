@@ -108,7 +108,7 @@ fn watch(f: &Fx, claude: (u32, u64), project: Option<&Path>, sessions: u32) -> W
     )
     .unwrap();
     for n in 1..=sessions {
-        state::add_session(&dir(f), &id, &format!("s{n}")).unwrap();
+        state::add_session(&dir(f), &id, &format!("s{n}"), None).unwrap();
         std::fs::create_dir_all(state::temp_dir(&f.runs, &id, n)).unwrap();
     }
     state::get(&dir(f), &id).unwrap()
@@ -306,6 +306,50 @@ fn partial_deletes_the_temp_dir_when_nothing_of_the_session_is_left() {
     assert_eq!(temp[0].outcome, Outcome::Removed);
     assert!(!f.runs.join(format!("w-{}-1", w.id)).exists());
     assert!(state::temp_dir(&f.runs, &w.id, 2).is_dir());
+}
+
+/// What the user started with `!` (in a session's transcript) is kept by
+/// `partial` and by `finish`, reported with why. The transcript is read
+/// when deciding: it is set after the session started.
+#[test]
+fn a_command_typed_with_bang_is_kept() {
+    let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
+    let f = fx();
+    let w = watch(&f, (DEAD, uniq()), None, 2);
+    let _sweep = Sweep(state::marker(&w.id));
+    let m1 = state::session_marker(&w.id, 1);
+    let typed = orphan(&f, &m1);
+    let other = orphan(&f, &state::session_marker(&w.id, 2));
+    let cmdline = row(typed).unwrap().proc.cmdline;
+    // Only session 2's transcript has it: all sessions of the watch count.
+    let t = f.work.join("s2.jsonl");
+    let line = serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": format!("<bash-input> nohup {cmdline} &</bash-input>")},
+    });
+    std::fs::write(&t, format!("{line}\n")).unwrap();
+    state::add_session(&dir(&f), &w.id, "s2", Some(&t)).unwrap();
+
+    let p = parts(&f);
+    let h = host(&f, &p, &SystemRunTable, &system_alive);
+    let items = partial(&w, 1, &h);
+    assert_eq!(
+        process_items(&items),
+        vec![(typed, Outcome::Kept)],
+        "{items:?}"
+    );
+    let kept = items.iter().find(|i| i.pid == Some(typed)).unwrap();
+    assert_eq!(kept.reason.as_deref(), Some("a command you typed"));
+    assert!(alive(typed));
+
+    let r = finish(&w, &h);
+    let mut got = process_items(&r.items);
+    got.sort_by_key(|x| x.0);
+    // The other orphan has the same command line: it is kept too.
+    let mut want = vec![(typed, Outcome::Kept), (other, Outcome::Kept)];
+    want.sort_by_key(|x| x.0);
+    assert_eq!(got, want, "{r:?}");
+    assert!(alive(typed) && alive(other));
 }
 
 #[test]
@@ -800,7 +844,7 @@ fn the_worker_never_records_or_ends_itself() {
     let mut row = seen(me, 1, mine);
     row.marker = EnvRead::Value(marker.clone());
     let found =
-        crate::run::boundary::classify(&HashSet::new(), &[row], &rule(&w, &marker, &set, &[]));
+        crate::run::boundary::classify(&HashSet::new(), &[row], &rule(&w, &marker, &set, &[], &[]));
     assert!(found.ours.is_empty() && found.kept.is_empty());
 }
 

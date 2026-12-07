@@ -187,6 +187,9 @@ pub struct Rule<'a> {
     /// Under `Boundary::Recorded`: the watched Claude Code process. A
     /// multiplexer above it is never the session's. `None` for `run`.
     pub claude: Option<u32>,
+    /// Under `Boundary::Recorded`: the commands the user typed with `!` in
+    /// the watch's sessions; what they started is kept. Empty for `run`.
+    pub typed: &'a [String],
 }
 
 #[derive(Debug, Default)]
@@ -304,7 +307,7 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
                 ours(s) || hidden_multiplexer(s, after, rule.started, rule.claude, &marked)
             };
             for s in after.iter().filter(|s| !excluded(s.proc.pid) && ours(s)) {
-                match kept_reason(s, after, &sessions) {
+                match kept_reason(s, after, &sessions, rule.typed) {
                     Some(reason) => found.kept.push((s.proc.clone(), reason)),
                     None => found.ours.push(s.proc.clone()),
                 }
@@ -352,6 +355,7 @@ mod tests {
             prior_children: false,
             recorded: None,
             claude: None,
+            typed: &[],
         }
     }
 

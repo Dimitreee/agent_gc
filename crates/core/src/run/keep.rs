@@ -5,12 +5,16 @@
 //! `AGENT_GC_KEEP=1` variable (read with the marker, so only where the
 //! environment can be read: on macOS not that of system binaries), a
 //! terminal multiplexer the session started and what runs inside it, and
-//! a GUI application and what runs below it. A multiplexer counts only when it is the session's
+//! a GUI application and what runs below it, and what the user typed with
+//! `!` in Claude Code (found in the session's transcript) and what runs
+//! below it. A multiplexer counts only when it is the session's
 //! own (`ours`): Claude Code itself may run inside tmux or screen, and that
 //! one is never a reason. More reasons are added as more arms of
 //! `kept_reason`.
 
 use std::collections::HashSet;
+use std::io::BufRead;
+use std::path::Path;
 
 use super::boundary::{EnvRead, Seen};
 
@@ -20,12 +24,20 @@ pub const INSIDE_MULTIPLEXER_REASON: &str =
     "runs inside a terminal multiplexer the session started";
 pub const GUI_REASON: &str = "a GUI application";
 pub const PART_OF_GUI_REASON: &str = "part of a GUI application";
+pub const TYPED_REASON: &str = "a command you typed";
+pub const PART_OF_TYPED_REASON: &str = "started by a command you typed";
 
 /// Why a process is the user's on purpose, if it is. `ours` tells whether
 /// a process is the session's (for a multiplexer, the caller also counts
 /// a `hidden_multiplexer`); `table` is the current process table, whose
-/// parent links are followed.
-pub fn kept_reason(p: &Seen, table: &[Seen], ours: &dyn Fn(&Seen) -> bool) -> Option<&'static str> {
+/// parent links are followed. `typed` are the commands the user typed
+/// with `!` in the watch's sessions (see `typed_commands`).
+pub fn kept_reason(
+    p: &Seen,
+    table: &[Seen],
+    ours: &dyn Fn(&Seen) -> bool,
+    typed: &[String],
+) -> Option<&'static str> {
     if p.keep {
         return Some(KEEP_VARIABLE_REASON);
     }
@@ -44,7 +56,118 @@ pub fn kept_reason(p: &Seen, table: &[Seen], ours: &dyn Fn(&Seen) -> bool) -> Op
     if ancestors(p, table).any(|a| is_gui(a) && ours(a)) {
         return Some(PART_OF_GUI_REASON);
     }
+    if typed.is_empty() {
+        return None;
+    }
+    if typed_match(p, typed) {
+        return Some(TYPED_REASON);
+    }
+    // What a typed command started (`!npm run dev &` → the node child),
+    // only below the session's own process.
+    if ancestors(p, table).any(|a| ours(a) && typed_match(a, typed)) {
+        return Some(PART_OF_TYPED_REASON);
+    }
     None
+}
+
+/// The commands the user typed with `!` in a Claude Code session, from its
+/// transcript (JSON lines): a `"type":"user"` line whose `message.content`
+/// is a string starting with `<bash-input>`. Lines without that text are
+/// skipped before parsing (transcripts reach hundreds of MB). An
+/// unreadable or missing file gives nothing.
+pub fn typed_commands(transcript: &Path) -> Vec<String> {
+    const OPEN: &str = "<bash-input>";
+    const CLOSE: &str = "</bash-input>";
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return Vec::new();
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut out = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !line.windows(OPEN.len()).any(|w| w == OPEN.as_bytes()) {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if v.get("type").and_then(|t| t.as_str()) != Some("user") {
+            continue;
+        }
+        let Some(content) = v.pointer("/message/content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        let Some(rest) = content.strip_prefix(OPEN) else {
+            continue;
+        };
+        let command = rest.strip_suffix(CLOSE).unwrap_or(rest).trim();
+        if !command.is_empty() {
+            out.push(command.to_string());
+        }
+    }
+    out
+}
+
+/// Whether `p` is what one of the `typed` commands started: its arguments
+/// (the program by its base name) are a contiguous run of the command's
+/// words, or the other way round. The command loses a trailing `&` and
+/// leading `nohup`, `exec` and `VAR=value` words. Only the matched process
+/// and what runs below it count: `npm run dev` does not match the
+/// `node …/npm-cli.js run dev` npm runs as.
+fn typed_match(p: &Seen, typed: &[String]) -> bool {
+    let process = words(p.proc.cmdline.split_whitespace().collect());
+    if process.is_empty() {
+        return false;
+    }
+    typed.iter().any(|t| {
+        let command = words(command_words(t));
+        !command.is_empty()
+            && (contains_run(&command, &process) || contains_run(&process, &command))
+    })
+}
+
+/// The words of what was typed, without a trailing `&` and leading
+/// `nohup`, `exec` and `VAR=value` words.
+fn command_words(typed: &str) -> Vec<&str> {
+    let mut w: Vec<&str> = typed.split_whitespace().collect();
+    if let Some(last) = w.pop() {
+        match last.strip_suffix('&') {
+            Some("") => {}
+            Some(rest) => w.push(rest),
+            None => w.push(last),
+        }
+    }
+    let skip = w
+        .iter()
+        .take_while(|x| **x == "nohup" || **x == "exec" || is_assignment(x))
+        .count();
+    w.split_off(skip)
+}
+
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The program as its base name.
+fn words(mut w: Vec<&str>) -> Vec<&str> {
+    if let Some(first) = w.first_mut() {
+        *first = first.rsplit('/').next().unwrap_or(first);
+    }
+    w
+}
+
+/// Whether `inner` appears as a contiguous run inside `outer`.
+fn contains_run(outer: &[&str], inner: &[&str]) -> bool {
+    !inner.is_empty() && outer.windows(inner.len()).any(|w| w == inner)
 }
 
 /// The processes above `p` in the table, nearest first. Stops at a parent
@@ -181,7 +304,85 @@ mod tests {
 
     fn reason(pid: u32, table: &[Seen]) -> Option<&'static str> {
         let p = table.iter().find(|s| s.proc.pid == pid).unwrap();
-        kept_reason(p, table, &ours)
+        kept_reason(p, table, &ours, &[])
+    }
+
+    fn typed_reason(pid: u32, table: &[Seen], typed: &[&str]) -> Option<&'static str> {
+        let typed: Vec<String> = typed.iter().map(|t| t.to_string()).collect();
+        let p = table.iter().find(|s| s.proc.pid == pid).unwrap();
+        kept_reason(p, table, &ours, &typed)
+    }
+
+    fn matches(command: &str, cmdline: &str) -> bool {
+        typed_match(&row(9, 1, "x", cmdline, None), &[command.to_string()])
+    }
+
+    #[test]
+    fn typed_commands_reads_only_bash_input_user_lines() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("t.jsonl");
+        let lines = [
+            r#"{"type":"user","message":{"role":"user","content":"<bash-input> python3 -m http.server 8766 &</bash-input>"}}"#,
+            r#"{"type":"api-request-blob","message":{"content":"<bash-input> python3 -m http.server 8766 &</bash-input>"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<bash-input> rm -rf x</bash-input>"}]}}"#,
+            r#"{"type":"user","message":{"content":"<bash-input> broken"#,
+            r#"{"type":"user","message":{"role":"user","content":"just words"}}"#,
+        ];
+        std::fs::write(&t, lines.join("\n")).unwrap();
+        assert_eq!(typed_commands(&t), vec!["python3 -m http.server 8766 &"]);
+        assert!(typed_commands(&d.path().join("missing.jsonl")).is_empty());
+    }
+
+    #[test]
+    fn typed_match_rules() {
+        assert!(matches(
+            "python3 -m http.server 8766 &",
+            "/usr/bin/python3 -m http.server 8766"
+        ));
+        assert!(matches("AGENT_GC_X=1 nohup sleep 100 &", "sleep 100"));
+        assert!(matches("exec sleep 100&", "/bin/sleep 100"));
+        // The process runs inside what was typed, or the other way round.
+        assert!(matches("sleep 100", "sleep 100 extra"));
+        // Only the matched process and what runs below it: npm's own node
+        // process does not show `npm` first.
+        assert!(!matches("npm run dev", "node /x/npm-cli.js run dev"));
+        assert!(!matches(
+            "python3 -m http.server 8765",
+            "python3 -m http.server 8766"
+        ));
+        assert!(!matches("sleep 100", ""));
+        assert!(!matches("&", "sleep 100"));
+        assert!(!matches("sleep 100", "sleep 1000"));
+    }
+
+    #[test]
+    fn typed_server_and_its_child_are_kept() {
+        let table = vec![
+            row(
+                20,
+                1,
+                "python3",
+                "/usr/bin/python3 -m http.server 8766",
+                Some("w-1/1"),
+            ),
+            row(21, 20, "sh", "sh -c worker", Some("w-1/1")),
+            row(30, 1, "node", "node server.js", Some("w-1/1")),
+            // Not the session's: a typed match above it is no reason.
+            row(40, 1, "python3", "python3 -m http.server 8766", None),
+            row(41, 40, "sh", "sh -c worker", Some("w-1/1")),
+        ];
+        let typed = ["python3 -m http.server 8766 &"];
+        assert_eq!(
+            typed_reason(20, &table, &typed),
+            Some("a command you typed")
+        );
+        assert_eq!(
+            typed_reason(21, &table, &typed),
+            Some("started by a command you typed")
+        );
+        assert_eq!(typed_reason(30, &table, &typed), None);
+        assert_eq!(typed_reason(41, &table, &typed), None);
+        assert_eq!(typed_reason(20, &table, &[]), None);
     }
 
     #[test]

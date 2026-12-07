@@ -321,6 +321,7 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         prior_children,
         recorded: None,
         claude: None,
+        typed: &[],
     };
     let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
     let busy = |project: &Path| {

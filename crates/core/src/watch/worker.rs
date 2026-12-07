@@ -125,6 +125,7 @@ fn rule<'a>(
     run_id: &'a str,
     recorded: &'a HashSet<(u32, u64)>,
     places: &'a [PathBuf],
+    typed: &'a [String],
 ) -> Rule<'a> {
     Rule {
         boundary: Boundary::Recorded,
@@ -139,7 +140,21 @@ fn rule<'a>(
         prior_children: false,
         recorded: Some(recorded),
         claude: Some(w.claude_pid),
+        typed,
     }
+}
+
+/// The commands typed with `!` in all the watch's sessions, read from
+/// their transcripts now: a session started or resumed since `w` was read
+/// counts too.
+fn typed(w: &Watch, h: &WorkerHost) -> Vec<String> {
+    let now = state::get(&watches(h), &w.id);
+    let sessions = now.as_ref().map_or(&w.sessions, |n| &n.sessions);
+    sessions
+        .iter()
+        .filter_map(|s| s.transcript.as_deref())
+        .flat_map(crate::run::keep::typed_commands)
+        .collect()
 }
 
 /// The temp dir of session `n`, as a run directory whose id is the
@@ -165,8 +180,9 @@ pub fn partial(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
         table: h.table,
         claude: (w.claude_pid, w.claude_start),
     };
-    let (mut items, _, _) =
-        exec::end_processes(&table, &none, &rule(w, &marker, &none, &[]), true, false);
+    let typed = typed(w, h);
+    let rule = rule(w, &marker, &none, &[], &typed);
+    let (mut items, _, _) = exec::end_processes(&table, &none, &rule, true, false);
     // A process of the session still there, under Claude Code too, keeps
     // the temp dir: it is that process's `TMPDIR`.
     let left = items
@@ -420,7 +436,8 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
         .chain(temps.iter().map(|t| t.root.clone()))
         .collect();
     let marker = state::marker(&w.id);
-    let rule = rule(w, &marker, &set, &places);
+    let typed = typed(w, h);
+    let rule = rule(w, &marker, &set, &places, &typed);
     let claimed = |p: &Path| cwds.iter().any(|c| c.starts_with(p));
     let is_busy = |p: &Path| busy(h, &dir, &w.id, p);
     let a = after::after(&after::Leftovers {

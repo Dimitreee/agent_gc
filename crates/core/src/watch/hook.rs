@@ -20,6 +20,9 @@ pub struct HookInput {
     pub cwd: PathBuf,
     #[serde(default)]
     pub source: String,
+    /// Claude Code's transcript of the session (JSON lines).
+    #[serde(default)]
+    pub transcript_path: Option<PathBuf>,
 }
 
 pub struct HookHost<'a> {
@@ -131,7 +134,7 @@ pub fn session_start(i: &HookInput, h: &HookHost) -> Result<StartOutcome> {
             created: chrono::Utc::now(),
         },
     )?;
-    let session = state::add_session(&dir, &id, &i.session_id)?;
+    let session = state::add_session(&dir, &id, &i.session_id, i.transcript_path.as_deref())?;
     let tmp = state::temp_dir(h.run_base, &id, session.n);
     fs::DirBuilder::new()
         .recursive(true)
@@ -229,6 +232,7 @@ mod tests {
             session_id: session.into(),
             cwd: cwd.into(),
             source: "startup".into(),
+            transcript_path: None,
         }
     }
 
@@ -339,6 +343,31 @@ mod tests {
         assert!(matches!(out, StartOutcome::Started { n: 2, ref watch, .. } if watch == "10-1010"));
         let again = session_start(&input("s1", &f.home), &host(&f, &t, &env, 12)).unwrap();
         assert!(matches!(again, StartOutcome::Started { n: 1, .. }));
+    }
+
+    /// The transcript is stored with the session, also when a session
+    /// comes back (`/resume`) with the watch reused; missing → none.
+    #[test]
+    fn transcript_path_is_stored_in_the_session() {
+        let f = fx();
+        let t = table();
+        let env = env_with_file(&f);
+        let raw = format!(
+            r#"{{"session_id":"s1","cwd":"{}","source":"startup","transcript_path":"/t/s1.jsonl"}}"#,
+            f.home.display()
+        );
+        let with: HookInput = serde_json::from_str(&raw).unwrap();
+        session_start(&with, &host(&f, &t, &env, 12)).unwrap();
+        session_start(&input("s2", &f.home), &host(&f, &t, &env, 12)).unwrap();
+        let dir = state::watches_dir(&f.data);
+        let sessions = state::get(&dir, "10-1010").unwrap().sessions;
+        assert_eq!(sessions[0].transcript, Some(PathBuf::from("/t/s1.jsonl")));
+        assert_eq!(sessions[1].transcript, None);
+        let mut again = input("s2", &f.home);
+        again.transcript_path = Some(PathBuf::from("/t/s2.jsonl"));
+        session_start(&again, &host(&f, &t, &env, 12)).unwrap();
+        let sessions = state::get(&dir, "10-1010").unwrap().sessions;
+        assert_eq!(sessions[1].transcript, Some(PathBuf::from("/t/s2.jsonl")));
     }
 
     #[test]

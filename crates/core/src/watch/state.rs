@@ -33,6 +33,10 @@ pub struct Session {
     pub session_id: String,
     pub n: u32,
     pub ended: bool,
+    /// Claude Code's transcript of the session (`transcript_path`), where
+    /// the commands typed with `!` are found.
+    #[serde(default)]
+    pub transcript: Option<PathBuf>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -247,11 +251,20 @@ fn update<T>(dir: &Path, id: &str, f: impl FnOnce(&mut Watch) -> T) -> Result<T>
 
 /// Adds the session if new (same session_id → same n) and returns it; n is
 /// 1 + the highest so far, under a lock file in the watch folder. A session
-/// that was ended and is seen again (`/resume`) is open again.
-pub fn add_session(dir: &Path, id: &str, session_id: &str) -> Result<Session> {
+/// that was ended and is seen again (`/resume`) is open again. A known
+/// `transcript` is stored, also on a session seen again.
+pub fn add_session(
+    dir: &Path,
+    id: &str,
+    session_id: &str,
+    transcript: Option<&Path>,
+) -> Result<Session> {
     update(dir, id, |w| {
         if let Some(s) = w.sessions.iter_mut().find(|s| s.session_id == session_id) {
             s.ended = false;
+            if let Some(t) = transcript {
+                s.transcript = Some(t.to_path_buf());
+            }
             return s.clone();
         }
         let n = w.sessions.iter().map(|s| s.n).max().unwrap_or(0) + 1;
@@ -259,6 +272,7 @@ pub fn add_session(dir: &Path, id: &str, session_id: &str) -> Result<Session> {
             session_id: session_id.to_string(),
             n,
             ended: false,
+            transcript: transcript.map(Path::to_path_buf),
         };
         w.sessions.push(s.clone());
         s
@@ -557,7 +571,7 @@ mod tests {
                     let sid = if i % 2 == 0 { "a" } else { "b" };
                     let d = d.path();
                     s.spawn(move || {
-                        let s = add_session(d, "10-20", sid).unwrap();
+                        let s = add_session(d, "10-20", sid, None).unwrap();
                         (s.session_id, s.n)
                     })
                 })
@@ -581,21 +595,21 @@ mod tests {
     fn same_session_id_keeps_its_number() {
         let d = tempfile::tempdir().unwrap();
         open_or_create(d.path(), watch("10-20", None)).unwrap();
-        let a = add_session(d.path(), "10-20", "x").unwrap();
-        let b = add_session(d.path(), "10-20", "y").unwrap();
+        let a = add_session(d.path(), "10-20", "x", None).unwrap();
+        let b = add_session(d.path(), "10-20", "y", None).unwrap();
         assert_eq!((a.n, b.n), (1, 2));
-        assert_eq!(add_session(d.path(), "10-20", "x").unwrap().n, 1);
+        assert_eq!(add_session(d.path(), "10-20", "x", None).unwrap().n, 1);
     }
 
     #[test]
     fn resumed_session_is_open_again() {
         let d = tempfile::tempdir().unwrap();
         open_or_create(d.path(), watch("10-20", None)).unwrap();
-        let a = add_session(d.path(), "10-20", "x").unwrap();
+        let a = add_session(d.path(), "10-20", "x", None).unwrap();
         let ended = end_session(d.path(), "10-20", "x").unwrap().unwrap();
         assert!(ended.ended);
         assert!(end_session(d.path(), "10-20", "nope").unwrap().is_none());
-        let again = add_session(d.path(), "10-20", "x").unwrap();
+        let again = add_session(d.path(), "10-20", "x", None).unwrap();
         assert_eq!(again.n, a.n);
         assert!(!again.ended);
         assert!(!list(d.path())[0].sessions[0].ended);
@@ -715,7 +729,7 @@ mod tests {
         let mut w = watch("1-1", None);
         w.id = "../x".into();
         assert!(open_or_create(d.path(), w).is_err());
-        assert!(add_session(d.path(), "a/b", "s").is_err());
+        assert!(add_session(d.path(), "a/b", "s", None).is_err());
     }
 
     #[test]
