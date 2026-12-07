@@ -1178,3 +1178,46 @@ fn only_a_run_in_the_same_project_makes_it_busy() {
         "{r:?}"
     );
 }
+
+/// Counts the light reads of the system's table.
+struct Counted(std::sync::atomic::AtomicUsize);
+impl RunTable for Counted {
+    fn snapshot(&self) -> Vec<Seen> {
+        SystemRunTable.snapshot()
+    }
+    fn light(&self) -> Vec<Seen> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        SystemRunTable.light()
+    }
+}
+
+/// Review round 2, M1: the worker takes its first sample before it
+/// finishes stale watches.
+#[test]
+fn the_first_sample_comes_before_stale_watches() {
+    let f = fx();
+    let (_kid, claude, _go) = fake_claude(&f, "c", "");
+    let w = watch(&f, claude, None, 1);
+    let stale = watch(&f, (DEAD, uniq()), None, 1);
+    let table = Counted(std::sync::atomic::AtomicUsize::new(0));
+    let looked_first = AtomicBool::new(true);
+    let alive = |pid: u32, start: u64| {
+        if pid == DEAD && table.0.load(Ordering::SeqCst) == 0 {
+            looked_first.store(false, Ordering::SeqCst);
+        }
+        system_alive(pid, start)
+    };
+    let stop = AtomicBool::new(false);
+    let tick = Duration::from_millis(100);
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            let p = parts(&f);
+            work_with(&w.id, &host(&f, &p, &table, &alive), &stop, tick, tick)
+        });
+        std::thread::sleep(tick * 6);
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap().unwrap();
+    });
+    assert!(dir(&f).join("done").join(&stale.id).is_dir());
+    assert!(looked_first.load(Ordering::SeqCst));
+}

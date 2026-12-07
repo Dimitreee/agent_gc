@@ -700,7 +700,6 @@ pub(crate) fn work_with(
     if !state::take_ownership(&dir, id, std::process::id(), start, h.alive)? {
         return Ok(());
     }
-    finish_stale(h);
     let w = state::get(&dir, id).with_context(|| format!("no watch {id}"))?;
     // Before any comparison of caches.
     let w = scan_caches(&w, h);
@@ -712,6 +711,9 @@ pub(crate) fn work_with(
     let mut handled: HashSet<u32> = HashSet::new();
     // A failed record is journaled once until one succeeds again.
     let mut failing = false;
+    // Stale watches are finished after the first look at this one, so that
+    // their cleanup does not leave the new session unsampled for seconds.
+    let mut stale_done = false;
     loop {
         loop {
             if stop.load(Ordering::SeqCst) {
@@ -734,6 +736,9 @@ pub(crate) fn work_with(
                     Err(_) => {}
                 }
                 drop(rows);
+                if !std::mem::replace(&mut stale_done, true) {
+                    finish_stale(h);
+                }
                 if let Some(now) = state::get(&dir, id) {
                     for s in &now.sessions {
                         if !s.ended {
