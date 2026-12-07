@@ -267,6 +267,9 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         ),
     ];
     let before = files::before(host.cwd, host.home);
+    // So that a watch counts this run only in its repository. When it
+    // cannot be written, the run counts everywhere.
+    let _ = files::record_project(&dir.root, before.project.as_deref());
     // After the git commands of `files::before`: a helper process git
     // leaves behind is then not adopted, and is not taken for a child the
     // wrapper's process had before the run.
@@ -682,6 +685,15 @@ mod tests {
                 .clone()
                 .expect("the directory is kept");
             assert!(kept.join("tmp/f").is_file());
+            // Review round 2, I2: a watch counts the run only in its project.
+            assert_eq!(
+                std::fs::read(kept.join("project")).unwrap(),
+                p.cwd
+                    .canonicalize()
+                    .unwrap()
+                    .into_os_string()
+                    .into_encoded_bytes()
+            );
             let text = report::text(r, Some(&kept));
             assert!(
                 text.lines().next().unwrap().ends_with("— left in place"),

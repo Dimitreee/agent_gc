@@ -113,10 +113,17 @@ const OWNER_MAX: usize = 64;
 /// cannot make the run hang or fill its memory; anything else is no
 /// readable owner.
 pub(crate) fn read_owner(dir: &Path) -> Option<(u32, u64)> {
+    let text = String::from_utf8(read_small(&dir.join("owner"), OWNER_MAX)?).ok()?;
+    let mut parts = text.split_whitespace();
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// A regular file of at most `max` bytes, read without following a link
+/// and without waiting; anything else is `None`.
+fn read_small(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = dir.join("owner");
-    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+    if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
         return None;
     }
     // Opened without following a link and without waiting, then checked
@@ -124,21 +131,34 @@ pub(crate) fn read_owner(dir: &Path) -> Option<(u32, u64)> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
+        .open(path)
         .ok()?;
     if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }
-    let mut bytes = Vec::with_capacity(OWNER_MAX + 1);
-    file.take(OWNER_MAX as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > OWNER_MAX {
-        return None;
-    }
-    let text = String::from_utf8(bytes).ok()?;
-    let mut parts = text.split_whitespace();
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    let mut bytes = Vec::with_capacity(max.min(4096) + 1);
+    file.take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= max).then_some(bytes)
+}
+
+/// Longest `project` file that is read.
+const PROJECT_MAX: usize = 8192;
+
+/// Record in a run directory the repository the run works in (canonical),
+/// or that it works in none (an empty file).
+pub fn record_project(root: &Path, project: Option<&Path>) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = project.map_or(&[][..], |p| p.as_os_str().as_bytes());
+    fs::write(root.join("project"), bytes)
+        .with_context(|| format!("write {}", root.join("project").display()))
+}
+
+/// The repository a run directory records: `Some(None)` for none, `None`
+/// when nothing readable is recorded (an older version).
+fn recorded_project(dir: &Path) -> Option<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = read_small(&dir.join("project"), PROJECT_MAX)?;
+    Some((!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))))
 }
 
 /// Delete run directories next to the current one whose wrapper is gone and
@@ -339,6 +359,32 @@ pub fn another_run_in_progress(
         is_run_id(&name)
             && read_owner(&entry.path())
                 .is_some_and(|(pid, start)| pid != wrapper && alive(pid, start))
+    })
+}
+
+/// Whether a run is in progress that may make a worktree of `project`: a
+/// run directory with a live owner that records this repository, records
+/// none (the run works outside any repository, so anywhere), or records
+/// nothing (an older version). For a watch: a run elsewhere is not
+/// counted.
+pub fn another_run_in_project(
+    base: &Path,
+    project: &Path,
+    alive: &dyn Fn(u32, u64) -> bool,
+) -> bool {
+    let Ok(entries) = fs::read_dir(base) else {
+        return false;
+    };
+    let project = canonical(project);
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let dir = entry.path();
+        is_run_id(&name)
+            && read_owner(&dir).is_some_and(|(pid, start)| alive(pid, start))
+            && match recorded_project(&dir) {
+                Some(Some(p)) => canonical(&p) == project,
+                _ => true,
+            }
     })
 }
 
@@ -917,6 +963,28 @@ mod tests {
         );
         assert!(wt.exists());
         assert!(graveyard.list().is_empty());
+    }
+
+    /// Review round 2, I2: for a watch, only a run in the same repository
+    /// counts. A run directory that records no project (an older version)
+    /// and a run outside any repository count everywhere.
+    #[test]
+    fn another_run_in_the_project_counts_only_runs_there() {
+        let base = tempfile::tempdir().unwrap();
+        let alive = |_: u32, _: u64| true;
+        let (p, q) = (Path::new("/p"), Path::new("/q"));
+        let here = make(base.path(), "0000000a", 7, 1).unwrap();
+        record_project(&here.root, Some(p)).unwrap();
+        assert!(another_run_in_project(base.path(), p, &alive));
+        assert!(!another_run_in_project(base.path(), q, &alive));
+        assert!(!another_run_in_project(base.path(), p, &|_, _| false));
+        let nowhere = make(base.path(), "0000000b", 8, 1).unwrap();
+        record_project(&nowhere.root, None).unwrap();
+        assert!(another_run_in_project(base.path(), q, &alive));
+        fs::remove_dir_all(&nowhere.root).unwrap();
+        assert!(!another_run_in_project(base.path(), q, &alive));
+        make(base.path(), "0000000c", 9, 1).unwrap();
+        assert!(another_run_in_project(base.path(), q, &alive));
     }
 
     /// An `owner` that is far too long, or a directory, is no readable

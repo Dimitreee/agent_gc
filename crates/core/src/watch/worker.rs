@@ -420,12 +420,12 @@ pub(crate) fn scan_caches(w: &Watch, h: &WorkerHost) -> Watch {
     })
 }
 
-/// Another run in progress, or another live watch in the project: either
-/// may own a new worktree. Run directories record no project, so a run
-/// anywhere on the machine counts.
+/// Another run in progress in the project, or another live watch there:
+/// either may own a new worktree. A run directory that records no project
+/// (an older version) counts wherever it is.
 fn busy(h: &WorkerHost, dir: &Path, me: &str, project: &Path) -> bool {
     state::other_live_watch(dir, project, me, h.alive)
-        || files::another_run_in_progress(h.run_base, 0, h.alive)
+        || files::another_run_in_project(h.run_base, project, h.alive)
 }
 
 /// Worktrees deferred by earlier watches of the project, decided by the

@@ -97,7 +97,14 @@ reached through the agent's own hooks instead of a wrapper.
   Claude Code process (the same recognition `top` and `heap --self`-style
   lookups use). No such ancestor: the hook does nothing.
 - **Already inside `agent-gc run`** (`AGENT_GC_RUN` set in the hook's
-  environment): the hook does nothing.
+  environment to a run's marker, or to one nested in a watch's,
+  `w-<id>/<n>/<run>`): the hook does nothing. The same when it is the
+  found process's own watch marker.
+- **Inside a watched session** (review round 2, I1): a Claude Code started
+  from a watched session (in a kept `!tmux`, a terminal or editor the
+  session opened) inherits that session's marker `w-<other>/<n>`. It gets
+  its own watch, and its `CLAUDE_ENV_FILE` exports its own marker and
+  `TMPDIR`, replacing the inherited ones for its Bash commands.
 
 ### `SessionStart` hook: `agent-gc hook session-start`
 
@@ -113,8 +120,9 @@ errors only to the journal). It:
 3. Writes to `CLAUDE_ENV_FILE`: `export AGENT_GC_RUN=w-<id>` and
    `export TMPDIR=<state>/watches/<id>/tmp`, so every Bash command, and what
    it starts, carries the marker and writes temp files where the watch
-   holds them. Existing `AGENT_GC_RUN` (from an outer `run`) is never
-   overwritten — the hook already stopped in that case.
+   holds them. Existing `AGENT_GC_RUN` from an outer `run` is never
+   overwritten — the hook already stopped in that case; one from another
+   Claude Code's watch is.
 4. Makes sure someone will act at the end: the hook always starts one
    detached `agent-gc watch <id>` worker (setsid, no terminal, stdio to
    /dev/null), at most one per watch, guarded by the same owner file `run`
@@ -185,8 +193,8 @@ verdict and the checked / not checked lists).
 Two Claude Code processes in one repository are two watches.
 
 - "Another run or live watch" counts **only in the same repository**.
-  (`run`'s `another_run_in_progress` today looks at the whole base on the
-  machine; the shared code narrows it to the repository for watches.)
+  (`run`'s `another_run_in_progress` looks at the whole base on the
+  machine; watches use `another_run_in_project`, below.)
 - A worktree left because another watch in the repository was alive is
   recorded as a **deferred decision** in the repository's state; the last
   watch in that repository to end decides every deferred worktree by the
@@ -194,6 +202,17 @@ Two Claude Code processes in one repository are two watches.
   would be in nobody's "new" set once A ends.
 - A process is ended only by the watch that recorded it or whose marker it
   carries.
+- Never while another Claude Code owns it (review round 2, I1): a
+  `partial` or finish leaves any other live Claude Code process, everything
+  below one, and what another watch whose Claude Code lives has recorded,
+  even when they carry this watch's marker (a Claude Code started inside
+  the session, and what it starts outside Bash, inherit it). They count as
+  strangers for worktrees, and a session temp dir one of them carries as
+  `TMPDIR` is left.
+- `run` records its repository in its run directory (`project`, empty for
+  none). A watch counts a live run only when it records the same
+  repository, none (it may work anywhere), or nothing (an older version).
+  `run` itself still counts every other run on the machine.
 
 ### With the background service
 

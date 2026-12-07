@@ -1152,3 +1152,29 @@ fn the_outer_watch_leaves_what_a_nested_claude_code_owns() {
     assert!(!alive(loose));
     assert!(tmp.join("f").exists(), "the inner one's TMPDIR");
 }
+
+/// Review round 2, I2: a run in another repository does not hold the
+/// watch's new worktrees back; one in the same repository does.
+#[test]
+fn only_a_run_in_the_same_project_makes_it_busy() {
+    let f = fx();
+    let repo = project(&f);
+    let a = watch(&f, (DEAD, uniq()), Some(&repo), 1);
+    let wt = add_worktree(&repo, "made-by-a");
+    worked_in(&f, &a, DEAD + 2, &wt);
+    let elsewhere = files::make(&f.runs, "abcdef02", DEAD + 5, 7).unwrap();
+    files::record_project(&elsewhere.root, Some(&f.home)).unwrap();
+    let run_lives = |pid: u32, _: u64| pid == DEAD + 5;
+    let p = parts(&f);
+    let h = host(&f, &p, &SystemRunTable, &run_lives);
+    assert!(!busy(&h, &dir(&f), &a.id, &repo));
+    files::record_project(&elsewhere.root, Some(&repo)).unwrap();
+    assert!(busy(&h, &dir(&f), &a.id, &repo));
+    files::record_project(&elsewhere.root, Some(&f.home)).unwrap();
+    let r = finish(&a, &h);
+    assert_eq!(
+        worktree_items(&r),
+        vec![(wt.clone(), Outcome::Removed, None)],
+        "{r:?}"
+    );
+}
