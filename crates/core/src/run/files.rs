@@ -101,7 +101,7 @@ pub fn make(base: &Path, id: &str, wrapper_pid: u32, wrapper_start: u64) -> Resu
 }
 
 /// Exactly eight lowercase hexadecimal characters, as `new_id` makes them.
-fn is_run_id(name: &str) -> bool {
+pub(crate) fn is_run_id(name: &str) -> bool {
     name.len() == 8 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -112,7 +112,7 @@ const OWNER_MAX: usize = 64;
 /// file of at most 64 bytes is read, so that a link, a pipe or a huge file
 /// cannot make the run hang or fill its memory; anything else is no
 /// readable owner.
-fn read_owner(dir: &Path) -> Option<(u32, u64)> {
+pub(crate) fn read_owner(dir: &Path) -> Option<(u32, u64)> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let path = dir.join("owner");
@@ -185,7 +185,7 @@ pub fn sweep_stale(base: &Path, alive: &dyn Fn(u32, u64) -> bool, now: SystemTim
 }
 
 /// What existed before the run.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Before {
     pub project: Option<PathBuf>,
     /// The project's worktrees, main included, each both as git printed it

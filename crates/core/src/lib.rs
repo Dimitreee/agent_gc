@@ -21,6 +21,7 @@ pub mod store;
 mod testchild;
 pub mod tokens;
 pub mod top;
+pub mod watch;
 pub mod worktrees;
 
 pub use agent::Agent;
