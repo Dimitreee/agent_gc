@@ -5,6 +5,8 @@ description: "Run an agent's command, remove what the run left behind, and repor
 
 An agent that finishes successfully and a place that is clean afterwards are two different facts. `agent-gc run` checks the second one. Put it in front of the agent's command: it runs the command, finds what the run left behind (processes still running, temp files, new worktrees, new build caches), removes what is the run's according to the mode, prints a report on standard error and exits with a status a job can act on. It works for any agent and does not read transcripts. Nothing is added to standard output, so `agent-gc run -- claude -p … | jq` keeps working.
 
+For interactive Claude Code sessions, [session hooks](/agent_gc/features/session-hooks/) apply the same rules to every session without a wrapper.
+
 ## In CI
 
 One line in a job:

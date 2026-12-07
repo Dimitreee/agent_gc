@@ -29,6 +29,8 @@ not checked: files outside the project, shared stores (Docker, uv, npm)
 
 Commits, branches and files in the project are never touched. To only look, add `--mode report`; to make a job fail when the agent left anything, `--mode strict`. In CI, `--report agent-gc.json` writes the same report for a machine. [agent-gc run](/agent_gc/features/run/)
 
+For the sessions you start yourself, `agent-gc hooks on` does the same before and after every Claude Code session, without a wrapper. [Session hooks](/agent_gc/features/session-hooks/)
+
 The rest of this page is about your own machine.
 
 ## 3. See your receipt

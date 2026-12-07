@@ -273,6 +273,8 @@ The collector of §3–§7 has to prove, object by object, that something is an 
 
 The result of the work (commits, branches, files in the project) is never removed. The rules, the modes and the exit statuses are on the [agent-gc run](/agent_gc/features/run/) page.
 
+[Session hooks](/agent_gc/features/session-hooks/) apply the same comparison to interactive Claude Code sessions: a SessionStart hook takes the "before" and marks the session's commands, and the "after" is taken when the Claude Code process exits. Since the user also types commands into such a session, what they started on purpose (`!` commands, found in the transcript; tmux or screen; GUI apps; `AGENT_GC_KEEP=1`) is kept and reported.
+
 ## 10. Evaluation
 
 **Unit and integration tests.**
