@@ -2104,3 +2104,24 @@ fn run_leaves_an_orphan_of_a_child_its_process_had_before_the_run() {
     assert!(alive(service.pid()), "the service was ended: {err}");
     assert!(go.exists(), "the wrapped command did not run: {err}");
 }
+
+#[test]
+fn hook_with_garbage_stdin_exits_zero_silently() {
+    let dir = run_fixture();
+    for kind in ["session-start", "session-end", "bogus"] {
+        let out = Command::cargo_bin("agent-gc")
+            .unwrap()
+            .env("HOME", dir.path().join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("HERMES_HOME")
+            .env("AGENT_GC_DATA_DIR", dir.path().join("data"))
+            .env("AGENT_GC_RUN_DIR", dir.path().join("runs"))
+            .args(["hook", kind])
+            .write_stdin("not json")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{kind}");
+        assert!(out.stdout.is_empty(), "{kind}");
+    }
+}

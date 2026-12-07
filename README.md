@@ -14,6 +14,8 @@ agent-gc run -- claude -p "fix the failing test"
 
 `agent-gc run` runs the agent's command, ends the processes it left running, deletes its temp files, removes the new worktrees with no work in them, and reports on standard error what it found and what it did. In the default mode the exit status is the agent's own unless something could not be removed (then 90) or something could not be checked (then 91, by default only when `CI` is set and not empty); with `--mode strict` the run also fails when the agent left anything at all, so a CI job can act on it; the agent's own output passes through untouched. What it does not look at, it says so: files outside the project, shared stores such as Docker or npm caches, and on macOS the processes started through the system's own programs are found by place and reported rather than ended. Details: [agent-gc run](https://dimitreee.github.io/agent_gc/features/run/).
 
+`agent-gc hooks on` does the same before and after every Claude Code session, however it was started, with nothing asked of the agent. Details: [session hooks](https://dimitreee.github.io/agent_gc/features/session-hooks/).
+
 ## On your machine
 
 Your coding agent pays for everything it loads before you type a word: plugins, skills, MCP servers, hook output, instructions. After a year or two of trying things, that is often 50–70k tokens per session, and a lot of it is stuff you forgot you installed.

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use super::boundary::{owns, EnvRead, Seen};
 use super::{Item, Kind, Outcome};
@@ -100,7 +101,7 @@ pub fn make(base: &Path, id: &str, wrapper_pid: u32, wrapper_start: u64) -> Resu
 }
 
 /// Exactly eight lowercase hexadecimal characters, as `new_id` makes them.
-fn is_run_id(name: &str) -> bool {
+pub(crate) fn is_run_id(name: &str) -> bool {
     name.len() == 8 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -111,11 +112,18 @@ const OWNER_MAX: usize = 64;
 /// file of at most 64 bytes is read, so that a link, a pipe or a huge file
 /// cannot make the run hang or fill its memory; anything else is no
 /// readable owner.
-fn read_owner(dir: &Path) -> Option<(u32, u64)> {
+pub(crate) fn read_owner(dir: &Path) -> Option<(u32, u64)> {
+    let text = String::from_utf8(read_small(&dir.join("owner"), OWNER_MAX)?).ok()?;
+    let mut parts = text.split_whitespace();
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+/// A regular file of at most `max` bytes, read without following a link
+/// and without waiting; anything else is `None`.
+fn read_small(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let path = dir.join("owner");
-    if !fs::symlink_metadata(&path).ok()?.file_type().is_file() {
+    if !fs::symlink_metadata(path).ok()?.file_type().is_file() {
         return None;
     }
     // Opened without following a link and without waiting, then checked
@@ -123,21 +131,34 @@ fn read_owner(dir: &Path) -> Option<(u32, u64)> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
+        .open(path)
         .ok()?;
     if !file.metadata().ok()?.file_type().is_file() {
         return None;
     }
-    let mut bytes = Vec::with_capacity(OWNER_MAX + 1);
-    file.take(OWNER_MAX as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() > OWNER_MAX {
-        return None;
-    }
-    let text = String::from_utf8(bytes).ok()?;
-    let mut parts = text.split_whitespace();
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    let mut bytes = Vec::with_capacity(max.min(4096) + 1);
+    file.take(max as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= max).then_some(bytes)
+}
+
+/// Longest `project` file that is read.
+const PROJECT_MAX: usize = 8192;
+
+/// Record in a run directory the repository the run works in (canonical),
+/// or that it works in none (an empty file).
+pub fn record_project(root: &Path, project: Option<&Path>) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = project.map_or(&[][..], |p| p.as_os_str().as_bytes());
+    fs::write(root.join("project"), bytes)
+        .with_context(|| format!("write {}", root.join("project").display()))
+}
+
+/// The repository a run directory records: `Some(None)` for none, `None`
+/// when nothing readable is recorded (an older version).
+fn recorded_project(dir: &Path) -> Option<Option<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = read_small(&dir.join("project"), PROJECT_MAX)?;
+    Some((!bytes.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&bytes))))
 }
 
 /// Delete run directories next to the current one whose wrapper is gone and
@@ -184,6 +205,7 @@ pub fn sweep_stale(base: &Path, alive: &dyn Fn(u32, u64) -> bool, now: SystemTim
 }
 
 /// What existed before the run.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Before {
     pub project: Option<PathBuf>,
     /// The project's worktrees, main included, each both as git printed it
@@ -207,6 +229,16 @@ fn listed_before(before: &BTreeSet<PathBuf>, path: &Path) -> bool {
 }
 
 pub fn before(cwd: &Path, home: &Path) -> Before {
+    scan(cwd, Some(home))
+}
+
+/// [`before`] without the build-cache scan (the slow part): `caches` is left
+/// empty for a later scan.
+pub fn before_worktrees(cwd: &Path) -> Before {
+    scan(cwd, None)
+}
+
+fn scan(cwd: &Path, home: Option<&Path>) -> Before {
     let Some(project) = repo_root(cwd).map(|p| canonical(&p)) else {
         return Before {
             project: None,
@@ -222,15 +254,21 @@ pub fn before(cwd: &Path, home: &Path) -> Before {
             .flat_map(|w| [w.path.clone(), canonical(&w.path)])
             .collect()
     });
-    let caches = find_caches(&project, home)
-        .iter()
-        .map(|p| canonical(p))
-        .collect();
+    let caches = home.map_or_else(BTreeSet::new, |home| caches_of(&project, home));
     Before {
         project: Some(project),
         worktrees,
         caches,
     }
+}
+
+/// The tagged build caches under the project, canonical: the slow part of
+/// [`before`].
+pub fn caches_of(project: &Path, home: &Path) -> BTreeSet<PathBuf> {
+    find_caches(project, home)
+        .iter()
+        .map(|p| canonical(p))
+        .collect()
 }
 
 fn count_entries(dir: &Path) -> usize {
@@ -274,6 +312,15 @@ pub fn temp_item(dir: &RunDir, act: bool, process_left: bool) -> Option<Item> {
     })
 }
 
+/// Why a new worktree was left for another run or a live watch.
+pub const BUSY: &str = "another run is in progress; it may be that run's";
+
+/// Why a new worktree a watch has no evidence for was left.
+pub const UNCLAIMED: &str = "nothing shows this session made it";
+
+/// Why a new worktree a process kept on purpose works in was left.
+pub const KEPT_INSIDE: &str = "a kept process is working in it";
+
 /// What `new_worktrees` may consult besides the project.
 pub struct WorktreeContext<'a> {
     pub graveyard: &'a Graveyard,
@@ -285,24 +332,59 @@ pub struct WorktreeContext<'a> {
     /// The marker of this run.
     pub run_id: &'a str,
     pub wrapper: u32,
-    /// Where run directories are made.
-    pub base: &'a Path,
-    /// Whether a process with this pid and start time is alive.
-    pub alive: &'a dyn Fn(u32, u64) -> bool,
+    /// The pids of the run's processes kept on purpose (still in
+    /// `processes`): one working inside a new worktree protects it.
+    pub kept: &'a [u32],
+    /// Which new worktrees are this caller's to consider; `None`: every
+    /// one. An unclaimed one is left, reported (`UNCLAIMED`), not touched.
+    pub claimed: Option<&'a dyn Fn(&Path) -> bool>,
+    /// Whether another run or a live watch may own a new worktree of this
+    /// project (the argument).
+    pub busy: &'a dyn Fn(&Path) -> bool,
 }
 
-/// Whether another run is in progress in the same base: a run directory
-/// whose owner is a live process other than this wrapper. The run this one
-/// runs inside counts too: it may make a worktree itself meanwhile.
-fn another_run_in_progress(c: &WorktreeContext) -> bool {
-    let Ok(entries) = fs::read_dir(c.base) else {
+/// Whether another run is in progress in `base`: a run directory whose
+/// owner is a live process other than `wrapper`. The run this one runs
+/// inside counts too: it may make a worktree itself meanwhile.
+pub fn another_run_in_progress(
+    base: &Path,
+    wrapper: u32,
+    alive: &dyn Fn(u32, u64) -> bool,
+) -> bool {
+    let Ok(entries) = fs::read_dir(base) else {
         return false;
     };
     entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_string();
         is_run_id(&name)
             && read_owner(&entry.path())
-                .is_some_and(|(pid, start)| pid != c.wrapper && (c.alive)(pid, start))
+                .is_some_and(|(pid, start)| pid != wrapper && alive(pid, start))
+    })
+}
+
+/// Whether a run is in progress that may make a worktree of `project`: a
+/// run directory with a live owner that records this repository, records
+/// none (the run works outside any repository, so anywhere), or records
+/// nothing (an older version). For a watch: a run elsewhere is not
+/// counted.
+pub fn another_run_in_project(
+    base: &Path,
+    project: &Path,
+    alive: &dyn Fn(u32, u64) -> bool,
+) -> bool {
+    let Ok(entries) = fs::read_dir(base) else {
+        return false;
+    };
+    let project = canonical(project);
+    entries.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let dir = entry.path();
+        is_run_id(&name)
+            && read_owner(&dir).is_some_and(|(pid, start)| alive(pid, start))
+            && match recorded_project(&dir) {
+                Some(Some(p)) => canonical(&p) == project,
+                _ => true,
+            }
     })
 }
 
@@ -319,8 +401,20 @@ fn a_stranger_works_in(c: &WorktreeContext, path: &Path) -> bool {
     })
 }
 
-/// New linked worktrees, and what happens to each, in this order: locked,
-/// holding work, a process of someone else working in it: left; another
+/// Whether a process of this run kept on purpose works inside `path`.
+fn a_kept_process_works_in(c: &WorktreeContext, path: &Path) -> bool {
+    c.processes.iter().any(|s| {
+        c.kept.contains(&s.proc.pid)
+            && s.proc
+                .cwd
+                .as_ref()
+                .is_some_and(|cwd| canonical(cwd).starts_with(path))
+    })
+}
+
+/// New linked worktrees, and what happens to each, in this order:
+/// unclaimed (a watch without evidence), locked, holding work, a process
+/// of someone else or one kept on purpose working in it: left; another
 /// run in progress in the same base, an outer run included: left, since it
 /// may be that run's; report mode: left; otherwise moved into the
 /// graveyard, the same way the cleaner does it. One on another file system than the graveyard is left
@@ -350,14 +444,18 @@ pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
         let bytes = disk_usage(&path);
         let left = |reason: &str| (Outcome::Left, None, Some(reason.to_string()));
         // The check for work sits right next to the move.
-        let (outcome, error, reason) = if w.locked {
+        let (outcome, error, reason) = if c.claimed.is_some_and(|claimed| !claimed(&path)) {
+            left(UNCLAIMED)
+        } else if w.locked {
             left("locked")
         } else if holds_work(&path) {
             left("has work that exists nowhere else")
         } else if a_stranger_works_in(c, &path) {
             left("a process is working in it")
-        } else if *other_run.get_or_insert_with(|| another_run_in_progress(c)) {
-            left("another run is in progress; it may be that run's")
+        } else if a_kept_process_works_in(c, &path) {
+            left(KEPT_INSIDE)
+        } else if *other_run.get_or_insert_with(|| (c.busy)(project)) {
+            left(BUSY)
         } else if !c.act {
             left("report mode")
         } else {
@@ -679,8 +777,9 @@ mod tests {
             processes: &[],
             run_id: "ab12cd34",
             wrapper: 1,
-            base: Path::new("/no/such/base"),
-            alive: &|_, _| false,
+            kept: &[],
+            claimed: None,
+            busy: &|_| false,
         }
     }
 
@@ -698,6 +797,7 @@ mod tests {
             },
             uid: Some(0),
             marker,
+            keep: false,
         }
     }
 
@@ -772,6 +872,23 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_process_of_this_run_working_in_a_new_worktree_keeps_it() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let processes = [seen_in(&wt, EnvRead::Value("ab12cd34".into()))];
+        let kept = [processes[0].proc.pid];
+        let c = WorktreeContext {
+            processes: &processes,
+            kept: &kept,
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Left, "{item:?}");
+        assert_eq!(item.reason.as_deref(), Some(KEPT_INSIDE));
+        assert!(wt.exists());
+    }
+
+    #[test]
     fn a_new_worktree_is_left_while_another_run_is_in_progress() {
         use crate::procs::ProcessTable;
         let (_t, b, wt) = with_a_new_worktree();
@@ -788,8 +905,7 @@ mod tests {
         make(base.path(), "0123abcd", me, start).unwrap();
         let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
         let c = WorktreeContext {
-            base: base.path(),
-            alive: &alive,
+            busy: &|_| another_run_in_progress(base.path(), 1, &alive),
             ..context(&graveyard, true)
         };
         let item = only(new_worktrees(&b, &c));
@@ -802,9 +918,8 @@ mod tests {
         assert!(wt.exists());
         // The same directory owned by this run's own wrapper does not count.
         let c = WorktreeContext {
-            base: base.path(),
-            alive: &alive,
             wrapper: me,
+            busy: &|_| another_run_in_progress(base.path(), me, &alive),
             ..context(&graveyard, true)
         };
         assert_eq!(only(new_worktrees(&b, &c)).outcome, Outcome::Removed);
@@ -835,8 +950,7 @@ mod tests {
         let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
         use crate::procs::ProcessTable;
         let c = WorktreeContext {
-            base: base.path(),
-            alive: &alive,
+            busy: &|_| another_run_in_progress(base.path(), 1, &alive),
             run_id: "0123abcd/ab12cd34",
             ..context(&graveyard, true)
         };
@@ -849,6 +963,28 @@ mod tests {
         );
         assert!(wt.exists());
         assert!(graveyard.list().is_empty());
+    }
+
+    /// Review round 2, I2: for a watch, only a run in the same repository
+    /// counts. A run directory that records no project (an older version)
+    /// and a run outside any repository count everywhere.
+    #[test]
+    fn another_run_in_the_project_counts_only_runs_there() {
+        let base = tempfile::tempdir().unwrap();
+        let alive = |_: u32, _: u64| true;
+        let (p, q) = (Path::new("/p"), Path::new("/q"));
+        let here = make(base.path(), "0000000a", 7, 1).unwrap();
+        record_project(&here.root, Some(p)).unwrap();
+        assert!(another_run_in_project(base.path(), p, &alive));
+        assert!(!another_run_in_project(base.path(), q, &alive));
+        assert!(!another_run_in_project(base.path(), p, &|_, _| false));
+        let nowhere = make(base.path(), "0000000b", 8, 1).unwrap();
+        record_project(&nowhere.root, None).unwrap();
+        assert!(another_run_in_project(base.path(), q, &alive));
+        fs::remove_dir_all(&nowhere.root).unwrap();
+        assert!(!another_run_in_project(base.path(), q, &alive));
+        make(base.path(), "0000000c", 9, 1).unwrap();
+        assert!(another_run_in_project(base.path(), q, &alive));
     }
 
     /// An `owner` that is far too long, or a directory, is no readable
@@ -875,8 +1011,7 @@ mod tests {
             fs::create_dir(&other).unwrap();
             shape(&other);
             let c = WorktreeContext {
-                base: base.path(),
-                alive: &alive,
+                busy: &|_| another_run_in_progress(base.path(), 1, &alive),
                 ..context(&graveyard, true)
             };
             let item = only(new_worktrees(&b, &c));
@@ -931,6 +1066,35 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, Kind::Worktree);
         assert_eq!(items[0].outcome, Outcome::Removed, "{:?}", items[0].error);
+        assert!(!wt.exists());
+        assert_eq!(graveyard.list().len(), 1);
+    }
+
+    #[test]
+    fn unclaimed_new_worktree_is_reported_and_left() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let c = WorktreeContext {
+            claimed: Some(&|_| false),
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Left);
+        assert_eq!(item.reason.as_deref(), Some(UNCLAIMED));
+        assert!(wt.exists());
+        assert!(graveyard.list().is_empty());
+    }
+
+    #[test]
+    fn claimed_new_worktree_follows_the_rules() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let c = WorktreeContext {
+            claimed: Some(&|_| true),
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
         assert!(!wt.exists());
         assert_eq!(graveyard.list().len(), 1);
     }

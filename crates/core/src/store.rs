@@ -59,6 +59,9 @@ pub struct Settings {
     pub notice_seen: Option<DateTime<Utc>>,
     #[serde(default)]
     pub sched: crate::sched::SchedSettings,
+    /// `agent-gc hooks on`: SessionStart/SessionEnd hooks are installed.
+    #[serde(default)]
+    pub session_hooks: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

@@ -170,7 +170,7 @@ pub fn limits(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
             println!("{}", on_message(engine, n));
         }
         Some("off") => {
-            let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+            let exe = crate::status_line_owner::self_exe()?;
             let n = owner::release(engine, &exe, owner::LIMITS)?;
             println!("{}", off_message(engine, n));
         }

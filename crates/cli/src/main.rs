@@ -4,6 +4,7 @@
 mod args;
 mod heap;
 mod heap_all;
+mod hooks_cmd;
 mod limits;
 mod log;
 mod notice;
@@ -11,10 +12,12 @@ mod progress;
 mod run;
 mod sched;
 mod service;
+mod session_hook;
 mod status_line_owner;
 mod statusline;
 mod top;
 mod tui;
+mod watch_worker;
 
 use std::process::ExitCode;
 
@@ -81,6 +84,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             .and_then(|i| args.get(i + 1))
             .map_or("", String::as_str);
         sched::run_hook(kind);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("hook") {
+        session_hook::run(args.get(1).map_or("", String::as_str));
+        return Ok(());
+    }
+    // Hidden: started detached by the SessionStart hook.
+    if args.first().map(String::as_str) == Some("watch") && has("--run") {
+        watch_worker::run(&args);
         return Ok(());
     }
     // Before anything runs: `--help` only shows help, and an option a
@@ -180,6 +192,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Some("limits") => limits::limits(&engine, args.get(1).map(String::as_str)),
         Some("notify") => notice::notify(&engine, args.get(1).map(String::as_str)),
         Some("sched") => sched::command(&engine, &args),
+        Some("hooks") => hooks_cmd::command(&engine, &args),
         Some("daemon") => daemon(&engine),
         Some("log") => log::run(&engine, &args),
         Some("heap") => heap::run(&engine, &args),

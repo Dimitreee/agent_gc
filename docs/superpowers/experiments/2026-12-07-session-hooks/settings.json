@@ -1,0 +1,7 @@
+{
+  "permissions": { "allow": ["Bash", "Read"] },
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "/Users/barrylarge/Personal/agc-session/docs/superpowers/experiments/2026-12-07-session-hooks/log-hook.sh SessionStart" }] }],
+    "SessionEnd":   [{ "hooks": [{ "type": "command", "command": "/Users/barrylarge/Personal/agc-session/docs/superpowers/experiments/2026-12-07-session-hooks/log-hook.sh SessionEnd" }] }]
+  }
+}

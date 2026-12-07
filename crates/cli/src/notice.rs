@@ -9,7 +9,6 @@ use agent_gc_core::config_edit::edit_json;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::gc::graveyard::Entry;
 use agent_gc_core::model::{AgentKind, GarbageKind};
-use anyhow::Context as _;
 use serde_json::{json, Value};
 
 /// What to tell the user about context sources switched off after `since`.
@@ -188,14 +187,14 @@ pub fn set_notify(engine: &Engine, exe: &Path, on: bool) -> anyhow::Result<usize
 pub fn notify(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
     match cmd {
         Some("on") => {
-            let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+            let exe = crate::status_line_owner::self_exe()?;
             let n = set_notify(engine, &exe, true)?;
             println!(
                 "session notice is on in {n} Claude Code installation(s): you are told at the start of a session what Agent GC switched off"
             );
         }
         Some("off") => {
-            let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+            let exe = crate::status_line_owner::self_exe()?;
             let n = set_notify(engine, &exe, false)?;
             println!("session notice is off ({n} installation(s) changed)");
         }

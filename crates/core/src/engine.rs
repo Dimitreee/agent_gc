@@ -487,6 +487,9 @@ impl Engine {
         s.tmp_root = self.tmp_root();
         s.disk_low = self.disk_low();
         s.held = self.graveyard().held();
+        s.held.extend(crate::watch::state::held_processes(
+            &crate::watch::state::watches_dir(self.store.root()),
+        ));
         s.set_procs(table);
         s
     }
@@ -696,6 +699,15 @@ impl Engine {
             return None;
         }
         pacer::due(&self.store.read(PACER), Utc::now(), self.disk_low())
+    }
+
+    /// Finish the watches nobody finished: the backstop for a worker that
+    /// died. Errors are journaled, never fatal. Returns how many.
+    pub fn finish_stale_watches(&self) -> usize {
+        let alive = |pid: u32, start: u64| self.procs.alive(pid, start);
+        crate::watch::worker::with_host(&self.store, &self.home, &self.env, &alive, |h| {
+            crate::watch::worker::finish_stale(h)
+        })
     }
 
     pub fn graveyard(&self) -> Graveyard {
@@ -2040,5 +2052,102 @@ mod tests {
             wt.join("work.txt").exists(),
             "unsaved work in a worktree was deleted"
         );
+    }
+
+    #[test]
+    fn the_service_finishes_a_stale_watch() {
+        use crate::run::files::Before;
+        use crate::watch::state::{self, Watch};
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let mut e = engine(&home);
+        e.env.insert(
+            "AGENT_GC_RUN_DIR".into(),
+            d.path().join("runs").display().to_string(),
+        );
+        let dir = state::watches_dir(e.store.root());
+        state::open_or_create(
+            &dir,
+            Watch {
+                id: "4000000-1".into(),
+                claude_pid: 4_000_000,
+                claude_start: 1,
+                cwd: home.clone(),
+                before: Before {
+                    project: None,
+                    worktrees: None,
+                    caches: Default::default(),
+                },
+                caches_scanned: true,
+                sessions: vec![],
+                created: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        assert_eq!(e.finish_stale_watches(), 1);
+        assert!(state::get(&dir, "4000000-1").is_none());
+        assert_eq!(e.finish_stale_watches(), 0);
+    }
+
+    #[test]
+    fn orphan_heap_skips_watch_held_process() {
+        use crate::gc::heaps::OrphanHeap;
+        use crate::gc::testkit::garbage_of;
+        use crate::run::files::Before;
+        use crate::watch::state::{self, Recorded, Watch};
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("home");
+        let e = engine(&home);
+        let cmd = "npx -y @bitbonsai/mcpvault /vault";
+        let orphan = procs::Proc {
+            pid: 200,
+            ppid: 1,
+            name: "npx".into(),
+            cmdline: cmd.into(),
+            start_time: 9,
+            cwd: None,
+            rss: 1000,
+            stopped: false,
+        };
+        let with = |s: &mut crate::gc::snapshot::Snapshot| {
+            s.set_procs(vec![orphan.clone()]);
+            s.mcp_commands = vec![cmd.to_string()];
+        };
+        let mut s = e.snapshot();
+        with(&mut s);
+        assert_eq!(garbage_of(OrphanHeap, s).len(), 1, "control: an orphan");
+        let dir = state::watches_dir(e.store.root());
+        state::open_or_create(
+            &dir,
+            Watch {
+                id: "1-1".into(),
+                claude_pid: 1,
+                claude_start: 1,
+                cwd: home.clone(),
+                before: Before {
+                    project: None,
+                    worktrees: None,
+                    caches: Default::default(),
+                },
+                caches_scanned: true,
+                sessions: vec![],
+                created: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+        state::record(
+            &dir,
+            "1-1",
+            &[Recorded {
+                pid: 200,
+                start: 9,
+                cwd: None,
+            }],
+        )
+        .unwrap();
+        let mut s = e.snapshot();
+        assert!(s.held.contains("200:9"));
+        with(&mut s);
+        assert!(garbage_of(OrphanHeap, s).is_empty());
     }
 }

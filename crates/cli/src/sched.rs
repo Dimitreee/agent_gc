@@ -150,7 +150,6 @@ use agent_gc_core::config_edit::edit_json;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::model::AgentKind;
 use agent_gc_core::sched::Status;
-use anyhow::Context as _;
 
 /// (event, matcher, hook args)
 const HOOKS: [(&str, Option<&str>, &str); 4] = [
@@ -161,7 +160,7 @@ const HOOKS: [(&str, Option<&str>, &str); 4] = [
     ("UserPromptSubmit", None, "sched --hook prompt"),
 ];
 
-fn claude_installs(engine: &Engine) -> Vec<PathBuf> {
+pub(crate) fn claude_installs(engine: &Engine) -> Vec<PathBuf> {
     engine
         .installs()
         .into_iter()
@@ -170,14 +169,14 @@ fn claude_installs(engine: &Engine) -> Vec<PathBuf> {
         .collect()
 }
 
-fn hooks_installed(path: &Path) -> bool {
+pub(crate) fn hooks_installed(path: &Path, hooks: &[(&str, Option<&str>, &str)]) -> bool {
     let Ok(v) = std::fs::read(path)
         .map_err(anyhow::Error::from)
         .and_then(|b| Ok(serde_json::from_slice::<Value>(&b)?))
     else {
         return false;
     };
-    HOOKS.iter().all(|(event, _, args)| {
+    hooks.iter().all(|(event, _, args)| {
         v["hooks"][event].as_array().is_some_and(|groups| {
             groups.iter().any(|g| {
                 g["hooks"].as_array().is_some_and(|hs| {
@@ -192,18 +191,22 @@ fn hooks_installed(path: &Path) -> bool {
     })
 }
 
-fn confirm(dirs: &[PathBuf], yes: bool) -> anyhow::Result<()> {
+/// Asks before changing Claude Code settings; `cmd` names the command in the
+/// refusal and `line` makes the per-file line shown from the settings path.
+pub(crate) fn confirm(
+    dirs: &[PathBuf],
+    yes: bool,
+    cmd: &str,
+    line: &dyn Fn(&Path) -> String,
+) -> anyhow::Result<()> {
     if yes {
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {
-        anyhow::bail!("sched on changes Claude Code settings; re-run with --yes to confirm");
+        anyhow::bail!("{cmd} on changes Claude Code settings; re-run with --yes to confirm");
     }
     for d in dirs {
-        println!(
-            "adds PreToolUse, PostToolUse, PostToolUseFailure, UserPromptSubmit hooks and Agent GC's status line (shared with limits; your own line is kept and still shown) in {}",
-            d.join("settings.json").display()
-        );
+        println!("{}", line(&d.join("settings.json")));
     }
     print!("Continue? [y/N] ");
     std::io::stdout().flush()?;
@@ -220,7 +223,12 @@ fn confirm(dirs: &[PathBuf], yes: bool) -> anyhow::Result<()> {
 /// the hooks.
 pub fn sched_on(engine: &Engine, exe: &Path, yes: bool) -> anyhow::Result<usize> {
     let dirs = claude_installs(engine);
-    confirm(&dirs, yes)?;
+    confirm(&dirs, yes, "sched", &|p| {
+        format!(
+                "adds PreToolUse, PostToolUse, PostToolUseFailure, UserPromptSubmit hooks and Agent GC's status line (shared with limits; your own line is kept and still shown) in {}",
+                p.display()
+            )
+    })?;
     owner::acquire(engine, exe, owner::SCHED)?;
     for dir in &dirs {
         let path = dir.join("settings.json");
@@ -310,7 +318,7 @@ pub fn status_text(engine: &Engine) -> String {
         }
     );
     for d in claude_installs(engine) {
-        let state = if hooks_installed(&d.join("settings.json")) {
+        let state = if hooks_installed(&d.join("settings.json"), &HOOKS) {
             "installed"
         } else {
             "not installed"
@@ -377,7 +385,7 @@ pub fn command(engine: &Engine, args: &[String]) -> anyhow::Result<()> {
             );
         }
         Some("off") => {
-            let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+            let exe = crate::status_line_owner::self_exe()?;
             let n = sched_off(engine, &exe)?;
             println!("sched is off ({n} installation(s) checked); running sessions need a restart to drop it");
         }

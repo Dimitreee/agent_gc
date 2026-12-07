@@ -276,9 +276,27 @@ pub fn value_is_ours(v: &Value) -> bool {
         .is_some_and(|c| is_ours(c) || is_legacy_sched(c))
 }
 
+/// This binary's path as other programs should call it. Run through the
+/// `agc` link (macOS reports the link's own path), it is the `agent-gc`
+/// beside the link, so settings and services never point at the short name.
+pub fn self_exe() -> anyhow::Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+    Ok(long_name(exe))
+}
+
+fn long_name(exe: PathBuf) -> PathBuf {
+    if exe.file_name().is_some_and(|n| n == "agc") {
+        let beside = exe.with_file_name("agent-gc");
+        if beside.is_file() {
+            return beside;
+        }
+    }
+    exe
+}
+
 /// The status line binary: refuses a temporary npx copy.
 pub fn installable_exe() -> anyhow::Result<PathBuf> {
-    let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+    let exe = self_exe()?;
     if exe.components().any(|c| c.as_os_str() == "_npx") {
         anyhow::bail!(
             "agent-gc is running through npx, which would leave Claude Code settings pointing at a temporary copy; install it first (for example with cargo install or a release binary) and run this command from there"
@@ -498,6 +516,20 @@ fn set_one(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_agc_link_is_named_by_the_agent_gc_beside_it() {
+        let d = tempfile::tempdir().unwrap();
+        let long = d.path().join("agent-gc");
+        std::fs::write(&long, "").unwrap();
+        assert_eq!(super::long_name(d.path().join("agc")), long);
+        assert_eq!(super::long_name(long.clone()), long);
+        let alone = tempfile::tempdir().unwrap();
+        assert_eq!(
+            super::long_name(alone.path().join("agc")),
+            alone.path().join("agc")
+        );
+    }
     use crate::limits::set_limits;
     use crate::sched::{sched_off, sched_on};
     use agent_gc_core::engine::Engine;

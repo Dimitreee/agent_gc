@@ -41,6 +41,9 @@ pub(crate) fn marker_rule(marker: &str) -> Rule<'_> {
         uid: unsafe { libc::getuid() },
         places: &[],
         prior_children: false,
+        recorded: None,
+        claude: None,
+        typed: &[],
     }
 }
 

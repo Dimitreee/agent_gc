@@ -39,6 +39,7 @@ Background:
   limits on|off|status          record plan limits through the status line
   sched on [--yes]|off|status   warn and stop runaway agents
   sched release <id>            let a stopped agent continue
+  hooks on [--yes]|off|status   clean before and after every Claude Code session
 
 Options:
   -h, --help                    show help
@@ -213,6 +214,21 @@ Usage: agent-gc limits on|off|status
   status   per installation: installed, who uses it, age of the numbers",
     ),
     (
+        "hooks",
+        "\
+Usage: agent-gc hooks on [--yes]|off|status
+
+  on       add SessionStart and SessionEnd hooks to Claude Code (asks first):
+           each session is recorded and, when Claude Code exits, the processes
+           it left are ended, its temp files deleted and new empty worktrees
+           it worked in quarantined
+  off      remove the hooks; sessions already watched still finish
+  status   hooks per installation, live watches, the last session results
+
+Options:
+  --yes    with on: do not ask",
+    ),
+    (
         "sched",
         "\
 Usage: agent-gc sched on [--yes]|off|status
@@ -263,7 +279,7 @@ fn options(cmd: &str) -> &'static [&'static str] {
             "--verbose",
             "--daemon",
         ],
-        "sched" => &["--yes"],
+        "sched" | "hooks" => &["--yes"],
         "heap" => &[
             "--raw", "--show", "--grep", "--jumps", "--config", "--all", "--json",
         ],
@@ -383,6 +399,7 @@ mod tests {
             &["clean", "--yes"],
             &["top", "--json"],
             &["sched", "on", "--yes"],
+            &["hooks", "on", "--yes"],
             &["toggle", "claude:~/.claude", "mcp:global:x", "off"],
             &["budget", "repo", "/tmp/x"],
             &["restore", "18ed2e9b0b0c8390-a2aa-5"],
