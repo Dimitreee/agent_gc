@@ -11,6 +11,7 @@ mod progress;
 mod run;
 mod sched;
 mod service;
+mod session_hook;
 mod status_line_owner;
 mod statusline;
 mod top;
@@ -81,6 +82,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             .and_then(|i| args.get(i + 1))
             .map_or("", String::as_str);
         sched::run_hook(kind);
+        return Ok(());
+    }
+    if args.first().map(String::as_str) == Some("hook") {
+        session_hook::run(args.get(1).map_or("", String::as_str));
         return Ok(());
     }
     // Before anything runs: `--help` only shows help, and an option a
