@@ -1,6 +1,6 @@
 # Cleaning before and after every Claude Code session, by itself
 
-Date: 2026-12-07. Status: awaiting approval. Questions 1–2 below answered by the owner on 2026-12-07.
+Date: 2026-12-07. Status: approved by the owner on 2026-12-07.
 
 ## Intent
 
