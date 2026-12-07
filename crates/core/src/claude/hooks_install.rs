@@ -52,6 +52,9 @@ pub fn set_hook(
         remove_ours(root, event, is_ours);
         return Ok(());
     }
+    // A copy from a binary that has since moved is replaced, not doubled;
+    // also when our exact command is there already.
+    remove_ours(root, event, &|c| c != command && is_ours(c));
     let already = root
         .get("hooks")
         .and_then(|h| h.get(event))
@@ -66,8 +69,6 @@ pub fn set_hook(
     if already {
         return Ok(());
     }
-    // A copy from a binary that has since moved is replaced, not doubled.
-    remove_ours(root, event, is_ours);
     let hooks = root.entry("hooks").or_insert_with(|| json!({}));
     let hooks = hooks
         .as_object_mut()
@@ -126,6 +127,29 @@ mod tests {
         ));
     }
     use super::*;
+
+    /// Review round 2, M4: with our exact command present, an older copy
+    /// of ours in the same event still goes.
+    #[test]
+    fn an_older_copy_goes_even_when_the_exact_command_is_present() {
+        let args = "hook session-start";
+        let old = command_for(Path::new("/old/agent-gc"), args);
+        let new = command_for(Path::new("/new/agent-gc"), args);
+        let mut v = json!({"hooks": {"SessionStart": [
+            {"hooks": [{"type": "command", "command": old}]},
+            {"hooks": [{"type": "command", "command": new}]},
+            {"hooks": [{"type": "command", "command": "other"}]},
+        ]}});
+        let ours = |c: &str| is_agent_gc_command(c, args);
+        set_hook(&mut v, "SessionStart", None, &new, true, &ours).unwrap();
+        let commands: Vec<&str> = v["hooks"]["SessionStart"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["hooks"][0]["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(commands, vec![new.as_str(), "other"]);
+    }
 
     #[test]
     fn command_for_quotes_shell_characters_and_is_recognised() {
