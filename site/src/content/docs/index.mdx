@@ -74,7 +74,7 @@ Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent
 
 ## What it won't do without asking
 
-- **Nothing is removed or switched off** until you confirm once. `agent-gc run` is the one command that removes without that confirmation, and only what the run you started with it left behind.
+- **Nothing is removed or switched off** until you confirm once. `agent-gc run` removes without that confirmation, and only what the run you started with it left behind; so do [session hooks](/agent_gc/features/session-hooks/) once you switch them on, and only what that session left.
 - **Everything it removes or switches off can be brought back for a while** — a switched-off source can be switched back on at any time.
 - **It never ends an agent session**, never touches agent memory and never deletes a config.
 - **Nothing leaves your machine** — no telemetry, no network calls.
@@ -84,6 +84,9 @@ Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent
 <CardGrid>
 	<Card title="agent-gc run" icon="approve-check">
 		Run an agent's command, remove what the run left, and get a report and an exit status for CI. [agent-gc run](/agent_gc/features/run/)
+	</Card>
+	<Card title="Session hooks" icon="random">
+		The same cleanup before and after every Claude Code session, however it was started, with nothing asked of the agent. What you started yourself is kept. [Session hooks](/agent_gc/features/session-hooks/)
 	</Card>
 	<Card title="Measure" icon="magnifier">
 		What a session start really costs, from your agent's own transcripts. [Start cost](/agent_gc/features/start-cost/)

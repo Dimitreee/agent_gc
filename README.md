@@ -66,7 +66,7 @@ Every green build of `main` is published as a release; checksums are in `SHA256S
 
 ## What it won't do without asking
 
-- **Nothing is removed or switched off** until you confirm automatic mode once (**Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`). `agent-gc run` is the one command that removes without that confirmation, and only what the run you started with it left behind.
+- **Nothing is removed or switched off** until you confirm automatic mode once (**Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`). `agent-gc run` removes without that confirmation, and only what the run you started with it left behind; so do session hooks once you switch them on with `agent-gc hooks on`, and only what that session left.
 - **Everything is reversible**: removed items stay restorable for a while (temp files and build caches a day, the rest a week), and a switched-off source can be switched back on at any time.
 - **It never ends an agent session**, never touches agent memory and never deletes a config.
 
@@ -83,6 +83,7 @@ The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee
 - [Start cost & context sources](https://dimitreee.github.io/agent_gc/features/start-cost/) — what the notes mean, switching off and back on, per-installation budget
 - [Repository budget](https://dimitreee.github.io/agent_gc/features/repo-budget/) — `.agent-gc.toml`: how many tokens a session in this repo should cost
 - [agent-gc top](https://dimitreee.github.io/agent_gc/features/top/) — live view of running Claude Code sessions and subagents, what each holds on disk in build caches, plan limits per session, why a stalled session is stuck
+- [Session hooks](https://dimitreee.github.io/agent_gc/features/session-hooks/) — the same cleanup before and after every Claude Code session; what you started yourself is kept
 - [agent-gc sched](https://dimitreee.github.io/agent_gc/features/sched/) — warn and stop stuck or runaway agents
 - [CLI reference](https://dimitreee.github.io/agent_gc/cli/) — every command and flag
 - [How it works](https://dimitreee.github.io/agent_gc/how-it-works/) — the collector's design, safety argument and evaluation

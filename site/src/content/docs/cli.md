@@ -36,6 +36,16 @@ Run an agent and leave the place clean after it.
 
 Runs the command, removes what it left behind according to the mode and reports on standard error; nothing is printed on standard output. Exit status: the agent's own when it is not zero (128 + the signal's number when it was ended by a signal); otherwise 0, or 90 / 91 when the place is not clean by the mode's rule (never in `report` mode); 124 when `--timeout` was reached; 126 / 127 when the command cannot be started; 125 for the wrapper's own errors (a bad option, no command, a bad `[run]` table, a report file that cannot be written, this last one only when the status would otherwise be 0), and 125 when the exit status of the command was lost. Options are read only before `--`. See [agent-gc run](/agent_gc/features/run/).
 
+## agent-gc hooks
+
+```sh
+agent-gc hooks on        # opt in: clean before and after every Claude Code session (asks first; --yes to skip)
+agent-gc hooks status    # hooks per installation, live watches, the last session results
+agent-gc hooks off       # remove the hooks; sessions already watched still finish
+```
+
+`on` adds a SessionStart and a SessionEnd hook to Claude Code's settings (backed up first); running sessions need a restart. When Claude Code exits, the processes the session left are ended, its temp files deleted and the new empty worktrees it worked in quarantined; what you started yourself (`!` commands, tmux or screen, GUI apps, `AGENT_GC_KEEP=1`) is kept and reported. Results: `agent-gc log --action sessions`. See [Session hooks](/agent_gc/features/session-hooks/).
+
 ## agent-gc clean
 
 ```sh
