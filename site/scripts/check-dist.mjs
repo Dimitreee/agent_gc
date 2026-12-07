@@ -46,7 +46,7 @@ const rules = [
 		name: 'landing-numbers',
 		test(files) {
 			const html = files.get('index.html') ?? '';
-			for (const needle of ['68k', '31k', '−55%', 'agent-gc scan']) {
+			for (const needle of ['68k', '31k', '−55%', 'agc scan']) {
 				if (!html.includes(needle)) return `index.html: missing "${needle}"`;
 			}
 			return null;
@@ -57,15 +57,15 @@ const rules = [
 		test(files) {
 			const home = files.get('index.html') ?? '';
 			const qs = files.get('quick-start/index.html') ?? '';
-			// npx leaves no `agent-gc` on PATH: offer a permanent npm install instead.
+			// npx leaves no `agc` on PATH: offer a permanent npm install instead.
 			if (!home.includes('npm i -g agent-gc-cli')) return 'index.html: npm tab must be "npm i -g agent-gc-cli"';
 			for (const [path, html] of [['index.html', home], ['quick-start/index.html', qs]]) {
-				if (/npx agent-gc-cli(?! scan)/.test(html)) return `${path}: bare "npx agent-gc-cli" is followed by agent-gc commands that npx does not provide`;
+				if (/npx agent-gc-cli(?! scan)/.test(html)) return `${path}: bare "npx agent-gc-cli" is followed by agc commands that npx does not provide`;
 			}
 			// A source switched off by hand comes back with toggle, not restore.
 			const back = qs.indexOf('Let it run on its own');
-			if (back < 0 || qs.indexOf('agent-gc restore') < back) return 'quick-start: agent-gc restore must only appear under automatic mode';
-			if (!/agent-gc toggle \S+ \S+ on/.test(qs.replace(/<[^>]+>/g, ''))) return 'quick-start: missing how to switch a source back on (agent-gc toggle … on)';
+			if (back < 0 || qs.indexOf('agc restore') < back) return 'quick-start: agc restore must only appear under automatic mode';
+			if (!/agc toggle \S+ \S+ on/.test(qs.replace(/<[^>]+>/g, ''))) return 'quick-start: missing how to switch a source back on (agc toggle … on)';
 			// Removed items expire (README: a day / a week).
 			if (!home.includes('can be brought back for a while')) return 'index.html: restore promise must say "for a while"';
 			return null;
@@ -104,7 +104,7 @@ const rules = [
 			const html = files.get('cli/index.html') ?? '';
 			const commands = ['scan', 'clean', 'top', 'restore', 'auto on', 'auto switch-off on', 'toggle', 'budget', 'budget repo', 'notify', 'sched on', 'sched release'];
 			for (const c of commands) {
-				if (!html.includes(`agent-gc ${c}`)) return `cli/index.html: missing "agent-gc ${c}"`;
+				if (!html.includes(`agc ${c}`)) return `cli/index.html: missing "agc ${c}"`;
 			}
 			return null;
 		},
