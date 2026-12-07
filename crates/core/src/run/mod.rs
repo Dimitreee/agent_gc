@@ -7,6 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use after::After;
+
+pub mod after;
 pub mod boundary;
 pub mod config;
 pub mod exec;
@@ -310,49 +313,30 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         places: &places,
         prior_children,
     };
-    let (mut items, unattributed, last) =
-        exec::end_processes(host.table, &processes, &rule, act, reap);
-    // After the processes, so that nothing writes into it any more; kept,
-    // even empty, while a process of the run is still there: it is that
-    // process's `TMPDIR`.
-    let process_left = items.iter().any(|i| i.outcome == Outcome::Left);
-    let temp = files::temp_item(&dir, act, process_left);
-    let kept_run_dir = match &temp {
-        Some(item) => (item.outcome == Outcome::Left).then(|| dir.root.clone()),
-        None => process_left.then(|| dir.root.clone()),
-    };
-    items.extend(temp);
     let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
-    items.extend(files::new_worktrees(
-        &before,
-        &files::WorktreeContext {
-            graveyard: host.graveyard,
-            ttl: crate::gc::graveyard::TTL_FILES,
-            act,
-            processes: &last,
-            run_id: &marker,
-            wrapper,
-            base: host.base,
-            alive: &alive,
-        },
-    ));
-    items.extend(files::new_caches(&before, host.home));
-
-    // New processes that could not be attributed are counted, not a reason
-    // for unknown: on macOS strangers start during nearly every run.
-    let mut unknown = vec![];
-    let (mut checked, mut not_checked) = files::checked(&before);
-    // Unreadable before the command or after it: either way the new
-    // worktrees cannot be told from the old ones.
-    if before
-        .project
-        .as_deref()
-        .is_some_and(|project| before.worktrees.is_none() || !files::worktrees_readable(project))
-    {
-        unknown.push("the worktree list of the project could not be read".to_string());
-        checked.retain(|c| c != "worktrees");
-        not_checked.insert(0, "worktrees".to_string());
-    }
+    let busy = |_project: &Path| files::another_run_in_progress(host.base, wrapper, &alive);
+    let After {
+        items,
+        unattributed,
+        unknown,
+        checked,
+        not_checked,
+        kept_run_dir,
+    } = after::after(&after::Leftovers {
+        table: host.table,
+        graveyard: host.graveyard,
+        home: host.home,
+        base: host.base,
+        before: &before,
+        processes_before: &processes,
+        rule: &rule,
+        act,
+        reap,
+        temps: std::slice::from_ref(&dir),
+        wrapper,
+        claimed: None,
+        busy: &busy,
+    });
     let verdict = verdict(&items, &unknown);
     let status = exit_status(
         &ended,

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 
 use super::boundary::{owns, EnvRead, Seen};
 use super::{Item, Kind, Outcome};
@@ -184,6 +185,7 @@ pub fn sweep_stale(base: &Path, alive: &dyn Fn(u32, u64) -> bool, now: SystemTim
 }
 
 /// What existed before the run.
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Before {
     pub project: Option<PathBuf>,
     /// The project's worktrees, main included, each both as git printed it
@@ -285,24 +287,30 @@ pub struct WorktreeContext<'a> {
     /// The marker of this run.
     pub run_id: &'a str,
     pub wrapper: u32,
-    /// Where run directories are made.
-    pub base: &'a Path,
-    /// Whether a process with this pid and start time is alive.
-    pub alive: &'a dyn Fn(u32, u64) -> bool,
+    /// Which new worktrees are this caller's to consider; `None`: every
+    /// one. An unclaimed one gives no item and is not touched.
+    pub claimed: Option<&'a dyn Fn(&Path) -> bool>,
+    /// Whether another run or a live watch may own a new worktree of this
+    /// project (the argument).
+    pub busy: &'a dyn Fn(&Path) -> bool,
 }
 
-/// Whether another run is in progress in the same base: a run directory
-/// whose owner is a live process other than this wrapper. The run this one
-/// runs inside counts too: it may make a worktree itself meanwhile.
-fn another_run_in_progress(c: &WorktreeContext) -> bool {
-    let Ok(entries) = fs::read_dir(c.base) else {
+/// Whether another run is in progress in `base`: a run directory whose
+/// owner is a live process other than `wrapper`. The run this one runs
+/// inside counts too: it may make a worktree itself meanwhile.
+pub fn another_run_in_progress(
+    base: &Path,
+    wrapper: u32,
+    alive: &dyn Fn(u32, u64) -> bool,
+) -> bool {
+    let Ok(entries) = fs::read_dir(base) else {
         return false;
     };
     entries.flatten().any(|entry| {
         let name = entry.file_name().to_string_lossy().to_string();
         is_run_id(&name)
             && read_owner(&entry.path())
-                .is_some_and(|(pid, start)| pid != c.wrapper && (c.alive)(pid, start))
+                .is_some_and(|(pid, start)| pid != wrapper && alive(pid, start))
     })
 }
 
@@ -344,7 +352,7 @@ pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
             continue;
         }
         let path = canonical(&w.path);
-        if !path.exists() {
+        if !path.exists() || c.claimed.is_some_and(|claimed| !claimed(&path)) {
             continue;
         }
         let bytes = disk_usage(&path);
@@ -356,7 +364,7 @@ pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
             left("has work that exists nowhere else")
         } else if a_stranger_works_in(c, &path) {
             left("a process is working in it")
-        } else if *other_run.get_or_insert_with(|| another_run_in_progress(c)) {
+        } else if *other_run.get_or_insert_with(|| (c.busy)(project)) {
             left("another run is in progress; it may be that run's")
         } else if !c.act {
             left("report mode")
@@ -679,8 +687,8 @@ mod tests {
             processes: &[],
             run_id: "ab12cd34",
             wrapper: 1,
-            base: Path::new("/no/such/base"),
-            alive: &|_, _| false,
+            claimed: None,
+            busy: &|_| false,
         }
     }
 
@@ -788,8 +796,7 @@ mod tests {
         make(base.path(), "0123abcd", me, start).unwrap();
         let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
         let c = WorktreeContext {
-            base: base.path(),
-            alive: &alive,
+            busy: &|_| another_run_in_progress(base.path(), 1, &alive),
             ..context(&graveyard, true)
         };
         let item = only(new_worktrees(&b, &c));
@@ -802,9 +809,8 @@ mod tests {
         assert!(wt.exists());
         // The same directory owned by this run's own wrapper does not count.
         let c = WorktreeContext {
-            base: base.path(),
-            alive: &alive,
             wrapper: me,
+            busy: &|_| another_run_in_progress(base.path(), me, &alive),
             ..context(&graveyard, true)
         };
         assert_eq!(only(new_worktrees(&b, &c)).outcome, Outcome::Removed);
@@ -835,8 +841,7 @@ mod tests {
         let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
         use crate::procs::ProcessTable;
         let c = WorktreeContext {
-            base: base.path(),
-            alive: &alive,
+            busy: &|_| another_run_in_progress(base.path(), 1, &alive),
             run_id: "0123abcd/ab12cd34",
             ..context(&graveyard, true)
         };
@@ -875,8 +880,7 @@ mod tests {
             fs::create_dir(&other).unwrap();
             shape(&other);
             let c = WorktreeContext {
-                base: base.path(),
-                alive: &alive,
+                busy: &|_| another_run_in_progress(base.path(), 1, &alive),
                 ..context(&graveyard, true)
             };
             let item = only(new_worktrees(&b, &c));
@@ -931,6 +935,33 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, Kind::Worktree);
         assert_eq!(items[0].outcome, Outcome::Removed, "{:?}", items[0].error);
+        assert!(!wt.exists());
+        assert_eq!(graveyard.list().len(), 1);
+    }
+
+    #[test]
+    fn unclaimed_new_worktree_is_not_considered() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let c = WorktreeContext {
+            claimed: Some(&|_| false),
+            ..context(&graveyard, true)
+        };
+        assert!(new_worktrees(&b, &c).is_empty());
+        assert!(wt.exists());
+        assert!(graveyard.list().is_empty());
+    }
+
+    #[test]
+    fn claimed_new_worktree_follows_the_rules() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let c = WorktreeContext {
+            claimed: Some(&|_| true),
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
         assert!(!wt.exists());
         assert_eq!(graveyard.list().len(), 1);
     }
