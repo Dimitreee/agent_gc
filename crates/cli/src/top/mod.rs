@@ -456,7 +456,7 @@ pub fn run(engine: &Engine) -> anyhow::Result<()> {
     use ratatui::crossterm::execute;
     anyhow::ensure!(
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
-        "agent-gc top needs a terminal; use agent-gc top --json"
+        "agc top needs a terminal; use agc top --json"
     );
     let mut src = sources(engine);
     src.installs

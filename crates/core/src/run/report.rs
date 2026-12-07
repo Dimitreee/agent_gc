@@ -124,10 +124,10 @@ fn item_line(i: &Item) -> String {
 fn head(r: &Report, counted: &[&Item]) -> String {
     let id = &r.run;
     if r.verdict == Verdict::Clean {
-        return format!("agent-gc run {id}: clean");
+        return format!("agc run {id}: clean");
     }
     if counted.is_empty() {
-        return format!("agent-gc run {id}: nothing found, but not everything could be checked");
+        return format!("agc run {id}: nothing found, but not everything could be checked");
     }
     let left = counted.iter().any(|i| i.outcome == Outcome::Left);
     let what = if counted.iter().any(|i| i.error.is_some()) {
@@ -141,7 +141,7 @@ fn head(r: &Report, counted: &[&Item]) -> String {
     } else {
         "removed".to_string()
     };
-    format!("agent-gc run {id}: left {} — {what}", summary(counted))
+    format!("agc run {id}: left {} — {what}", summary(counted))
 }
 
 /// The report as lines of text. `run_dir_kept` is the run directory when it
@@ -265,7 +265,7 @@ mod tests {
     fn clean_text_is_one_line_plus_checked() {
         let text = render(&report(vec![], Boundary::Descendants), None);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "agent-gc run 7f3a01bc: clean");
+        assert_eq!(lines[0], "agc run 7f3a01bc: clean");
         assert!(lines.iter().any(|l| l.starts_with("checked: ")), "{text}");
         assert!(
             lines.iter().any(|l| l.starts_with("not checked: ")),
@@ -281,7 +281,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "agent-gc run 7f3a01bc: left 1 process, 1 directory — removed"
+            "agc run 7f3a01bc: left 1 process, 1 directory — removed"
         );
         assert!(lines[1].contains("listening on :8000"), "{text}");
         assert!(lines[1].contains("48211"), "{text}");
@@ -334,7 +334,7 @@ mod tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
-            "agent-gc run 7f3a01bc: left 1 process, 1 directory — left in place"
+            "agc run 7f3a01bc: left 1 process, 1 directory — left in place"
         );
         assert!(lines[1].trim_end().ends_with("left running"), "{text}");
         assert!(
@@ -390,11 +390,11 @@ mod tests {
             r.unknown = vec!["no access to /proc".into()];
             assert_eq!(
                 first_line(&r),
-                "agent-gc run 7f3a01bc: nothing found, but not everything could be checked"
+                "agc run 7f3a01bc: nothing found, but not everything could be checked"
             );
             let mut r = report(items, Boundary::Marker);
             r.unattributed_processes = 1;
-            assert_eq!(first_line(&r), "agent-gc run 7f3a01bc: clean");
+            assert_eq!(first_line(&r), "agc run 7f3a01bc: clean");
         }
     }
 
@@ -404,12 +404,12 @@ mod tests {
         r.unattributed_processes = 1;
         assert_eq!(
             first_line(&r),
-            "agent-gc run 7f3a01bc: left 1 process, 1 directory — removed"
+            "agc run 7f3a01bc: left 1 process, 1 directory — removed"
         );
         r.unknown = vec!["the worktree list of the project could not be read".into()];
         assert_eq!(
             first_line(&r),
-            "agent-gc run 7f3a01bc: left 1 process, 1 directory — removed; \
+            "agc run 7f3a01bc: left 1 process, 1 directory — removed; \
              not everything could be checked"
         );
     }
@@ -421,7 +421,7 @@ mod tests {
         let r = report(items, Boundary::Marker);
         assert_eq!(
             first_line(&r),
-            "agent-gc run 7f3a01bc: left 1 process, 1 directory — some left in place"
+            "agc run 7f3a01bc: left 1 process, 1 directory — some left in place"
         );
     }
 
@@ -434,7 +434,7 @@ mod tests {
         let r = report(items, Boundary::Marker);
         assert_eq!(
             first_line(&r),
-            "agent-gc run 7f3a01bc: left 1 process, 1 directory — left in place"
+            "agc run 7f3a01bc: left 1 process, 1 directory — left in place"
         );
     }
 

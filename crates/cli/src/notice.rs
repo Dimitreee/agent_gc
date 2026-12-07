@@ -31,7 +31,7 @@ pub fn notice_text(entries: &[Entry], since: DateTime<Utc>) -> Option<String> {
         .map(|s| s.tokens)
         .sum();
     Some(format!(
-        "Agent GC switched off {} (unused 30 days, \u{2248}{}k tokens). Run `agent-gc restore` to bring it back.",
+        "Agent GC switched off {} (unused 30 days, \u{2248}{}k tokens). Run `agc restore` to bring it back.",
         names.join(", "),
         (tokens + 500) / 1000
     ))
@@ -90,7 +90,7 @@ fn budget_text(engine: &Engine, input: &HookInput) -> Option<String> {
             .collect();
         s.push_str(&format!(" \u{2014} {}", list.join(", ")));
     }
-    s.push_str(". Run `agent-gc budget repo` for the breakdown.");
+    s.push_str(". Run `agc budget repo` for the breakdown.");
     Some(s)
 }
 
@@ -198,7 +198,7 @@ pub fn notify(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
             let n = set_notify(engine, &exe, false)?;
             println!("session notice is off ({n} installation(s) changed)");
         }
-        _ => anyhow::bail!("usage: agent-gc notify on|off"),
+        _ => anyhow::bail!("usage: agc notify on|off"),
     }
     Ok(())
 }
@@ -248,7 +248,7 @@ mod tests {
         let one = put(&e, "big", 19_000);
         assert_eq!(
             notice_text(&[one], Utc::now() - Duration::days(1)).unwrap(),
-            "Agent GC switched off big (unused 30 days, ≈19k tokens). Run `agent-gc restore` to bring it back."
+            "Agent GC switched off big (unused 30 days, ≈19k tokens). Run `agc restore` to bring it back."
         );
     }
 
@@ -261,7 +261,7 @@ mod tests {
         let since = Utc::now() - Duration::days(1);
         assert_eq!(
             notice_text(&[a.clone(), b.clone()], since).unwrap(),
-            "Agent GC switched off big, small (unused 30 days, ≈23k tokens). Run `agent-gc restore` to bring it back."
+            "Agent GC switched off big, small (unused 30 days, ≈23k tokens). Run `agc restore` to bring it back."
         );
         assert_eq!(notice_text(&[a, b], Utc::now() + Duration::days(1)), None);
     }
@@ -364,7 +364,7 @@ mod tests {
             );
             assert!(m.contains("~/.claude/CLAUDE.md 3k"), "{m}");
             assert!(
-                m.ends_with(". Run `agent-gc budget repo` for the breakdown."),
+                m.ends_with(". Run `agc budget repo` for the breakdown."),
                 "{m}"
             );
         }

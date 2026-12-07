@@ -353,7 +353,7 @@ pub fn status_text(engine: &Engine) -> String {
 pub fn release(engine: &Engine, id: &str) -> anyhow::Result<usize> {
     anyhow::ensure!(
         !id.is_empty(),
-        "usage: agent-gc sched release <session-or-agent id>"
+        "usage: agc sched release <session-or-agent id>"
     );
     let dir = sched_dir(engine.store.root());
     let hits: Vec<_> = all_states(&dir)
@@ -395,7 +395,7 @@ pub fn command(engine: &Engine, args: &[String]) -> anyhow::Result<()> {
             let n = release(engine, id)?;
             println!("released {n} agent(s)");
         }
-        _ => anyhow::bail!("usage: agent-gc sched on [--yes] | off | status | release <id>"),
+        _ => anyhow::bail!("usage: agc sched on [--yes] | off | status | release <id>"),
     }
     Ok(())
 }

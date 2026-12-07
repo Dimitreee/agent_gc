@@ -80,7 +80,7 @@ pub fn status(engine: &Engine, now: DateTime<Utc>) -> Vec<String> {
         }
         if users.is_empty() {
             out.push(format!(
-                "{}: on, no feature uses it: run agent-gc limits off to remove it",
+                "{}: on, no feature uses it: run agc limits off to remove it",
                 inst.label
             ));
             continue;
@@ -179,7 +179,7 @@ pub fn limits(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
                 println!("{line}");
             }
         }
-        _ => anyhow::bail!("usage: agent-gc limits on|off|status"),
+        _ => anyhow::bail!("usage: agc limits on|off|status"),
     }
     Ok(())
 }
@@ -473,7 +473,7 @@ mod tests {
         ));
         assert_eq!(
             status(&e, Utc::now()),
-            vec!["~/.claude: on, no feature uses it: run agent-gc limits off to remove it"]
+            vec!["~/.claude: on, no feature uses it: run agc limits off to remove it"]
         );
     }
 
