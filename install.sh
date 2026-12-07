@@ -35,6 +35,13 @@ main() {
   mkdir -p "$dir"
   install -m 0755 "$tmp/agent-gc" "$dir/agent-gc"
   echo "Installed $("$dir/agent-gc" --version) to $dir/agent-gc"
+  # agc, the short name: a link to agent-gc, never over someone else's agc.
+  if [ ! -e "$dir/agc" ] || [ "$(readlink "$dir/agc" 2>/dev/null)" = agent-gc ]; then
+    ln -sf agent-gc "$dir/agc"
+    echo "agc is the short name: agc top, agc scan, ..."
+  else
+    echo "Left $dir/agc alone: it is not agent-gc's."
+  fi
   case ":$PATH:" in *":$dir:"*) ;; *) echo "Add $dir to your PATH to run agent-gc from anywhere." ;; esac
 }
 

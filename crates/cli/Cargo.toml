@@ -9,10 +9,15 @@ description = "See how many tokens your coding agent spends before you type, swi
 keywords = ["claude", "ai-agents", "mcp", "cleanup", "tokens"]
 categories = ["command-line-utilities", "development-tools"]
 readme = "../../README.md"
+default-run = "agent-gc"
 
 [[bin]]
 name = "agent-gc"
 path = "src/main.rs"
+
+[[bin]]
+name = "agc"
+path = "src/bin/agc.rs"
 
 [dependencies]
 agent-gc-core.workspace = true

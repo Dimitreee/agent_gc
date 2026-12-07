@@ -28,18 +28,21 @@ class AgentGc < Formula
 
   def install
     bin.install "agent-gc"
+    bin.install_symlink bin/"agent-gc" => "agc"
   end
 
   def caveats
     <<~EOS
       Clean in the background, live, at login too:
         agent-gc auto on
-      If you turn it on, run `agent-gc auto off` before uninstalling.
+      If you turn it on, run \`agent-gc auto off\` before uninstalling.
+      agc is the short name: agc top, agc scan, ...
     EOS
   end
 
   test do
     assert_match "agent-gc #{version}", shell_output("#{bin}/agent-gc --version")
+    assert_match "agent-gc #{version}", shell_output("#{bin}/agc --version")
   end
 end
 RUBY
