@@ -384,3 +384,28 @@ the outer Claude Code.
    running and starting sessions needs the GUI. No Claude Code extension in
    VS Code or Cursor. Whether one process serves one session or many
    stays open; Task 10 or a later check covers it. *Changes:* none now.
+
+## End to end on real Claude Code (2026-12-07, 2.1.332, macOS)
+
+Hooks in the test project's `.claude/settings.json`, agent-gc data in a temporary
+folder, Haiku, an interactive session driven through a pty.
+
+| What the session did | After exit (≤ 3 s) |
+|---|---|
+| agent: `python3 -m http.server 8765 &` | ended |
+| agent: `git worktree add ../wt`, then a server started inside it | server ended, worktree in quarantine |
+| user: `!python3 -m http.server 8766 &` | kept, "a command you typed" |
+| agent: write to `$TMPDIR` | session temp dir removed; left while a kept process lives in it |
+| `/clear` mid-way | the next session gets `AGENT_GC_RUN=…/2` and its own `TMPDIR` |
+
+Found and fixed during the run:
+- A server started with `&` leaves Claude Code's tree before the 5 s sample, so it
+  is never recorded. Its cwd now counts as evidence for a worktree when it still
+  carries the session's marker at exit.
+
+Learned:
+- Claude Code does not save the transcript of a session started from another
+  session's shell (`CLAUDE_CODE_CHILD_SESSION`). The `!` rule then has nothing to
+  read, and the report says so.
+- A worktree made with `git worktree add` from the project root, with nothing ever
+  running inside it, is not taken (rule 9). The journal does not mention it.
