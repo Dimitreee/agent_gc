@@ -5,7 +5,7 @@
 //! `AGENT_GC_KEEP=1` variable (read with the marker, so only where the
 //! environment can be read: on macOS not that of system binaries), a
 //! terminal multiplexer the session started and what runs inside it, and
-//! a GUI application. A multiplexer counts only when it is the session's
+//! a GUI application and what runs below it. A multiplexer counts only when it is the session's
 //! own (`ours`): Claude Code itself may run inside tmux or screen, and that
 //! one is never a reason. More reasons are added as more arms of
 //! `kept_reason`.
@@ -19,6 +19,7 @@ pub const MULTIPLEXER_REASON: &str = "a terminal multiplexer the session started
 pub const INSIDE_MULTIPLEXER_REASON: &str =
     "runs inside a terminal multiplexer the session started";
 pub const GUI_REASON: &str = "a GUI application";
+pub const PART_OF_GUI_REASON: &str = "part of a GUI application";
 
 /// Why a process is the user's on purpose, if it is. `ours` tells whether
 /// a process is the session's (for a multiplexer, the caller also counts
@@ -36,6 +37,12 @@ pub fn kept_reason(p: &Seen, table: &[Seen], ours: &dyn Fn(&Seen) -> bool) -> Op
     }
     if is_gui(p) {
         return Some(GUI_REASON);
+    }
+    // Its helpers (`--type=renderer`, …) and what they start. The
+    // application must be the session's: Claude Code itself may run in
+    // VS Code's terminal, and that one is never a reason.
+    if ancestors(p, table).any(|a| is_gui(a) && ours(a)) {
+        return Some(PART_OF_GUI_REASON);
     }
     None
 }
@@ -349,6 +356,66 @@ mod tests {
         assert_eq!(reason(30, &table), None);
         assert_eq!(reason(31, &table), None);
         assert_eq!(reason(32, &table), Some("a GUI application"));
+    }
+
+    /// R14: the helpers of a kept GUI application are part of it.
+    #[test]
+    fn helpers_of_a_kept_gui_app_are_kept() {
+        let table = vec![
+            row(30, 1, "X", "/Applications/X.app/Contents/MacOS/X", Some("w-1/1")),
+            row(
+                31,
+                30,
+                "X Helper (Renderer)",
+                "/Applications/X.app/Contents/Frameworks/X Helper (Renderer).app/Contents/MacOS/X Helper (Renderer) --type=renderer",
+                Some("w-1/1"),
+            ),
+            row(32, 31, "node", "node lsp.js", Some("w-1/1")),
+        ];
+        assert_eq!(reason(30, &table), Some("a GUI application"));
+        assert_eq!(reason(31, &table), Some("part of a GUI application"));
+        assert_eq!(reason(32, &table), Some("part of a GUI application"));
+    }
+
+    #[test]
+    fn helpers_of_a_headless_browser_are_not_kept() {
+        let table = vec![
+            row(
+                30,
+                1,
+                "Google Chrome",
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless",
+                Some("w-1/1"),
+            ),
+            row(
+                31,
+                30,
+                "Google Chrome Helper (Renderer)",
+                "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer) --type=renderer",
+                Some("w-1/1"),
+            ),
+        ];
+        assert_eq!(reason(30, &table), None);
+        assert_eq!(reason(31, &table), None);
+    }
+
+    /// Like Review Focus 1: Claude Code itself runs in VS Code's terminal,
+    /// which the session did not start: never a reason to keep.
+    #[test]
+    fn a_gui_app_claude_runs_in_is_not_a_reason() {
+        let table = vec![
+            row(
+                10,
+                1,
+                "Electron",
+                "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+                None,
+            ),
+            row(11, 10, "zsh", "-zsh", None),
+            row(12, 11, "claude", "claude", None),
+            row(13, 12, "sleep", "sleep 100", Some("w-1/1")),
+        ];
+        assert_eq!(reason(13, &table), None);
     }
 
     /// Exact, case-sensitive names: `tmux`, `screen`, and what their
