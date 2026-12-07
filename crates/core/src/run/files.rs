@@ -209,6 +209,16 @@ fn listed_before(before: &BTreeSet<PathBuf>, path: &Path) -> bool {
 }
 
 pub fn before(cwd: &Path, home: &Path) -> Before {
+    scan(cwd, Some(home))
+}
+
+/// [`before`] without the build-cache scan (the slow part): `caches` is left
+/// empty for a later scan.
+pub fn before_worktrees(cwd: &Path) -> Before {
+    scan(cwd, None)
+}
+
+fn scan(cwd: &Path, home: Option<&Path>) -> Before {
     let Some(project) = repo_root(cwd).map(|p| canonical(&p)) else {
         return Before {
             project: None,
@@ -224,10 +234,12 @@ pub fn before(cwd: &Path, home: &Path) -> Before {
             .flat_map(|w| [w.path.clone(), canonical(&w.path)])
             .collect()
     });
-    let caches = find_caches(&project, home)
-        .iter()
-        .map(|p| canonical(p))
-        .collect();
+    let caches = home.map_or_else(BTreeSet::new, |home| {
+        find_caches(&project, home)
+            .iter()
+            .map(|p| canonical(p))
+            .collect()
+    });
     Before {
         project: Some(project),
         worktrees,

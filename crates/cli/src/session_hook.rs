@@ -96,6 +96,7 @@ fn spawn_worker(id: &str) -> anyhow::Result<()> {
     // SAFETY: setsid is async-signal-safe and touches no shared state.
     unsafe {
         cmd.pre_exec(|| {
+            // Failure (already a group leader) only means no new session.
             libc::setsid();
             Ok(())
         });

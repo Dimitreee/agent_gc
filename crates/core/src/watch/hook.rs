@@ -116,7 +116,7 @@ pub fn session_start(i: &HookInput, h: &HookHost) -> Result<StartOutcome> {
             caches: Default::default(),
         }
     } else {
-        crate::run::files::before(&i.cwd, h.home)
+        crate::run::files::before_worktrees(&i.cwd)
     };
     let (_, _created) = state::open_or_create(
         &dir,
@@ -126,6 +126,7 @@ pub fn session_start(i: &HookInput, h: &HookHost) -> Result<StartOutcome> {
             claude_start: claude.start_time,
             cwd: i.cwd.clone(),
             before,
+            caches_scanned: false,
             sessions: Vec::new(),
             created: chrono::Utc::now(),
         },
@@ -342,7 +343,6 @@ mod tests {
 
     #[test]
     fn tmux_above_claude_is_fine() {
-        let f = fx();
         let t = vec![
             proc(1, 0, "init", "init"),
             proc(5, 1, "tmux", "tmux"),
@@ -352,7 +352,6 @@ mod tests {
             proc(12, 11, "agent-gc", "agent-gc"),
         ];
         assert_eq!(claude_ancestor(&t, 12).map(|p| p.pid), Some(10));
-        let _ = f;
     }
 
     #[test]
@@ -371,6 +370,43 @@ mod tests {
         let env2 = HashMap::from([("CLAUDE_PID".to_string(), "10".to_string())]);
         let h = host(&f, &t2, &env2, 12);
         assert_eq!(find_claude(&h).map(|p| p.pid), Some(10));
+    }
+
+    #[test]
+    fn concurrent_starts_make_one_watch_with_distinct_numbers() {
+        let f = fx();
+        let t = vec![
+            proc(1, 0, "init", "init"),
+            proc(10, 1, "claude", "claude"),
+            proc(11, 10, "sh", "sh"),
+            proc(12, 11, "agent-gc", "agent-gc"),
+            proc(13, 10, "sh", "sh"),
+            proc(14, 13, "agent-gc", "agent-gc"),
+        ];
+        let env = env_with_file(&f);
+        let ns: Vec<u32> = std::thread::scope(|s| {
+            let hs: Vec<_> = [(12, "a"), (14, "b")]
+                .into_iter()
+                .map(|(me, sid)| {
+                    let (f, t, env) = (&f, &t, &env);
+                    s.spawn(move || {
+                        match session_start(&input(sid, &f.home), &host(f, t, env, me)).unwrap() {
+                            StartOutcome::Started { n, .. } => n,
+                            o => panic!("{o:?}"),
+                        }
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut ns = ns;
+        ns.sort();
+        assert_eq!(ns, vec![1, 2]);
+        let dirs: Vec<_> = fs::read_dir(state::watches_dir(&f.data)).unwrap().collect();
+        assert_eq!(dirs.len(), 1);
+        assert!(state::watches_dir(&f.data)
+            .join("10-1010/watch.json")
+            .is_file());
     }
 
     #[test]

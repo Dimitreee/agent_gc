@@ -21,6 +21,9 @@ pub struct Watch {
     pub claude_start: u64,
     pub cwd: PathBuf,
     pub before: crate::run::files::Before,
+    /// Whether `before.caches` was scanned (the hook leaves it to the worker).
+    #[serde(default)]
+    pub caches_scanned: bool,
     pub sessions: Vec<Session>,
     pub created: DateTime<Utc>,
 }
@@ -402,6 +405,7 @@ mod tests {
                 worktrees: None,
                 caches: BTreeSet::new(),
             },
+            caches_scanned: false,
             sessions: vec![],
             created: Utc::now(),
         }
