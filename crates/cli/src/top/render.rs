@@ -323,7 +323,7 @@ fn limits_line(s: &TopScreen, a: &AccountLimits) -> String {
                 "{labels}  limits stale (last numbers {} old) · {LEGEND}",
                 short_duration((s.now - at).num_seconds().max(0) as u64)
             ),
-            None => format!("{labels}  limits unknown: run agent-gc limits on · {LEGEND}"),
+            None => format!("{labels}  limits unknown: run agc limits on · {LEGEND}"),
         };
     }
     let local = |ts: i64, fmt: &str| {
@@ -423,7 +423,7 @@ fn summary(s: &TopScreen) -> String {
     if let Some(d) = s.disk_total.filter(|d| *d > 0) {
         parts.push(format!("disk {}", mem(d)));
     }
-    format!("agent-gc top · {}", parts.join(" · "))
+    format!("agc top · {}", parts.join(" · "))
 }
 
 /// `2.4M`, `713k`, `950`: a token count for the summary.
@@ -1211,7 +1211,7 @@ mod tests {
             t.contains("~/.claude  limits stale (last numbers 20m old)"),
             "{t}"
         );
-        assert!(!t.contains("run agent-gc limits on"), "{t}");
+        assert!(!t.contains("run agc limits on"), "{t}");
         assert!(!t.contains("5h 42%"), "{t}");
     }
 
@@ -1222,7 +1222,7 @@ mod tests {
         s.limits[0].snapshot_at = None;
         let t = text(&s);
         assert!(
-            t.contains("~/.claude  limits unknown: run agent-gc limits on"),
+            t.contains("~/.claude  limits unknown: run agc limits on"),
             "{t}"
         );
         assert!(!t.contains("5h 42%"), "{t}");

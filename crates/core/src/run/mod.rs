@@ -741,7 +741,7 @@ mod tests {
             assert_eq!(r.status, 0);
             let text = report::text(&r, None);
             let lines: Vec<&str> = text.lines().collect();
-            assert_eq!(lines[0], format!("agent-gc run {}: clean", r.run));
+            assert_eq!(lines[0], format!("agc run {}: clean", r.run));
             assert!(
                 lines.contains(&"could not be attributed: 1 process"),
                 "{text}"

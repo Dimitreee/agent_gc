@@ -1531,11 +1531,7 @@ fn run_passes_output_and_status_through() {
     assert_eq!(out.status.code(), Some(4), "{}", stderr_of(&out));
     // Byte for byte: the wrapper adds nothing to standard output.
     assert_eq!(out.stdout, b"in\nout\n");
-    assert!(
-        stderr_of(&out).contains("agent-gc run"),
-        "{}",
-        stderr_of(&out)
-    );
+    assert!(stderr_of(&out).contains("agc run"), "{}", stderr_of(&out));
 }
 
 #[test]
@@ -1681,7 +1677,7 @@ fn run_without_command_is_125() {
         assert!(out.stdout.is_empty(), "{args:?}");
         assert!(err.starts_with("agent-gc: "), "{args:?}: {err}");
         assert!(
-            err.contains("agent-gc run [options] -- <command> [arguments]"),
+            err.contains("agc run [options] -- <command> [arguments]"),
             "{args:?}: {err}"
         );
     }
@@ -1725,7 +1721,7 @@ fn run_quiet_clean_prints_nothing() {
         .unwrap();
     let err = stderr_of(&out);
     assert!(
-        err.starts_with("agent-gc run ") && err.contains(": clean"),
+        err.starts_with("agc run ") && err.contains(": clean"),
         "{err}"
     );
 }
@@ -1814,10 +1810,7 @@ fn run_help_shows_usage() {
         let out = run_command(dir.path(), &work, args).output().unwrap();
         assert_eq!(out.status.code(), Some(0), "{args:?}");
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains("agent-gc run [options] -- <command>"),
-            "{text}"
-        );
+        assert!(text.contains("agc run [options] -- <command>"), "{text}");
     }
     // The general help lists it, and `help run` shows the same usage.
     let out = Command::cargo_bin("agent-gc")
@@ -1831,7 +1824,7 @@ fn run_help_shows_usage() {
         .args(["help", "run"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).contains("agent-gc run [options] -- <command>"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("agc run [options] -- <command>"));
 }
 
 /// The writing end of a pipe whose reading end is already closed: every

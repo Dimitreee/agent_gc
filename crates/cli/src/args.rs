@@ -4,13 +4,13 @@
 //! not clean).
 
 pub const HELP: &str = "\
-agent-gc — see what your coding agent loads before you type, switch off what
-you do not need, and clean up what agents leave behind.
+agc (agent-gc) — see what your coding agent loads before you type,
+switch off what you do not need, and clean up what agents leave behind.
 
 Usage:
-  agent-gc                      interactive screen (in a terminal)
-  agent-gc <command> [options]
-  agent-gc <command> --help     help for one command
+  agc                           interactive screen (in a terminal)
+  agc <command> [options]
+  agc <command> --help          help for one command
 
 See:
   scan [--json]                 start cost, heaviest sources, what to clean
@@ -45,7 +45,7 @@ Options:
   -h, --help                    show help
   -V, --version                 show the version
 
-Installation ids look like claude:~/.claude; `agent-gc scan --json` lists
+Installation ids look like claude:~/.claude; `agc scan --json` lists
 them and the id of every source.
 
 Docs: https://dimitreee.github.io/agent_gc/cli/";
@@ -55,7 +55,7 @@ const COMMANDS: &[(&str, &str)] = &[
     (
         "scan",
         "\
-Usage: agent-gc scan [--json]
+Usage: agc scan [--json]
 
 Start cost per installation, the heaviest sources with notes, what could be
 cleaned and what was switched off automatically (with restore ids). Inside a
@@ -67,7 +67,7 @@ Options:
     (
         "clean",
         "\
-Usage: agent-gc clean [--dry-run | --yes]
+Usage: agc clean [--dry-run | --yes]
 
 Options:
   --dry-run   list what automatic cleaning would remove; change nothing
@@ -75,12 +75,12 @@ Options:
 
 Without an option it cleans now once automatic mode has been confirmed, and
 refuses until then.
-Everything removed stays restorable for a while: agent-gc restore",
+Everything removed stays restorable for a while: agc restore",
     ),
     (
         "run",
         "\
-agent-gc run [options] -- <command> [arguments]
+agc run [options] -- <command> [arguments]
 
 Run an agent and leave the place clean after it.
 
@@ -95,13 +95,13 @@ Run an agent and leave the place clean after it.
     (
         "restore",
         "\
-Usage: agent-gc restore          list what can be put back
-       agent-gc restore <id>     put one back",
+Usage: agc restore          list what can be put back
+       agc restore <id>     put one back",
     ),
     (
         "log",
         "\
-Usage: agent-gc log [filters] [--json] [-f] [-v]
+Usage: agc log [filters] [--json] [-f] [-v]
 
 Everything Agent GC did: files moved to the graveyard or deleted, processes
 stopped and how they ended, sources switched off, things put back. Shows the
@@ -123,17 +123,17 @@ Output:
   --daemon            the background service's own log instead
 
 Examples:
-  agent-gc log --processes --since 1d -v
-  agent-gc log --grep playwright
-  agent-gc log -f",
+  agc log --processes --since 1d -v
+  agc log --grep playwright
+  agc log -f",
     ),
     (
         "heap",
         "\
-Usage: agent-gc heap [<session>] [--raw | --show <id> | --grep <text> |
+Usage: agc heap [<session>] [--raw | --show <id> | --grep <text> |
                                   --jumps] [--json]
-       agent-gc heap --all [--json]
-       agent-gc heap --config [<path>] [--json]
+       agc heap --all [--json]
+       agc heap --config [<path>] [--json]
 
 What is in one session's context right now, one line per entry.
 
@@ -147,7 +147,7 @@ Options:
   --config [path]  what a new session in a folder loads
   --json           the same as JSON
 
-<session> is a name as in `agent-gc top`, a session id prefix (4+ chars), a
+<session> is a name as in `agc top`, a session id prefix (4+ chars), a
 pid, or a transcript path. Without one: the most recently active session in
 the current directory.
 
@@ -157,7 +157,7 @@ records. Raw text is printed only here, nothing is stored or sent.",
     (
         "top",
         "\
-Usage: agent-gc top [--json]
+Usage: agc top [--json]
 
 Live view of running Claude Code sessions and subagents.
 
@@ -167,8 +167,8 @@ Options:
     (
         "auto",
         "\
-Usage: agent-gc auto on|off|status
-       agent-gc auto switch-off on
+Usage: agc auto on|off|status
+       agc auto switch-off on
 
   on           run automatic mode as a login service (LaunchAgent / systemd)
   off          remove the service
@@ -178,18 +178,18 @@ Usage: agent-gc auto on|off|status
     (
         "toggle",
         "\
-Usage: agent-gc toggle <install> <source> on|off
-       agent-gc toggle <install> unused off
+Usage: agc toggle <install> <source> on|off
+       agc toggle <install> unused off
 
 Switch one context source on or off, or every source unused for 30 days.
 Takes effect in new sessions. Example:
-  agent-gc toggle claude:~/.claude mcp:global:meshy off",
+  agc toggle claude:~/.claude mcp:global:meshy off",
     ),
     (
         "budget",
         "\
-Usage: agent-gc budget <install> <tokens>|off
-       agent-gc budget repo [<path>]
+Usage: agc budget <install> <tokens>|off
+       agc budget repo [<path>]
 
   <install> <tokens>   switch off only the heaviest unused sources until the
                        start cost fits
@@ -199,14 +199,14 @@ Usage: agent-gc budget <install> <tokens>|off
     (
         "notify",
         "\
-Usage: agent-gc notify on|off
+Usage: agc notify on|off
 
 One line at the next session start after an automatic switch-off.",
     ),
     (
         "limits",
         "\
-Usage: agent-gc limits on|off|status
+Usage: agc limits on|off|status
 
   on       record the plan's 5-hour and 7-day limits for `top` (wraps your
            status line; shared with sched)
@@ -216,7 +216,7 @@ Usage: agent-gc limits on|off|status
     (
         "hooks",
         "\
-Usage: agent-gc hooks on [--yes]|off|status
+Usage: agc hooks on [--yes]|off|status
 
   on       add SessionStart and SessionEnd hooks to Claude Code (asks first):
            each session is recorded and, when Claude Code exits, the processes
@@ -231,8 +231,8 @@ Options:
     (
         "sched",
         "\
-Usage: agent-gc sched on [--yes]|off|status
-       agent-gc sched release <id>
+Usage: agc sched on [--yes]|off|status
+       agc sched release <id>
 
   on        warn and stop runaway Claude Code agents (asks first)
   off       remove the hooks
@@ -305,27 +305,25 @@ pub fn check(args: &[String]) -> Result<Check, String> {
         ));
     }
     if cmd.starts_with('-') {
-        return Err(format!(
-            "unknown option {cmd}\nRun `agent-gc --help` for usage."
-        ));
+        return Err(format!("unknown option {cmd}\nRun `agc --help` for usage."));
     }
     if command_help(cmd).is_none() && cmd != "daemon" {
         return Err(format!(
-            "unknown command {cmd:?}\nRun `agent-gc --help` for usage."
+            "unknown command {cmd:?}\nRun `agc --help` for usage."
         ));
     }
     let allowed = options(cmd);
     for a in &args[1..] {
         if a.starts_with('-') && a.len() > 1 && !allowed.contains(&a.as_str()) {
             return Err(format!(
-                "unknown option {a} for `agent-gc {cmd}`\nRun `agent-gc {cmd} --help` for usage."
+                "unknown option {a} for `agc {cmd}`\nRun `agc {cmd} --help` for usage."
             ));
         }
     }
     if NO_OPERANDS.contains(&cmd) {
         if let Some(extra) = args[1..].iter().find(|a| !a.starts_with('-')) {
             return Err(format!(
-                "unexpected argument {extra:?} for `agent-gc {cmd}`\nRun `agent-gc {cmd} --help` for usage."
+                "unexpected argument {extra:?} for `agc {cmd}`\nRun `agc {cmd} --help` for usage."
             ));
         }
     }

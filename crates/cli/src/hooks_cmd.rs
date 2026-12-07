@@ -136,7 +136,7 @@ pub fn command(engine: &Engine, args: &[String]) -> anyhow::Result<()> {
             println!("hooks are off ({n} installation(s) checked); sessions already watched still finish");
         }
         Some("status") => print!("{}", status_text(engine)),
-        _ => anyhow::bail!("usage: agent-gc hooks on [--yes] | off | status"),
+        _ => anyhow::bail!("usage: agc hooks on [--yes] | off | status"),
     }
     Ok(())
 }

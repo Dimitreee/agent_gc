@@ -158,12 +158,12 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             } else if has("--yes") {
                 progress::while_running("cleaning", || engine.confirm_auto_clean())?
             } else {
-                anyhow::bail!("automatic cleaning is not confirmed yet; it removes what `agent-gc clean --dry-run` lists and, from then on, also switches off context sources unused for 30 days (reversibly: agent-gc restore); review, then run `agent-gc clean --yes`");
+                anyhow::bail!("automatic cleaning is not confirmed yet; it removes what `agc clean --dry-run` lists and, from then on, also switches off context sources unused for 30 days (reversibly: agc restore); review, then run `agc clean --yes`");
             };
             println!("{}", clean_line(&summary));
             if summary.quarantined > 0 {
                 println!(
-                    "{} items ({}) kept for a while so they can be put back: agent-gc restore",
+                    "{} items ({}) kept for a while so they can be put back: agc restore",
                     summary.quarantined,
                     bytes(summary.held)
                 );
@@ -182,10 +182,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Some("auto") if args.get(1).map(String::as_str) == Some("switch-off") => {
             anyhow::ensure!(
                 args.get(2).map(String::as_str) == Some("on"),
-                "usage: agent-gc auto switch-off on"
+                "usage: agc auto switch-off on"
             );
             engine.confirm_auto_switch_off()?;
-            println!("automatic mode may now switch off context sources unused for 30 days (reversibly: agent-gc restore)");
+            println!("automatic mode may now switch off context sources unused for 30 days (reversibly: agc restore)");
             Ok(())
         }
         Some("auto") => auto(&engine, args.get(1).map(String::as_str)),
@@ -253,7 +253,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
                     eprintln!("could not switch off {e}");
                 }
                 println!(
-                    "{} switched off in {install}; takes effect in new sessions. Back on: agent-gc toggle {install} <source-id> on",
+                    "{} switched off in {install}; takes effect in new sessions. Back on: agc toggle {install} <source-id> on",
                     r.done.len()
                 );
                 return if r.errors.is_empty() {
@@ -313,7 +313,9 @@ fn auto(engine: &Engine, cmd: Option<&str>) -> anyhow::Result<()> {
                 file.display()
             );
             println!("it also switches off context sources (plugins, skills, MCP servers) unused for 30 days");
-            println!("everything it removes or switches off stays restorable for a while: agent-gc restore");
+            println!(
+                "everything it removes or switches off stays restorable for a while: agc restore"
+            );
             if !engine.store.settings().build_cache_announced {
                 announce_build_caches(engine, &engine.garbage());
             }
@@ -374,7 +376,7 @@ fn build_cache_announcement(
         )
     };
     Some(format!(
-        "New: build caches (CACHEDIR.TAG) made by agent sessions that have ended are now quarantined for 24 hours (sooner if they would take more than a tenth of the free disk space), then deleted{now}. A cache comes back by itself when its session returns; agent-gc restore brings one back by hand. Caches in a repository's main checkout are only listed."
+        "New: build caches (CACHEDIR.TAG) made by agent sessions that have ended are now quarantined for 24 hours (sooner if they would take more than a tenth of the free disk space), then deleted{now}. A cache comes back by itself when its session returns; agc restore brings one back by hand. Caches in a repository's main checkout are only listed."
     ))
 }
 
@@ -395,7 +397,7 @@ fn announce_build_caches(engine: &Engine, items: &[agent_gc_core::model::Garbage
 
 fn switch_off_consent_line(r: &agent_gc_core::engine::Report) -> Option<&'static str> {
     (r.auto_clean_confirmed && !r.auto_switch_off_confirmed).then_some(
-        "Automatic mode can now also switch off unused context sources: run `agent-gc auto switch-off on` to allow.",
+        "Automatic mode can now also switch off unused context sources: run `agc auto switch-off on` to allow.",
     )
 }
 
@@ -499,7 +501,7 @@ fn daemon_line(s: &agent_gc_core::engine::CleanedSummary) -> String {
     )
 }
 
-/// `switched off automatically: meshy (16k), serena (4k) · agent-gc restore <id> …`
+/// `switched off automatically: meshy (16k), serena (4k) · agc restore <id> …`
 fn switched_off_line(
     restorable: &[agent_gc_core::gc::graveyard::Entry],
     install: &str,
@@ -521,7 +523,7 @@ fn switched_off_line(
         .collect();
     let ids: Vec<String> = mine
         .iter()
-        .map(|e| format!("agent-gc restore {}", e.id))
+        .map(|e| format!("agc restore {}", e.id))
         .collect();
     Some(format!(
         "switched off automatically: {} · {}",
@@ -899,7 +901,7 @@ mod tests {
         assert!(text.starts_with("New: build caches"), "{text}");
         assert!(text.contains("2 caches, 4.5 GB now"), "{text}");
         assert!(text.contains("24 hours"), "{text}");
-        assert!(text.contains("agent-gc restore"), "{text}");
+        assert!(text.contains("agc restore"), "{text}");
         assert!(text.contains("main checkout are only listed"), "{text}");
         assert_eq!(build_cache_announcement(&items, true, true), None);
         // Nobody is reading: not said, and so not counted as said.
@@ -924,7 +926,7 @@ mod tests {
             repo_budgets: vec![],
         };
         let line = switch_off_consent_line(&r).unwrap();
-        assert!(line.contains("agent-gc auto switch-off on"));
+        assert!(line.contains("agc auto switch-off on"));
         r.auto_switch_off_confirmed = true;
         assert!(switch_off_consent_line(&r).is_none());
         r.auto_switch_off_confirmed = false;
