@@ -42,6 +42,7 @@ pub(crate) fn marker_rule(marker: &str) -> Rule<'_> {
         places: &[],
         prior_children: false,
         recorded: None,
+        claude: None,
     }
 }
 

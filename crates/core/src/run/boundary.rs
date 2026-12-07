@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use super::keep::kept_reason;
+use super::keep::{hidden_multiplexer, kept_reason};
 use super::Boundary;
 use crate::procs::Proc;
 
@@ -149,6 +149,9 @@ pub struct Rule<'a> {
     /// Under `Boundary::Recorded`: the processes recorded as the session's,
     /// by pid and start time. `None` for `run`.
     pub recorded: Option<&'a HashSet<(u32, u64)>>,
+    /// Under `Boundary::Recorded`: the watched Claude Code process. A
+    /// multiplexer above it is never the session's. `None` for `run`.
+    pub claude: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -258,12 +261,15 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
         Boundary::Recorded => {
             let none = HashSet::new();
             let recorded = rule.recorded.unwrap_or(&none);
-            let ours = |s: &Seen| {
-                recorded.contains(&(s.proc.pid, s.proc.start_time))
-                    || matches!(&s.marker, EnvRead::Value(v) if owns(v, rule.run_id))
+            let marked = |s: &Seen| matches!(&s.marker, EnvRead::Value(v) if owns(v, rule.run_id));
+            let ours = |s: &Seen| recorded.contains(&(s.proc.pid, s.proc.start_time)) || marked(s);
+            // A multiplexer is the session's when it is ours, or hidden
+            // (see `hidden_multiplexer`).
+            let sessions = |s: &Seen| {
+                ours(s) || hidden_multiplexer(s, after, rule.started, rule.claude, &marked)
             };
             for s in after.iter().filter(|s| !excluded(s.proc.pid) && ours(s)) {
-                match kept_reason(s, after, &ours) {
+                match kept_reason(s, after, &sessions) {
                     Some(reason) => found.kept.push((s.proc.clone(), reason)),
                     None => found.ours.push(s.proc.clone()),
                 }
@@ -310,6 +316,7 @@ mod tests {
             places,
             prior_children: false,
             recorded: None,
+            claude: None,
         }
     }
 
@@ -541,6 +548,84 @@ mod tests {
         assert_eq!(pids(&found.ours), vec![101]);
         let kept: Vec<(u32, &str)> = found.kept.iter().map(|(p, r)| (p.pid, *r)).collect();
         assert_eq!(kept, vec![(102, "started with AGENT_GC_KEEP=1")]);
+    }
+
+    fn named(mut s: Seen, name: &str, cmdline: &str) -> Seen {
+        s.proc.name = name.into();
+        s.proc.cmdline = cmdline.into();
+        s
+    }
+
+    /// R13: macOS `/usr/bin/screen` hides its environment and daemonises
+    /// before it can be recorded. Started during the session, not above
+    /// Claude Code, with a marked process below it: it is the session's.
+    #[test]
+    fn unreadable_screen_with_marked_pane_is_the_sessions() {
+        let screen = |start: u64| {
+            named(
+                seen(60, 1, start, EnvRead::Unreadable, "/"),
+                "SCREEN",
+                "SCREEN -dmS x",
+            )
+        };
+        let rows = |start: u64| {
+            vec![
+                seen(50, 1, 900, EnvRead::Absent, "/"),
+                screen(start),
+                seen(61, 60, 1001, EnvRead::Unreadable, "/"),
+                seen(62, 61, 1001, EnvRead::Value("ab12/1".into()), "/"),
+                seen(63, 62, 1002, EnvRead::Value("ab12/1".into()), "/"),
+            ]
+        };
+        let recorded = HashSet::new();
+        let mut r = recorded_rule(&recorded);
+        r.claude = Some(50);
+        let found = classify(&HashSet::new(), &rows(1001), &r);
+        assert!(found.ours.is_empty(), "{:?}", found.ours);
+        let kept: Vec<(u32, &str)> = found.kept.iter().map(|(p, r)| (p.pid, *r)).collect();
+        let inside = "runs inside a terminal multiplexer the session started";
+        assert_eq!(kept, vec![(62, inside), (63, inside)]);
+        // Started before the session: not the session's.
+        let found = classify(&HashSet::new(), &rows(999), &r);
+        assert_eq!(pids(&found.ours), vec![62, 63]);
+        assert!(found.kept.is_empty());
+        // Without a marked process below it, a recorded one below it is
+        // not kept.
+        let unmarked = vec![
+            screen(1001),
+            seen(61, 60, 1001, EnvRead::Unreadable, "/"),
+            seen(64, 61, 1001, EnvRead::Unreadable, "/"),
+        ];
+        let recorded: HashSet<(u32, u64)> = [(64, 1001)].into();
+        let mut r = recorded_rule(&recorded);
+        r.claude = Some(50);
+        let found = classify(&HashSet::new(), &unmarked, &r);
+        assert_eq!(pids(&found.ours), vec![64]);
+        assert!(found.kept.is_empty());
+    }
+
+    #[test]
+    fn unreadable_screen_claude_runs_in_is_not() {
+        let after = vec![
+            named(
+                seen(10, 1, 1001, EnvRead::Unreadable, "/"),
+                "screen",
+                "SCREEN",
+            ),
+            seen(11, 10, 1001, EnvRead::Absent, "/"),
+            seen(12, 11, 1002, EnvRead::Value("ab12/1".into()), "/"),
+            seen(13, 12, 1002, EnvRead::Value("ab12/1".into()), "/"),
+        ];
+        let recorded = HashSet::new();
+        let mut r = recorded_rule(&recorded);
+        r.claude = Some(11);
+        let found = classify(&HashSet::new(), &after, &r);
+        assert_eq!(pids(&found.ours), vec![12, 13]);
+        assert!(found.kept.is_empty());
+        // Unknown Claude Code process: the rule cannot be applied.
+        r.claude = None;
+        let found = classify(&HashSet::new(), &after, &r);
+        assert_eq!(pids(&found.ours), vec![12, 13]);
     }
 
     /// `run` is unchanged: the keep rules belong to the recorded boundary.

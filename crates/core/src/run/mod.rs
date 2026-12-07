@@ -317,6 +317,7 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         places: &places,
         prior_children,
         recorded: None,
+        claude: None,
     };
     let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
     let busy = |_project: &Path| files::another_run_in_progress(host.base, wrapper, &alive);

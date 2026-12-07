@@ -366,7 +366,12 @@ pub fn end_processes(
         Boundary::Recorded => "recorded",
     };
     let kept_item = |(p, reason): &(Proc, &'static str)| {
-        let mut item = process_item(p, Outcome::Kept, attributed_by, vec![]);
+        let mut item = process_item(
+            p,
+            Outcome::Kept,
+            attributed_by,
+            procs::listening_ports(p.pid),
+        );
         item.reason = Some(reason.to_string());
         item
     };
