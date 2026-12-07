@@ -150,7 +150,6 @@ use agent_gc_core::config_edit::edit_json;
 use agent_gc_core::engine::Engine;
 use agent_gc_core::model::AgentKind;
 use agent_gc_core::sched::Status;
-use anyhow::Context as _;
 
 /// (event, matcher, hook args)
 const HOOKS: [(&str, Option<&str>, &str); 4] = [
@@ -386,7 +385,7 @@ pub fn command(engine: &Engine, args: &[String]) -> anyhow::Result<()> {
             );
         }
         Some("off") => {
-            let exe = std::env::current_exe().context("cannot find the agent-gc binary")?;
+            let exe = crate::status_line_owner::self_exe()?;
             let n = sched_off(engine, &exe)?;
             println!("sched is off ({n} installation(s) checked); running sessions need a restart to drop it");
         }

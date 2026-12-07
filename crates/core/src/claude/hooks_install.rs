@@ -15,7 +15,9 @@ pub fn is_agent_gc_command(command: &str, args: &str) -> bool {
         Some(inner) => inner.replace("'\\''", "'"),
         None => exe.trim_matches('"').to_string(),
     };
-    Path::new(&exe).file_name().is_some_and(|n| n == "agent-gc")
+    Path::new(&exe)
+        .file_name()
+        .is_some_and(|n| n == "agent-gc" || n == "agc")
 }
 
 /// The hook command line: the binary path, quoted for `sh` when it holds
@@ -113,6 +115,16 @@ fn remove_ours(root: &mut Map<String, Value>, event: &str, is_ours: &dyn Fn(&str
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_hook_installed_through_agc_is_ours() {
+        let cmd = command_for(Path::new("/opt/homebrew/bin/agc"), "sched --hook pre");
+        assert!(is_agent_gc_command(&cmd, "sched --hook pre"));
+        assert!(!is_agent_gc_command(
+            "/usr/bin/agcx sched --hook pre",
+            "sched --hook pre"
+        ));
+    }
     use super::*;
 
     #[test]
