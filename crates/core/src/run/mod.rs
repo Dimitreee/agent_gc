@@ -14,6 +14,7 @@ pub mod boundary;
 pub mod config;
 pub mod exec;
 pub mod files;
+pub mod keep;
 pub mod report;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -41,6 +42,9 @@ pub enum OnUnknown {
 pub enum Boundary {
     Descendants,
     Marker,
+    /// A watched session's: the processes recorded as its descendants, and
+    /// those carrying its marker. Not used by `run`.
+    Recorded,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +94,7 @@ pub struct Item {
     pub command: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
-    /// "descendants", "marker" or "place".
+    /// "descendants", "marker", "recorded" or "place".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -312,6 +316,7 @@ pub fn run(host: &Host, opts: &Options, command: &[String]) -> anyhow::Result<Fi
         uid: unsafe { libc::geteuid() },
         places: &places,
         prior_children,
+        recorded: None,
     };
     let alive = |pid: u32, start: u64| crate::procs::SystemProcesses.alive(pid, start);
     let busy = |_project: &Path| files::another_run_in_progress(host.base, wrapper, &alive);
@@ -612,6 +617,7 @@ mod tests {
                         },
                         uid: Some(unsafe { libc::geteuid() }),
                         marker: EnvRead::Unreadable,
+                        keep: false,
                     });
                 }
                 all

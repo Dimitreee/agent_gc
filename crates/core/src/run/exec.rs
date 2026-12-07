@@ -363,6 +363,12 @@ pub fn end_processes(
     let attributed_by = match rule.boundary {
         Boundary::Descendants => "descendants",
         Boundary::Marker => "marker",
+        Boundary::Recorded => "recorded",
+    };
+    let kept_item = |(p, reason): &(Proc, &'static str)| {
+        let mut item = process_item(p, Outcome::Kept, attributed_by, vec![]);
+        item.reason = Some(reason.to_string());
+        item
     };
     if reap {
         reap_ended_children();
@@ -392,6 +398,7 @@ pub fn end_processes(
             })
             .collect();
         items.extend(by_place);
+        items.extend(first.kept.iter().map(kept_item));
         return (items, unattributed, rows);
     }
     let by_place = first.by_place;
@@ -399,6 +406,7 @@ pub fn end_processes(
     let mut found = Found {
         ours: first.ours,
         ambiguous: first.ambiguous,
+        kept: first.kept,
         ..Found::default()
     };
     let mut round = 0;
@@ -425,7 +433,7 @@ pub fn end_processes(
         rows = table.snapshot();
         found = classify(before, &rows, rule);
     }
-    let (mut items, ambiguous) = rounds.finish(&rows);
+    let (mut items, ambiguous, kept) = rounds.finish(&rows);
     // A process found by place may have ended with the processes it hung
     // under: only one still there, the same one, is reported as left.
     let present = present_in(&rows);
@@ -438,6 +446,8 @@ pub fn end_processes(
     // Neither is one that may be an orphan of a process from before the
     // run: never signalled, reported only while it is still there.
     items.extend(ambiguous.iter().map(ambiguous_item));
+    // Nor is one the user keeps on purpose.
+    items.extend(kept.iter().map(kept_item));
     (items, unattributed, rows)
 }
 
@@ -459,6 +469,9 @@ struct Rounds {
     /// New direct children that may be orphans of a process from before
     /// the run, from every round. Never signalled.
     ambiguous: BTreeMap<(u32, u64), Proc>,
+    /// The session's processes the user keeps on purpose, from every
+    /// round. Never signalled.
+    kept: BTreeMap<(u32, u64), (Proc, &'static str)>,
 }
 
 impl Rounds {
@@ -470,6 +483,11 @@ impl Rounds {
         }
         for p in found.ambiguous {
             self.ambiguous.entry((p.pid, p.start_time)).or_insert(p);
+        }
+        for (p, reason) in found.kept {
+            self.kept
+                .entry((p.pid, p.start_time))
+                .or_insert((p, reason));
         }
     }
 
@@ -491,8 +509,10 @@ impl Rounds {
 
     /// The items of the processes that were ours: still in the last
     /// snapshot, left with their error; gone, removed. And the ambiguous
-    /// processes that were never ours and are still in the last snapshot.
-    fn finish(self, rows: &[Seen]) -> (Vec<Item>, Vec<Proc>) {
+    /// processes that were never ours and are still in the last snapshot,
+    /// and likewise the kept ones.
+    #[allow(clippy::type_complexity)]
+    fn finish(self, rows: &[Seen]) -> (Vec<Item>, Vec<Proc>, Vec<(Proc, &'static str)>) {
         let present = present_in(rows);
         let items = self
             .ours
@@ -517,7 +537,13 @@ impl Rounds {
             .filter(|(key, _)| !self.ours.contains_key(key) && present.contains(key))
             .map(|(_, p)| p)
             .collect();
-        (items, ambiguous)
+        let kept = self
+            .kept
+            .into_iter()
+            .filter(|(key, _)| !self.ours.contains_key(key) && present.contains(key))
+            .map(|(_, k)| k)
+            .collect();
+        (items, ambiguous, kept)
     }
 }
 
@@ -739,6 +765,7 @@ mod tests {
                 },
                 uid: Some(unsafe { libc::geteuid() }),
                 marker,
+                keep: false,
             };
             vec![
                 row(3_999_998, EnvRead::Value("gone-run".into())),
@@ -790,6 +817,7 @@ mod tests {
                 },
                 uid: Some(0),
                 marker,
+                keep: false,
             };
             let mut rows = vec![row(3_999_901, 10, EnvRead::Absent)];
             if !(self.vanish && n > 0) {
@@ -871,6 +899,7 @@ mod tests {
                 },
                 uid: Some(0),
                 marker,
+                keep: false,
             };
             let mut rows = vec![row(3_999_911, 3_999_910, 10, EnvRead::Absent)];
             if n == 0 {
@@ -888,6 +917,62 @@ mod tests {
                 rows.push(row(3_999_914, 3_999_910, 20, EnvRead::Absent));
             }
             rows
+        }
+    }
+
+    /// A session's processes: a marked one to end (3_999_920) and one the
+    /// user keeps (3_999_921). Neither pid is a real process of this test,
+    /// so nothing is signalled whatever happens; the first is gone from
+    /// the second snapshot on, the kept one stays.
+    struct Session(std::sync::atomic::AtomicUsize);
+    impl RunTable for Session {
+        fn snapshot(&self) -> Vec<Seen> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            let row = |pid: u32, keep: bool| Seen {
+                proc: Proc {
+                    pid,
+                    ppid: 1,
+                    name: "x".into(),
+                    cmdline: format!("process {pid}"),
+                    start_time: 20,
+                    cwd: None,
+                    rss: 0,
+                    stopped: false,
+                },
+                uid: Some(0),
+                marker: EnvRead::Value("w-session/1".into()),
+                keep,
+            };
+            let mut rows = vec![row(3_999_921, true)];
+            if n == 0 {
+                rows.push(row(3_999_920, false));
+            }
+            rows
+        }
+    }
+
+    #[test]
+    fn a_kept_process_is_reported_as_kept_and_never_ended() {
+        let recorded = HashSet::new();
+        for act in [true, false] {
+            let table = Session(std::sync::atomic::AtomicUsize::new(0));
+            let mut r = rule("w-session");
+            r.boundary = Boundary::Recorded;
+            r.recorded = Some(&recorded);
+            let (items, _, _) = end_processes(&table, &HashSet::new(), &r, act, false);
+            let kept: Vec<&Item> = items.iter().filter(|i| i.pid == Some(3_999_921)).collect();
+            assert_eq!(kept.len(), 1, "act {act}: {items:?}");
+            assert_eq!(kept[0].outcome, Outcome::Kept);
+            assert_eq!(kept[0].error, None);
+            assert_eq!(kept[0].attributed_by.as_deref(), Some("recorded"));
+            assert_eq!(
+                kept[0].reason.as_deref(),
+                Some("started with AGENT_GC_KEEP=1")
+            );
+            let ended = items.iter().find(|i| i.pid == Some(3_999_920)).unwrap();
+            let expected = if act { Outcome::Removed } else { Outcome::Left };
+            assert_eq!(ended.outcome, expected, "{items:?}");
+            assert_eq!(items.len(), 2, "{items:?}");
         }
     }
 

@@ -74,6 +74,9 @@ fn item_line(i: &Item) -> String {
             }
             let action = match (&i.reason, removed) {
                 (_, true) => "ended".to_string(),
+                (Some(reason), false) if i.outcome == Outcome::Kept => {
+                    format!("kept running: {reason}")
+                }
                 (Some(reason), false) => format!("left running: {reason}"),
                 (None, false) => "left running".to_string(),
             };
@@ -154,6 +157,7 @@ pub fn text(r: &Report, run_dir_kept: Option<&Path>) -> String {
     let by = match r.boundary {
         Boundary::Descendants => "processes (by descent)",
         Boundary::Marker => "processes (by marker)",
+        Boundary::Recorded => "processes (recorded or by marker)",
     };
     let checked: Vec<&str> = r
         .checked
@@ -168,7 +172,7 @@ pub fn text(r: &Report, run_dir_kept: Option<&Path>) -> String {
             plural(r.unattributed_processes, "process", "processes")
         ));
     }
-    if r.boundary == Boundary::Marker {
+    if matches!(r.boundary, Boundary::Marker | Boundary::Recorded) {
         lines.push("processes are found by a marker in their environment;".into());
         lines.push("a process that clears its environment is not seen".into());
     }

@@ -2,16 +2,21 @@
 //! (where the wrapper is a child subreaper) except what its process had
 //! before the run and, when it had such children, new direct children
 //! without the run's marker (reported, never ended); or every process
-//! carrying the run's marker in its environment.
+//! carrying the run's marker in its environment; or, for a watched
+//! session, every process recorded as the session's or carrying its
+//! marker, except those the user keeps on purpose (`keep`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+use super::keep::kept_reason;
 use super::Boundary;
 use crate::procs::Proc;
 
 /// The environment variable the wrapper sets in the command's environment.
 pub const MARKER_VARIABLE: &str = "AGENT_GC_RUN";
+/// `AGENT_GC_KEEP=1` in a process's environment: the user keeps it.
+pub const KEEP_VARIABLE: &str = "AGENT_GC_KEEP";
 
 /// What was learned about a process's marker.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +33,10 @@ pub struct Seen {
     pub proc: Proc,
     pub uid: Option<u32>,
     pub marker: EnvRead,
+    /// The readable environment holds `AGENT_GC_KEEP=1`. Read in the same
+    /// pass as the marker, with the same limits: false wherever the
+    /// environment cannot be read (on macOS, that of system binaries).
+    pub keep: bool,
 }
 
 pub trait RunTable {
@@ -56,6 +65,7 @@ impl RunTable for SystemRunTable {
             .filter(|p| p.thread_kind().is_none() && p.status() != sysinfo::ProcessStatus::Zombie)
             .map(|p| {
                 let pid = p.pid().as_u32();
+                let (marker, keep) = read_marker(p, pid);
                 Seen {
                     proc: Proc {
                         pid,
@@ -73,43 +83,53 @@ impl RunTable for SystemRunTable {
                         stopped: p.status() == sysinfo::ProcessStatus::Stop,
                     },
                     uid: p.user_id().map(|u| **u),
-                    marker: read_marker(p, pid),
+                    marker,
+                    keep,
                 }
             })
             .collect()
     }
 }
 
-/// On Linux `/proc/<pid>/environ` tells "read but empty" from "not ours to
-/// read"; elsewhere an empty environment is taken as unreadable.
+/// The marker and whether the process is kept (`AGENT_GC_KEEP=1`), from
+/// one read of its environment. On Linux `/proc/<pid>/environ` tells "read
+/// but empty" from "not ours to read"; elsewhere an empty environment is
+/// taken as unreadable. An unreadable environment is never kept.
 #[cfg(target_os = "linux")]
-fn read_marker(_p: &sysinfo::Process, pid: u32) -> EnvRead {
+fn read_marker(_p: &sysinfo::Process, pid: u32) -> (EnvRead, bool) {
     match std::fs::read(format!("/proc/{pid}/environ")) {
         Ok(bytes) => marker_in(
             bytes
                 .split(|b| *b == 0)
                 .filter_map(|e| std::str::from_utf8(e).ok().map(str::to_string)),
         ),
-        Err(_) => EnvRead::Unreadable,
+        Err(_) => (EnvRead::Unreadable, false),
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn read_marker(p: &sysinfo::Process, _pid: u32) -> EnvRead {
+fn read_marker(p: &sysinfo::Process, _pid: u32) -> (EnvRead, bool) {
     if p.environ().is_empty() {
-        return EnvRead::Unreadable;
+        return (EnvRead::Unreadable, false);
     }
     marker_in(p.environ().iter().map(|e| e.to_string_lossy().to_string()))
 }
 
-fn marker_in(entries: impl Iterator<Item = String>) -> EnvRead {
+fn marker_in(entries: impl Iterator<Item = String>) -> (EnvRead, bool) {
     let prefix = format!("{MARKER_VARIABLE}=");
+    let keep_entry = format!("{KEEP_VARIABLE}=1");
+    let mut marker = EnvRead::Absent;
+    let mut keep = false;
     for entry in entries {
         if let Some(value) = entry.strip_prefix(&prefix) {
-            return EnvRead::Value(value.to_string());
+            if marker == EnvRead::Absent {
+                marker = EnvRead::Value(value.to_string());
+            }
+        } else if entry == keep_entry {
+            keep = true;
         }
     }
-    EnvRead::Absent
+    (marker, keep)
 }
 
 pub struct Rule<'a> {
@@ -126,6 +146,9 @@ pub struct Rule<'a> {
     /// is re-parented to the wrapper too, and a new direct child of the
     /// wrapper without the run's marker cannot be told from it.
     pub prior_children: bool,
+    /// Under `Boundary::Recorded`: the processes recorded as the session's,
+    /// by pid and start time. `None` for `run`.
+    pub recorded: Option<&'a HashSet<(u32, u64)>>,
 }
 
 #[derive(Debug, Default)]
@@ -140,6 +163,9 @@ pub struct Found {
     /// orphans of those. Never ended; what hangs below them is not looked
     /// at.
     pub ambiguous: Vec<Proc>,
+    /// Under `Boundary::Recorded`: the session's processes the user keeps
+    /// on purpose, with why. Never ended, never in `ours`.
+    pub kept: Vec<(Proc, &'static str)>,
 }
 
 /// A marker belongs to the run when it is the run's id or a nested run's
@@ -229,8 +255,23 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
                 }
             }
         }
+        Boundary::Recorded => {
+            let none = HashSet::new();
+            let recorded = rule.recorded.unwrap_or(&none);
+            let ours = |s: &Seen| {
+                recorded.contains(&(s.proc.pid, s.proc.start_time))
+                    || matches!(&s.marker, EnvRead::Value(v) if owns(v, rule.run_id))
+            };
+            for s in after.iter().filter(|s| !excluded(s.proc.pid) && ours(s)) {
+                match kept_reason(s, after, &ours) {
+                    Some(reason) => found.kept.push((s.proc.clone(), reason)),
+                    None => found.ours.push(s.proc.clone()),
+                }
+            }
+        }
     }
     found.ours.sort_by_key(|p| p.pid);
+    found.kept.sort_by_key(|(p, _)| p.pid);
     found.by_place.sort_by_key(|p| p.pid);
     found.ambiguous.sort_by_key(|p| p.pid);
     found
@@ -255,6 +296,7 @@ mod tests {
             },
             uid: Some(501),
             marker,
+            keep: false,
         }
     }
 
@@ -267,6 +309,7 @@ mod tests {
             uid: 501,
             places,
             prior_children: false,
+            recorded: None,
         }
     }
 
@@ -445,6 +488,89 @@ mod tests {
         }
     }
 
+    fn recorded_rule<'a>(recorded: &'a HashSet<(u32, u64)>) -> Rule<'a> {
+        let mut r = rule(Boundary::Recorded, &[]);
+        r.recorded = Some(recorded);
+        r
+    }
+
+    #[test]
+    fn recorded_boundary_takes_recorded_and_marked() {
+        let after = vec![
+            seen(101, 1, 1001, EnvRead::Absent, "/"),
+            seen(102, 1, 1001, EnvRead::Value("ab12/3".into()), "/"),
+            seen(103, 1, 1001, EnvRead::Absent, "/"),
+            seen(104, 1, 1001, EnvRead::Unreadable, "/"),
+            seen(105, 1, 1001, EnvRead::Value("zz99".into()), "/"),
+        ];
+        let recorded: HashSet<(u32, u64)> = [(101, 1001)].into();
+        let found = classify(&HashSet::new(), &after, &recorded_rule(&recorded));
+        assert_eq!(pids(&found.ours), vec![101, 102]);
+        assert!(found.kept.is_empty());
+        assert!(found.by_place.is_empty());
+        assert_eq!(found.unattributed, 0);
+    }
+
+    #[test]
+    fn recorded_boundary_ignores_reused_pid() {
+        let after = vec![seen(10, 1, 6, EnvRead::Absent, "/")];
+        let recorded: HashSet<(u32, u64)> = [(10, 5)].into();
+        let found = classify(&HashSet::new(), &after, &recorded_rule(&recorded));
+        assert!(found.ours.is_empty(), "{:?}", found.ours);
+    }
+
+    #[test]
+    fn recorded_boundary_never_takes_the_wrapper_or_pid_1() {
+        let after = vec![
+            seen(1, 0, 1000, EnvRead::Value("ab12".into()), "/"),
+            seen(100, 1, 1000, EnvRead::Value("ab12".into()), "/"),
+            seen(101, 100, 1001, EnvRead::Value("ab12".into()), "/"),
+        ];
+        let recorded: HashSet<(u32, u64)> = [(1, 1000), (100, 1000)].into();
+        let found = classify(&HashSet::new(), &after, &recorded_rule(&recorded));
+        assert_eq!(pids(&found.ours), vec![101]);
+    }
+
+    #[test]
+    fn keep_variable_is_kept() {
+        let mut keep = seen(102, 1, 1001, EnvRead::Value("ab12".into()), "/");
+        keep.keep = true;
+        let after = vec![seen(101, 1, 1001, EnvRead::Value("ab12".into()), "/"), keep];
+        let recorded = HashSet::new();
+        let found = classify(&HashSet::new(), &after, &recorded_rule(&recorded));
+        assert_eq!(pids(&found.ours), vec![101]);
+        let kept: Vec<(u32, &str)> = found.kept.iter().map(|(p, r)| (p.pid, *r)).collect();
+        assert_eq!(kept, vec![(102, "started with AGENT_GC_KEEP=1")]);
+    }
+
+    /// `run` is unchanged: the keep rules belong to the recorded boundary.
+    #[test]
+    fn the_keep_rules_do_not_apply_to_run() {
+        let mut keep = seen(101, 100, 1001, EnvRead::Value("ab12".into()), "/");
+        keep.keep = true;
+        for boundary in [Boundary::Descendants, Boundary::Marker] {
+            let found = classify(&HashSet::new(), &[keep.clone()], &rule(boundary, &[]));
+            assert_eq!(pids(&found.ours), vec![101]);
+            assert!(found.kept.is_empty());
+        }
+    }
+
+    #[test]
+    fn keep_is_read_in_the_same_pass_as_the_marker() {
+        let read = |entries: &[&str]| marker_in(entries.iter().map(|e| e.to_string()));
+        assert_eq!(
+            read(&["AGENT_GC_RUN=w-1/2", "AGENT_GC_KEEP=1"]),
+            (EnvRead::Value("w-1/2".into()), true)
+        );
+        assert_eq!(
+            read(&["AGENT_GC_KEEP=1", "PATH=/bin"]),
+            (EnvRead::Absent, true)
+        );
+        assert_eq!(read(&["AGENT_GC_KEEP=0"]), (EnvRead::Absent, false));
+        assert_eq!(read(&["AGENT_GC_KEEP="]), (EnvRead::Absent, false));
+        assert_eq!(read(&["AGENT_GC_KEEPER=1"]), (EnvRead::Absent, false));
+    }
+
     #[test]
     fn descendants_boundary_takes_the_whole_tree_and_nothing_else() {
         let after = vec![
@@ -579,5 +705,40 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(read, Some(EnvRead::Value(marker)));
+    }
+
+    #[test]
+    fn system_table_reads_the_keep_variable_of_a_real_child() {
+        let marker = format!("k-{}", std::process::id());
+        let child = Guard(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::boundary::tests::sleeper_helper",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env(MARKER_VARIABLE, &marker)
+                .env(KEEP_VARIABLE, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let mut read = None;
+        for _ in 0..40 {
+            read = SystemRunTable
+                .snapshot()
+                .into_iter()
+                .find(|s| s.proc.pid == pid)
+                .map(|s| (s.marker, s.keep));
+            if read == Some((EnvRead::Value(marker.clone()), true)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(read, Some((EnvRead::Value(marker), true)));
     }
 }

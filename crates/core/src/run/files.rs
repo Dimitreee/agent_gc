@@ -718,6 +718,7 @@ mod tests {
             },
             uid: Some(0),
             marker,
+            keep: false,
         }
     }
 
