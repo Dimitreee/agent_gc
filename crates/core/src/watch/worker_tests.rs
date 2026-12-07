@@ -600,6 +600,57 @@ fn worktree_without_evidence_is_left_alone() {
     assert!(!ours.exists());
 }
 
+/// A server started with `&` inside a new worktree comes loose before any
+/// sample: never recorded, but its marker and working directory at finish
+/// are the evidence.
+#[test]
+fn a_marked_process_working_in_a_worktree_claims_it() {
+    let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
+    let f = fx();
+    let repo = project(&f);
+    let w = watch(&f, (DEAD, uniq()), Some(&repo), 1);
+    let _sweep = Sweep(state::marker(&w.id));
+    let wt = add_worktree(&repo, "served");
+    let marker = state::session_marker(&w.id, 1);
+    let ready = f.work.join("ready-served");
+    let status = Command::new("sh")
+        .args(["-c", &launch_leftover("sleep", &ready)])
+        .current_dir(&wt)
+        .env(MARKER_VARIABLE, &marker)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let server = helper_with(&marker, None);
+    assert!(state::recorded(&dir(&f), &w.id).is_empty());
+    let p = parts(&f);
+    let r = finish(&w, &host(&f, &p, &SystemRunTable, &|_, _| false));
+    assert_eq!(
+        worktree_items(&r),
+        vec![(wt.clone(), Outcome::Removed, None)],
+        "{r:?}"
+    );
+    assert!(!alive(server));
+    assert!(!wt.exists());
+}
+
+/// A transcript that cannot be read is reported, not silently skipped.
+#[test]
+fn an_unreadable_transcript_is_reported() {
+    let f = fx();
+    let w = watch(&f, (DEAD, uniq()), None, 1);
+    let missing = f.work.join("gone.jsonl");
+    state::add_session(&dir(&f), &w.id, "s1", Some(&missing)).unwrap();
+    let note = "commands you typed (the transcript could not be read)";
+    let p = parts(&f);
+    let h = host(&f, &p, &SystemRunTable, &|_, _| false);
+    partial_journaled(&w, 1, &h);
+    let r = finish(&w, &h);
+    assert!(r.not_checked.iter().any(|n| n == note), "{r:?}");
+    let all = p.store.journal_since(chrono::DateTime::UNIX_EPOCH);
+    let sum = all.iter().find(|e| e.action == "session").unwrap();
+    assert!(sum.detail.clone().unwrap().contains(note), "{sum:?}");
+}
+
 #[test]
 fn busy_worktree_is_deferred_then_decided_by_last_watch() {
     let f = fx();

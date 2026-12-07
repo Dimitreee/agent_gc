@@ -144,17 +144,24 @@ fn rule<'a>(
     }
 }
 
+/// What is not checked when a session's transcript cannot be read.
+const TRANSCRIPT_UNREAD: &str = "commands you typed (the transcript could not be read)";
+
 /// The commands typed with `!` in all the watch's sessions, read from
 /// their transcripts now: a session started or resumed since `w` was read
-/// counts too.
-fn typed(w: &Watch, h: &WorkerHost) -> Vec<String> {
+/// counts too. Also whether a known transcript could not be read.
+fn typed(w: &Watch, h: &WorkerHost) -> (Vec<String>, bool) {
     let now = state::get(&watches(h), &w.id);
     let sessions = now.as_ref().map_or(&w.sessions, |n| &n.sessions);
-    sessions
-        .iter()
-        .filter_map(|s| s.transcript.as_deref())
-        .flat_map(crate::run::keep::typed_commands)
-        .collect()
+    let mut out = Vec::new();
+    let mut unread = false;
+    for t in sessions.iter().filter_map(|s| s.transcript.as_deref()) {
+        match crate::run::keep::read_typed(t) {
+            Some(c) => out.extend(c),
+            None => unread = true,
+        }
+    }
+    (out, unread)
 }
 
 /// The temp dir of session `n`, as a run directory whose id is the
@@ -174,13 +181,18 @@ fn session_dir(run_base: &Path, w: &Watch, n: u32) -> files::RunDir {
 /// descendants of Claude Code any more; delete the session's temp dir when
 /// nothing of the session is left. Never touches anything else.
 pub fn partial(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
+    partial_noting(w, n, h).0
+}
+
+/// `partial`, and whether a transcript could not be read.
+fn partial_noting(w: &Watch, n: u32, h: &WorkerHost) -> (Vec<Item>, bool) {
     let marker = state::session_marker(&w.id, n);
     let none = HashSet::new();
     let table = Detached {
         table: h.table,
         claude: (w.claude_pid, w.claude_start),
     };
-    let typed = typed(w, h);
+    let (typed, unread) = typed(w, h);
     let rule = rule(w, &marker, &none, &[], &typed);
     let (mut items, _, _) = exec::end_processes(&table, &none, &rule, true, false);
     // A process of the session still there, under Claude Code too, keeps
@@ -193,7 +205,7 @@ pub fn partial(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
             .iter()
             .any(|s| matches!(&s.marker, EnvRead::Value(v) if owns(v, &marker)));
     items.extend(files::temp_item(&session_dir(h.run_base, w, n), true, left));
-    items
+    (items, unread)
 }
 
 /// One journal entry per item acted on or kept, then a summary.
@@ -263,7 +275,11 @@ fn verdict_label(v: crate::run::Verdict) -> String {
 
 /// `partial`, journaled.
 pub fn partial_journaled(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
-    let items = partial(w, n, h);
+    let (items, unread) = partial_noting(w, n, h);
+    let mut not_checked = vec!["everything else (decided when Claude Code exits)".to_string()];
+    if unread {
+        not_checked.push(TRANSCRIPT_UNREAD.to_string());
+    }
     let id = w
         .sessions
         .iter()
@@ -284,7 +300,7 @@ pub fn partial_journaled(w: &Watch, n: u32, h: &WorkerHost) -> Vec<Item> {
             "processes marked with the session".to_string(),
             "its temp dir".to_string(),
         ],
-        &["everything else (decided when Claude Code exits)".to_string()],
+        &not_checked,
     );
     items
 }
@@ -436,8 +452,19 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
         .chain(temps.iter().map(|t| t.root.clone()))
         .collect();
     let marker = state::marker(&w.id);
-    let typed = typed(w, h);
+    let (typed, unread) = typed(w, h);
     let rule = rule(w, &marker, &set, &places, &typed);
+    // A process of the watch that came loose before any sample (a server
+    // started with `&`) is not recorded: where it works now, read before
+    // anything is ended, is evidence too.
+    let cwds: Vec<PathBuf> = h
+        .table
+        .snapshot()
+        .iter()
+        .filter(|s| matches!(&s.marker, EnvRead::Value(v) if owns(v, &marker)))
+        .filter_map(|s| s.proc.cwd.as_deref().map(canonical))
+        .chain(cwds)
+        .collect();
     let claimed = |p: &Path| cwds.iter().any(|c| c.starts_with(p));
     let is_busy = |p: &Path| busy(h, &dir, &w.id, p);
     let a = after::after(&after::Leftovers {
@@ -474,6 +501,9 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
     }
     let mut not_checked = a.not_checked;
     not_checked.push("temp files of programs that ignore TMPDIR (macOS mktemp)".to_string());
+    if unread {
+        not_checked.push(TRANSCRIPT_UNREAD.to_string());
+    }
     let verdict = crate::run::verdict(&items, &a.unknown);
     let status = crate::run::exit_status(
         &crate::run::Ended::Exited(0),

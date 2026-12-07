@@ -561,6 +561,13 @@ mod tests {
         assert_eq!(created.iter().filter(|c| **c).count(), 1);
     }
 
+    /// A watch.json written before sessions had a transcript still loads.
+    #[test]
+    fn a_session_without_transcript_key_loads() {
+        let s: Session = serde_json::from_str(r#"{"session_id":"x","n":1,"ended":false}"#).unwrap();
+        assert_eq!(s.transcript, None);
+    }
+
     #[test]
     fn concurrent_add_session_gives_distinct_numbers() {
         let d = tempfile::tempdir().unwrap();

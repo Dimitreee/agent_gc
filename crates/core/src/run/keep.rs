@@ -76,18 +76,22 @@ pub fn kept_reason(
 /// skipped before parsing (transcripts reach hundreds of MB). An
 /// unreadable or missing file gives nothing.
 pub fn typed_commands(transcript: &Path) -> Vec<String> {
+    read_typed(transcript).unwrap_or_default()
+}
+
+/// `typed_commands`, with `None` when the transcript cannot be read.
+pub fn read_typed(transcript: &Path) -> Option<Vec<String>> {
     const OPEN: &str = "<bash-input>";
     const CLOSE: &str = "</bash-input>";
-    let Ok(file) = std::fs::File::open(transcript) else {
-        return Vec::new();
-    };
+    let file = std::fs::File::open(transcript).ok()?;
     let mut reader = std::io::BufReader::new(file);
     let mut out = Vec::new();
     let mut line = Vec::new();
     loop {
         line.clear();
         match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => return None,
             Ok(_) => {}
         }
         if !line.windows(OPEN.len()).any(|w| w == OPEN.as_bytes()) {
@@ -110,12 +114,13 @@ pub fn typed_commands(transcript: &Path) -> Vec<String> {
             out.push(command.to_string());
         }
     }
-    out
+    Some(out)
 }
 
 /// Whether `p` is what one of the `typed` commands started: its arguments
 /// (the program by its base name) are a contiguous run of the command's
-/// words, or the other way round. The command loses a trailing `&` and
+/// words (at least two of them: a bare `node` is in many commands), or the
+/// command's words are a contiguous run of its arguments. The command loses a trailing `&` and
 /// leading `nohup`, `exec` and `VAR=value` words. Only the matched process
 /// and what runs below it count: `npm run dev` does not match the
 /// `node …/npm-cli.js run dev` npm runs as.
@@ -127,7 +132,8 @@ fn typed_match(p: &Seen, typed: &[String]) -> bool {
     typed.iter().any(|t| {
         let command = words(command_words(t));
         !command.is_empty()
-            && (contains_run(&command, &process) || contains_run(&process, &command))
+            && ((process.len() >= 2 && contains_run(&command, &process))
+                || contains_run(&process, &command))
     })
 }
 
@@ -331,6 +337,8 @@ mod tests {
         std::fs::write(&t, lines.join("\n")).unwrap();
         assert_eq!(typed_commands(&t), vec!["python3 -m http.server 8766 &"]);
         assert!(typed_commands(&d.path().join("missing.jsonl")).is_empty());
+        assert_eq!(read_typed(&t).map(|v| v.len()), Some(1));
+        assert_eq!(read_typed(&d.path().join("missing.jsonl")), None);
     }
 
     #[test]
@@ -353,6 +361,11 @@ mod tests {
         assert!(!matches("sleep 100", ""));
         assert!(!matches("&", "sleep 100"));
         assert!(!matches("sleep 100", "sleep 1000"));
+        // A bare program name inside a longer typed command is no match.
+        assert!(!matches("cd app && node server.js &", "node"));
+        assert!(!matches("sleep 100", "sleep"));
+        // A typed bare program still matches that program.
+        assert!(matches("vim &", "/usr/bin/vim"));
     }
 
     #[test]

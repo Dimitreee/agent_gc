@@ -35,6 +35,7 @@ On `/clear` and `/resume` the session does not end, so only part of the cleanup 
 - macOS hides the environment of its own system programs, so `AGENT_GC_KEEP` and Agent GC's marker cannot be read for them.
 - The macOS `mktemp` ignores `TMPDIR`, so the files it makes cannot be attributed to a session.
 - MCP servers are found only through the process tree.
+- `!` commands are recognised by their words; one with quoted arguments containing spaces may not be. Use `AGENT_GC_KEEP=1` for that.
 
 Whatever cannot be checked is named in the result, not silently skipped.
 
