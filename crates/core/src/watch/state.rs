@@ -116,6 +116,28 @@ fn read_watch(folder: &Path) -> Option<Watch> {
 
 /// Creates the watch atomically (create_dir of its folder) or returns the
 /// existing one; bool = created now.
+/// A folder with no `watch.json` that is older than `STALE_EMPTY`: left by a
+/// creator that died. A younger one is never stale, however long we waited.
+fn is_stale(f: &Path) -> bool {
+    !f.join("watch.json").exists()
+        && fs::metadata(f)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age > STALE_EMPTY)
+}
+
+/// Remove a stale folder. Reclaiming is serialised by a lock and re-checks
+/// the folder under it, so a fresh folder made by another reclaimer is
+/// never removed.
+fn reclaim_stale(dir: &Path, f: &Path) -> Result<()> {
+    let _lock = lock(dir)?;
+    if is_stale(f) {
+        let _ = fs::remove_dir_all(f);
+    }
+    Ok(())
+}
+
 pub fn open_or_create(dir: &Path, w: Watch) -> Result<(Watch, bool)> {
     let f = folder(dir, &w.id)?;
     fs::DirBuilder::new()
@@ -133,25 +155,19 @@ pub fn open_or_create(dir: &Path, w: Watch) -> Result<(Watch, bool)> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // The creator may not have written the file yet.
+                let mut stale = false;
                 for _ in 0..200 {
                     if let Some(existing) = read_watch(&f) {
                         return Ok((existing, false));
                     }
-                    // A folder that stays empty and old was left by a creator
-                    // that died: replace it, once.
-                    let stale = !f.join("watch.json").exists()
-                        && fs::metadata(&f)
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| SystemTime::now().duration_since(t).ok())
-                            .is_some_and(|age| age > STALE_EMPTY);
-                    if stale {
+                    if is_stale(&f) {
+                        stale = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                if attempt == 0 && !f.join("watch.json").exists() {
-                    let _ = fs::remove_dir_all(&f);
+                if stale && attempt == 0 {
+                    reclaim_stale(dir, &f)?;
                     continue;
                 }
                 bail!("watch {} exists but cannot be read", w.id)
@@ -626,7 +642,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_create_leaves_no_folder() {
+    fn unusable_parent_is_an_error_and_leaves_nothing() {
         let d = tempfile::tempdir().unwrap();
         // Unwritable parent: creating the folder fails, nothing is left.
         let mut w = watch("1-1", None);
@@ -663,5 +679,34 @@ mod tests {
         open_or_create(d.path(), watch("3-3", None)).unwrap();
         fs::write(d.path().join("3-3/done"), "").unwrap();
         assert!(list(d.path()).is_empty());
+    }
+
+    #[test]
+    fn young_empty_watch_folder_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("1-1");
+        fs::create_dir(&f).unwrap();
+        assert!(open_or_create(d.path(), watch("1-1", None)).is_err());
+        assert!(f.is_dir());
+    }
+
+    #[test]
+    fn concurrent_stale_reclaim_creates_once() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("1-1");
+        fs::create_dir(&f).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(120);
+        fs::File::open(&f).unwrap().set_modified(old).unwrap();
+        let got: Vec<(Watch, bool)> = std::thread::scope(|s| {
+            (0..8)
+                .map(|_| s.spawn(|| open_or_create(d.path(), watch("1-1", None)).unwrap()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert_eq!(got.iter().filter(|g| g.1).count(), 1);
+        assert!(got.iter().all(|g| g.0.id == "1-1"));
+        assert_eq!(list(d.path()).len(), 1);
     }
 }
