@@ -591,13 +591,90 @@ fn worktree_without_evidence_is_left_alone() {
     worked_in(&f, &w, DEAD + 2, &ours);
     let p = parts(&f);
     let r = finish(&w, &host(&f, &p, &SystemRunTable, &|_, _| false));
+    // Final review I3: the one without evidence is not silent.
     assert_eq!(
         worktree_items(&r),
-        vec![(ours.clone(), Outcome::Removed, None)],
+        vec![
+            (ours.clone(), Outcome::Removed, None),
+            (
+                theirs.clone(),
+                Outcome::Left,
+                Some("nothing shows this session made it".to_string())
+            ),
+        ],
         "{r:?}"
     );
     assert!(theirs.is_dir());
     assert!(!ours.exists());
+}
+
+/// Final review I1: a process the user keeps, working inside a new
+/// worktree, protects it: the worktree is left, never moved.
+#[test]
+fn a_kept_process_working_in_a_worktree_protects_it() {
+    let _shared = DISPOSITIONS.read().unwrap_or_else(|e| e.into_inner());
+    let f = fx();
+    let repo = project(&f);
+    let w = watch(&f, (DEAD, uniq()), Some(&repo), 1);
+    let _sweep = Sweep(state::marker(&w.id));
+    let wt = add_worktree(&repo, "kept");
+    let marker = state::session_marker(&w.id, 1);
+    let ready = f.work.join("ready-kept");
+    let status = Command::new("sh")
+        .args(["-c", &launch_leftover("sleep", &ready)])
+        .current_dir(&wt)
+        .env(MARKER_VARIABLE, &marker)
+        .env(crate::run::boundary::KEEP_VARIABLE, "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let server = helper_with(&marker, None);
+    let p = parts(&f);
+    let r = finish(&w, &host(&f, &p, &SystemRunTable, &|_, _| false));
+    assert_eq!(
+        worktree_items(&r),
+        vec![(
+            wt.clone(),
+            Outcome::Left,
+            Some("a kept process is working in it".to_string())
+        )],
+        "{r:?}"
+    );
+    assert!(process_items(&r.items).contains(&(server, Outcome::Kept)));
+    assert!(alive(server));
+    assert!(wt.is_dir());
+}
+
+/// Final review M-a: when the worktree list cannot be read, the deferred
+/// worktrees stay deferred.
+#[test]
+fn deferred_worktrees_stay_when_the_list_cannot_be_read() {
+    let f = fx();
+    let not_a_repo = f.work.join("not-a-repo");
+    std::fs::create_dir(&not_a_repo).unwrap();
+    let x = f.work.join("x");
+    std::fs::create_dir(&x).unwrap();
+    state::defer_worktree(&dir(&f), &not_a_repo, &x).unwrap();
+    let p = parts(&f);
+    let h = host(&f, &p, &SystemRunTable, &|_, _| false);
+    let items = decide_deferred(&h, &dir(&f), "m", "me", &not_a_repo);
+    assert!(items.is_empty(), "{items:?}");
+    assert_eq!(state::deferred(&dir(&f), &not_a_repo), vec![x]);
+}
+
+/// Final review M-b: one read that misses Claude Code is not an exit; the
+/// stale pass looks again before finishing.
+#[test]
+fn stale_pass_looks_twice_before_finishing() {
+    let f = fx();
+    let w = watch(&f, (DEAD, uniq()), None, 1);
+    let p = parts(&f);
+    let reads = std::sync::atomic::AtomicUsize::new(0);
+    // Claude Code is missed by the first read only.
+    let flaky = |pid: u32, _: u64| pid == DEAD && reads.fetch_add(1, Ordering::SeqCst) > 0;
+    assert_eq!(finish_stale(&host(&f, &p, &SystemRunTable, &flaky)), 0);
+    assert!(state::get(&dir(&f), &w.id).is_some());
+    assert!(state::temp_dir(&f.runs, &w.id, 1).is_dir());
 }
 
 /// A server started with `&` inside a new worktree comes loose before any

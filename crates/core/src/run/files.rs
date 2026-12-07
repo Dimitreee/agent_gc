@@ -295,6 +295,12 @@ pub fn temp_item(dir: &RunDir, act: bool, process_left: bool) -> Option<Item> {
 /// Why a new worktree was left for another run or a live watch.
 pub const BUSY: &str = "another run is in progress; it may be that run's";
 
+/// Why a new worktree a watch has no evidence for was left.
+pub const UNCLAIMED: &str = "nothing shows this session made it";
+
+/// Why a new worktree a process kept on purpose works in was left.
+pub const KEPT_INSIDE: &str = "a kept process is working in it";
+
 /// What `new_worktrees` may consult besides the project.
 pub struct WorktreeContext<'a> {
     pub graveyard: &'a Graveyard,
@@ -306,8 +312,11 @@ pub struct WorktreeContext<'a> {
     /// The marker of this run.
     pub run_id: &'a str,
     pub wrapper: u32,
+    /// The pids of the run's processes kept on purpose (still in
+    /// `processes`): one working inside a new worktree protects it.
+    pub kept: &'a [u32],
     /// Which new worktrees are this caller's to consider; `None`: every
-    /// one. An unclaimed one gives no item and is not touched.
+    /// one. An unclaimed one is left, reported (`UNCLAIMED`), not touched.
     pub claimed: Option<&'a dyn Fn(&Path) -> bool>,
     /// Whether another run or a live watch may own a new worktree of this
     /// project (the argument).
@@ -346,8 +355,20 @@ fn a_stranger_works_in(c: &WorktreeContext, path: &Path) -> bool {
     })
 }
 
-/// New linked worktrees, and what happens to each, in this order: locked,
-/// holding work, a process of someone else working in it: left; another
+/// Whether a process of this run kept on purpose works inside `path`.
+fn a_kept_process_works_in(c: &WorktreeContext, path: &Path) -> bool {
+    c.processes.iter().any(|s| {
+        c.kept.contains(&s.proc.pid)
+            && s.proc
+                .cwd
+                .as_ref()
+                .is_some_and(|cwd| canonical(cwd).starts_with(path))
+    })
+}
+
+/// New linked worktrees, and what happens to each, in this order:
+/// unclaimed (a watch without evidence), locked, holding work, a process
+/// of someone else or one kept on purpose working in it: left; another
 /// run in progress in the same base, an outer run included: left, since it
 /// may be that run's; report mode: left; otherwise moved into the
 /// graveyard, the same way the cleaner does it. One on another file system than the graveyard is left
@@ -371,18 +392,22 @@ pub fn new_worktrees(b: &Before, c: &WorktreeContext) -> Vec<Item> {
             continue;
         }
         let path = canonical(&w.path);
-        if !path.exists() || c.claimed.is_some_and(|claimed| !claimed(&path)) {
+        if !path.exists() {
             continue;
         }
         let bytes = disk_usage(&path);
         let left = |reason: &str| (Outcome::Left, None, Some(reason.to_string()));
         // The check for work sits right next to the move.
-        let (outcome, error, reason) = if w.locked {
+        let (outcome, error, reason) = if c.claimed.is_some_and(|claimed| !claimed(&path)) {
+            left(UNCLAIMED)
+        } else if w.locked {
             left("locked")
         } else if holds_work(&path) {
             left("has work that exists nowhere else")
         } else if a_stranger_works_in(c, &path) {
             left("a process is working in it")
+        } else if a_kept_process_works_in(c, &path) {
+            left(KEPT_INSIDE)
         } else if *other_run.get_or_insert_with(|| (c.busy)(project)) {
             left(BUSY)
         } else if !c.act {
@@ -706,6 +731,7 @@ mod tests {
             processes: &[],
             run_id: "ab12cd34",
             wrapper: 1,
+            kept: &[],
             claimed: None,
             busy: &|_| false,
         }
@@ -797,6 +823,23 @@ mod tests {
         let item = only(new_worktrees(&b, &c));
         assert_eq!(item.outcome, Outcome::Removed, "{item:?}");
         assert!(!wt.exists());
+    }
+
+    #[test]
+    fn a_kept_process_of_this_run_working_in_a_new_worktree_keeps_it() {
+        let (_t, b, wt) = with_a_new_worktree();
+        let (_g, graveyard) = graveyard();
+        let processes = [seen_in(&wt, EnvRead::Value("ab12cd34".into()))];
+        let kept = [processes[0].proc.pid];
+        let c = WorktreeContext {
+            processes: &processes,
+            kept: &kept,
+            ..context(&graveyard, true)
+        };
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Left, "{item:?}");
+        assert_eq!(item.reason.as_deref(), Some(KEPT_INSIDE));
+        assert!(wt.exists());
     }
 
     #[test]
@@ -960,14 +1003,16 @@ mod tests {
     }
 
     #[test]
-    fn unclaimed_new_worktree_is_not_considered() {
+    fn unclaimed_new_worktree_is_reported_and_left() {
         let (_t, b, wt) = with_a_new_worktree();
         let (_g, graveyard) = graveyard();
         let c = WorktreeContext {
             claimed: Some(&|_| false),
             ..context(&graveyard, true)
         };
-        assert!(new_worktrees(&b, &c).is_empty());
+        let item = only(new_worktrees(&b, &c));
+        assert_eq!(item.outcome, Outcome::Left);
+        assert_eq!(item.reason.as_deref(), Some(UNCLAIMED));
         assert!(wt.exists());
         assert!(graveyard.list().is_empty());
     }

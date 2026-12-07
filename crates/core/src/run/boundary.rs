@@ -227,6 +227,29 @@ pub fn platform_boundary() -> Boundary {
     }
 }
 
+/// A process whose environment cannot be read (a macOS system binary): a
+/// newcomer of the user is found by place when it works inside a run
+/// place, else counted; never ended. Shared by the marker and the
+/// recorded boundary.
+fn unreadable_newcomer(found: &mut Found, before: &HashSet<(u32, u64)>, s: &Seen, rule: &Rule) {
+    let new = !before.contains(&(s.proc.pid, s.proc.start_time))
+        && s.proc.start_time >= rule.started
+        && s.uid == Some(rule.uid);
+    if !new {
+        return;
+    }
+    let inside = s
+        .proc
+        .cwd
+        .as_ref()
+        .is_some_and(|c| rule.places.iter().any(|p| c.starts_with(p)));
+    if inside {
+        found.by_place.push(s.proc.clone());
+    } else {
+        found.unattributed += 1;
+    }
+}
+
 pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Found {
     let mut found = Found::default();
     let excluded = |pid: u32| pid == 0 || pid == 1 || pid == rule.wrapper;
@@ -274,24 +297,7 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
             for s in after.iter().filter(|s| !excluded(s.proc.pid)) {
                 match &s.marker {
                     EnvRead::Value(v) if owns(v, rule.run_id) => found.ours.push(s.proc.clone()),
-                    EnvRead::Unreadable => {
-                        let new = !before.contains(&(s.proc.pid, s.proc.start_time))
-                            && s.proc.start_time >= rule.started
-                            && s.uid == Some(rule.uid);
-                        if !new {
-                            continue;
-                        }
-                        let inside = s
-                            .proc
-                            .cwd
-                            .as_ref()
-                            .is_some_and(|c| rule.places.iter().any(|p| c.starts_with(p)));
-                        if inside {
-                            found.by_place.push(s.proc.clone());
-                        } else {
-                            found.unattributed += 1;
-                        }
-                    }
+                    EnvRead::Unreadable => unreadable_newcomer(&mut found, before, s, rule),
                     _ => {}
                 }
             }
@@ -306,10 +312,14 @@ pub fn classify(before: &HashSet<(u32, u64)>, after: &[Seen], rule: &Rule) -> Fo
             let sessions = |s: &Seen| {
                 ours(s) || hidden_multiplexer(s, after, rule.started, rule.claude, &marked)
             };
-            for s in after.iter().filter(|s| !excluded(s.proc.pid) && ours(s)) {
-                match kept_reason(s, after, &sessions, rule.typed) {
-                    Some(reason) => found.kept.push((s.proc.clone(), reason)),
-                    None => found.ours.push(s.proc.clone()),
+            for s in after.iter().filter(|s| !excluded(s.proc.pid)) {
+                if ours(s) {
+                    match kept_reason(s, after, &sessions, rule.typed) {
+                        Some(reason) => found.kept.push((s.proc.clone(), reason)),
+                        None => found.ours.push(s.proc.clone()),
+                    }
+                } else if s.marker == EnvRead::Unreadable {
+                    unreadable_newcomer(&mut found, before, s, rule);
                 }
             }
         }
@@ -554,7 +564,33 @@ mod tests {
         assert_eq!(pids(&found.ours), vec![101, 102]);
         assert!(found.kept.is_empty());
         assert!(found.by_place.is_empty());
-        assert_eq!(found.unattributed, 0);
+        // 104: unreadable, new, outside every place.
+        assert_eq!(found.unattributed, 1);
+    }
+
+    /// Final review I2: as under the marker boundary, a newcomer whose
+    /// environment cannot be read is found by place and reported, or
+    /// counted; one from before Claude Code started, or of another user,
+    /// is not looked at.
+    #[test]
+    fn recorded_boundary_finds_unreadable_newcomers_by_place() {
+        let places = vec![PathBuf::from("/proj")];
+        let mut other_user = seen(204, 1, 1001, EnvRead::Unreadable, "/proj");
+        other_user.uid = Some(0);
+        let after = vec![
+            seen(201, 1, 1001, EnvRead::Unreadable, "/proj/sub"),
+            seen(202, 1, 1001, EnvRead::Unreadable, "/elsewhere"),
+            seen(203, 1, 999, EnvRead::Unreadable, "/proj"),
+            other_user,
+            seen(205, 1, 1001, EnvRead::Unreadable, "/proj"),
+        ];
+        let recorded: HashSet<(u32, u64)> = [(205, 1001)].into();
+        let mut r = recorded_rule(&recorded);
+        r.places = &places;
+        let found = classify(&HashSet::new(), &after, &r);
+        assert_eq!(pids(&found.ours), vec![205]);
+        assert_eq!(pids(&found.by_place), vec![201]);
+        assert_eq!(found.unattributed, 1);
     }
 
     #[test]

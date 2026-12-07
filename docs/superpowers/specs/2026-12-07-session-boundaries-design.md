@@ -115,12 +115,11 @@ errors only to the journal). It:
    it starts, carries the marker and writes temp files where the watch
    holds them. Existing `AGENT_GC_RUN` (from an outer `run`) is never
    overwritten — the hook already stopped in that case.
-4. Makes sure someone will act at the end: if the background service
-   (`auto`) is running, it hands the watch to it (a file in the watch
-   directory is enough; the service picks up new watches); otherwise it
-   starts one detached `agent-gc watch <id>` worker (setsid, no terminal,
-   stdio to /dev/null), at most one per watch, guarded by the same owner
-   file `run` uses.
+4. Makes sure someone will act at the end: the hook always starts one
+   detached `agent-gc watch <id>` worker (setsid, no terminal, stdio to
+   /dev/null), at most one per watch, guarded by the same owner file `run`
+   uses. `auto` is only the backstop that finishes watches whose worker and
+   Claude Code are both gone.
 5. "Before": the worker (or service) also finishes any watch whose process
    is gone and that was never acted on (machine slept, worker killed).
    That is the "before" cleanup: leftovers of earlier sessions, found by

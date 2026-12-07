@@ -368,7 +368,8 @@ fn busy(h: &WorkerHost, dir: &Path, me: &str, project: &Path) -> bool {
 
 /// Worktrees deferred by earlier watches of the project, decided by the
 /// same rules. They stay in the list until decided: one left busy stays
-/// deferred, every other one is forgotten.
+/// deferred, every other one is forgotten. When the worktree list cannot
+/// be read, nothing is decided and they all stay.
 fn decide_deferred(
     h: &WorkerHost,
     dir: &Path,
@@ -381,6 +382,10 @@ fn decide_deferred(
         return vec![];
     }
     let rows = crate::worktrees::list(project);
+    // Unreadable now: nothing can be decided, and they all stay deferred.
+    if rows.is_empty() {
+        return vec![];
+    }
     // Everything listed now except the deferred ones is "before": only
     // those can come out as new.
     let worktrees = rows
@@ -390,7 +395,7 @@ fn decide_deferred(
         .collect();
     let before = files::Before {
         project: Some(project.to_path_buf()),
-        worktrees: (!rows.is_empty()).then_some(worktrees),
+        worktrees: Some(worktrees),
         caches: BTreeSet::new(),
     };
     let last = h.table.snapshot();
@@ -405,6 +410,9 @@ fn decide_deferred(
             processes: &last,
             run_id: marker,
             wrapper: 0,
+            // A kept process of another watch has that watch's marker:
+            // it is a stranger here and protects the worktree anyway.
+            kept: &[],
             claimed: Some(&claimed),
             busy: &busy,
         },
@@ -425,9 +433,14 @@ fn is_busy_worktree(i: &Item) -> bool {
     i.kind == Kind::Worktree && i.reason.as_deref() == Some(files::BUSY)
 }
 
+fn is_unclaimed_worktree(i: &Item) -> bool {
+    i.kind == Kind::Worktree && i.reason.as_deref() == Some(files::UNCLAIMED)
+}
+
 /// Claude Code has exited: `run::after` with the recorded boundary and
 /// this watch's marker. A new worktree is the watch's only with evidence
-/// (a recorded descendant worked in it); one left because the project is
+/// (a recorded descendant worked in it); one without is left and reported
+/// (`files::UNCLAIMED`), and one a kept process works in is left too. One left because the project is
 /// busy (another live watch there, a run in progress) is deferred, and a
 /// later finish in the project decides it once nothing is busy.
 pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
@@ -484,9 +497,15 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
     });
     let mut items = a.items;
     if let Some(project) = &w.before.project {
+        // A deferred worktree is another watch's, waiting to be decided:
+        // not reported as one this watch has no evidence for.
+        let deferred = state::deferred(&dir, project);
+        items.retain(|i| {
+            !(is_unclaimed_worktree(i) && i.path.as_ref().is_some_and(|p| deferred.contains(p)))
+        });
         if !busy(h, &dir, &w.id, project) {
-            let mine: Vec<PathBuf> = items.iter().filter_map(|i| i.path.clone()).collect();
             let theirs = decide_deferred(h, &dir, &marker, &w.id, project);
+            let mine: Vec<PathBuf> = items.iter().filter_map(|i| i.path.clone()).collect();
             items.extend(
                 theirs
                     .into_iter()
@@ -531,6 +550,9 @@ pub fn finish(w: &Watch, h: &WorkerHost) -> Report {
     }
 }
 
+/// The pause before the stale pass looks again whether Claude Code is gone.
+const RECHECK: Duration = Duration::from_millis(100);
+
 /// Every unfinished watch whose Claude Code is gone and whose worker is
 /// gone too (machine slept, worker killed) is finished and marked done.
 /// Returns how many. A folder marked done but not moved (a worker died in
@@ -546,6 +568,12 @@ pub fn finish_stale(h: &WorkerHost) -> usize {
     for w in state::list(&dir) {
         if (h.alive)(w.claude_pid, w.claude_start)
             || state::read_owner(&dir, &w.id).is_some_and(|(p, s)| (h.alive)(p, s))
+        {
+            continue;
+        }
+        // One read that missed it is not an exit (as in the worker loop).
+        std::thread::sleep(RECHECK);
+        if (h.alive)(w.claude_pid, w.claude_start)
             || !state::take_ownership(&dir, &w.id, me, start, h.alive).unwrap_or(false)
         {
             continue;

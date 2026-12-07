@@ -17,6 +17,11 @@ agent-gc hooks off     # removes the hooks; sessions already watched still finis
 
 The same rules as [agent-gc run](/agent_gc/features/run/): processes the session started are ended, its temp files are deleted, new empty worktrees are quarantined (restorable with `agent-gc restore`). A worktree is only touched where the session worked in it.
 
+A new worktree is left, and reported with why, when:
+
+- nothing shows this session made it: no process of the session was seen working in it;
+- a kept process is working in it: something kept (see below) still runs inside it.
+
 ## What is kept, and reported
 
 - Processes started with `AGENT_GC_KEEP=1`.
@@ -32,7 +37,7 @@ On `/clear` and `/resume` the session does not end, so only part of the cleanup 
 
 ## Limits
 
-- macOS hides the environment of its own system programs, so `AGENT_GC_KEEP` and Agent GC's marker cannot be read for them.
+- macOS hides the environment of its own system programs, so `AGENT_GC_KEEP` and Agent GC's marker cannot be read for them. One started during the session in the project or its temp dir is found by place and reported, never ended.
 - The macOS `mktemp` ignores `TMPDIR`, so the files it makes cannot be attributed to a session.
 - MCP servers are found only through the process tree.
 - `!` commands are recognised by their words; one with quoted arguments containing spaces may not be. Use `AGENT_GC_KEEP=1` for that.

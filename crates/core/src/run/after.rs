@@ -80,6 +80,12 @@ pub fn after(l: &Leftovers) -> After {
         }
         items.extend(temp);
     }
+    // A process kept on purpose protects a new worktree it works in.
+    let kept: Vec<u32> = items
+        .iter()
+        .filter(|i| i.kind == Kind::Process && i.outcome == Outcome::Kept)
+        .filter_map(|i| i.pid)
+        .collect();
     items.extend(files::new_worktrees(
         l.before,
         &files::WorktreeContext {
@@ -89,6 +95,7 @@ pub fn after(l: &Leftovers) -> After {
             processes: &last,
             run_id: l.rule.run_id,
             wrapper: l.wrapper,
+            kept: &kept,
             claimed: l.claimed,
             busy: l.busy,
         },
