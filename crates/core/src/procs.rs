@@ -425,6 +425,79 @@ pub fn terminate(t: &dyn ProcessTable, pid: u32, start_time: u64) -> Result<&'st
     Ok("killed (SIGKILL after 5 s)")
 }
 
+/// The TCP ports a process listens on, sorted. Any failure gives an empty
+/// list.
+#[cfg(target_os = "linux")]
+pub fn listening_ports(pid: u32) -> Vec<u16> {
+    use std::collections::HashSet;
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return vec![];
+    };
+    let inodes: HashSet<u64> = entries
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter_map(|target| {
+            let t = target.to_str()?;
+            t.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()
+        })
+        .collect();
+    let mut ports: Vec<u16> = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .flat_map(|text| parse_proc_net_listening(&text))
+        .filter(|(inode, _)| inodes.contains(inode))
+        .map(|(_, port)| port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
+/// The TCP ports a process listens on, sorted. Any failure gives an empty
+/// list.
+#[cfg(not(target_os = "linux"))]
+pub fn listening_ports(pid: u32) -> Vec<u16> {
+    let pid = pid.to_string();
+    match std::process::Command::new("lsof")
+        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN", "-Fn"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) => parse_lsof_ports(&String::from_utf8_lossy(&out.stdout)),
+        Err(_) => vec![],
+    }
+}
+
+/// `(socket inode, local port)` of every listening row (state `0A`) of
+/// `/proc/net/tcp` or `/proc/net/tcp6`.
+pub fn parse_proc_net_listening(text: &str) -> Vec<(u64, u16)> {
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.get(3) != Some(&"0A") {
+                return None;
+            }
+            let (_, port) = fields.get(1)?.rsplit_once(':')?;
+            let port = u16::from_str_radix(port, 16).ok()?;
+            let inode = fields.get(9)?.parse().ok()?;
+            Some((inode, port))
+        })
+        .collect()
+}
+
+/// The ports in `lsof -Fn` output (`n*:8000`, `n127.0.0.1:8000`,
+/// `n[::1]:8000`), sorted and without repeats.
+pub fn parse_lsof_ports(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix('n')?.rsplit_once(':')?.1.parse().ok())
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
+}
+
 /// One process as the ancestry walk needs it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ancestor {
@@ -683,6 +756,31 @@ mod tests {
         for (config, process) in no {
             assert!(!runs_hook(config, process, home), "{config} vs {process}");
         }
+    }
+
+    #[test]
+    fn parses_listening_rows() {
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 41234 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:0050 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 41235 1 0000000000000000 20 4 30 10 -1
+   2: 00000000000000000000000000000000:0BB8 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000 0 41236 1 0 100 0 0 10 0
+";
+        assert_eq!(
+            parse_proc_net_listening(tcp),
+            vec![(41234, 8000), (41236, 3000)]
+        );
+        assert!(parse_proc_net_listening("garbage\n1: x").is_empty());
+        let lsof = "p48211\nf5\nn*:8000\nf6\nn127.0.0.1:9000\nf7\nn[::1]:8000\nnbad\n";
+        assert_eq!(parse_lsof_ports(lsof), vec![8000, 9000]);
+        assert!(parse_lsof_ports("").is_empty());
+    }
+
+    #[test]
+    fn listening_ports_sees_a_real_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(listening_ports(std::process::id()).contains(&port));
+        assert!(listening_ports(u32::MAX).is_empty());
     }
 
     #[test]

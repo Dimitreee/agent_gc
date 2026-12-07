@@ -20,6 +20,22 @@ agent-gc scan --json
 
 Start cost per installation, the heaviest sources with notes, what could be cleaned, what was switched off automatically (with restore ids) and, inside a repository with a budget file, its repo budget line. Changes no config and removes nothing. To size MCP servers it starts your configured stdio servers it has not counted in the last 24 hours; a repository's `.mcp.json` servers only in a folder you trusted in Claude Code.
 
+## agent-gc run
+
+```
+agent-gc run [options] -- <command> [arguments]
+
+Run an agent and leave the place clean after it.
+
+  --mode clean|strict|report   what to do with what the run left (default: clean)
+  --unknown fail|warn          when something could not be checked (default: fail in CI)
+  --timeout <duration>         end the command after this long: 90s, 15m, 2h
+  --report <file>              write the report as JSON
+  --quiet                      print nothing when the place is clean
+```
+
+Runs the command, removes what it left behind according to the mode and reports on standard error; nothing is printed on standard output. Exit status: the agent's own when it is not zero (128 + the signal's number when it was ended by a signal); otherwise 0, or 90 / 91 when the place is not clean by the mode's rule (never in `report` mode); 124 when `--timeout` was reached; 126 / 127 when the command cannot be started; 125 for the wrapper's own errors (a bad option, no command, a bad `[run]` table, a report file that cannot be written, this last one only when the status would otherwise be 0), and 125 when the exit status of the command was lost. Options are read only before `--`. See [agent-gc run](/agent_gc/features/run/).
+
 ## agent-gc clean
 
 ```sh

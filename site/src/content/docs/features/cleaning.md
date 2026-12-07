@@ -4,6 +4,8 @@ description: "What Agent GC removes and switches off on its own, and what it nev
 ---
 
 
+This page is about cleaning in the background, on a machine where agents come and go. To clean up after one run of an agent, in CI or by hand, see [agent-gc run](/agent_gc/features/run/).
+
 On first launch it only shows what it *could* clean. Nothing is removed or switched off until you confirm automatic cleaning once: **Clean automatically** in the app or the TUI, `agent-gc clean --yes` or `agent-gc auto on`. That one-time confirmation is what these docs call **automatic mode**; it covers both lists below. After that it collects as things happen — an agent exiting, files settling, an object reaching its age — and at least daily; it removes only:
 
 | What | When |

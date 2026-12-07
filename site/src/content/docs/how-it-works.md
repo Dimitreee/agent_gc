@@ -14,9 +14,11 @@ Agent GC treats the second problem as garbage collection, with vocabulary borrow
 - a runtime's mutator cooperates with its collector (barriers run on every pointer write); coding agents do not, so Agent GC can only observe them from outside and re-check its facts right before acting;
 - that cannot close every race, so the real safety guarantee is elsewhere: nothing is freed immediately. Everything goes through a quarantine from which it can be restored. A language runtime has no equivalent of an undoable free.
 
-§11 maps each borrowed term to the mechanism it stands for here.
+§12 maps each borrowed term to the mechanism it stands for here.
 
 For the first problem it measures the real start cost of each session from the agent's own transcripts, and offers a reversible switch for every source of that context.
+
+The collector works from what it recognises. `agent-gc run` (§9) starts from the other end: it starts the agent's command itself, compares the place before and after, and so can say whether that run left it clean.
 
 This document explains the model, the rules, the safety argument and how we test it.
 
@@ -256,12 +258,29 @@ A repository can set `max_start_tokens` in `.agent-gc.toml`. Sessions are attrib
 
 The result is a warning, never a lever: it appears in `scan`, in the tray (repositories seen in transcripts of the last 30 days, the budget file read before any transcript is opened), in `agent-gc budget repo`, and at session start through the opt-in hook, which reads `cwd` and `transcript_path` from its stdin. The hook runs before every session, so it takes a cheap path: only its own installation, only the repository's own transcripts (other project folders only when an earlier full run learnt they hold its sessions), cached MCP probe results only (nothing is started; an unprobed server counts its config length or nothing), and no calibration against the whole installation. `scan` and `budget repo` do the full sizing, and `scan` sizes each installation once for all the repositories it reports. Nothing is blocked or switched off, because the sources it would remove are shared with every other repository.
 
-## 9. Evaluation
+## 9. One run: `agent-gc run`
+
+The collector of §3–§7 has to prove, object by object, that something is an agent's leftover. A wrapper around the agent's command does not: it was there when the run started, so what is new and belongs to the run is a leftover. That is what lets it report on a whole run and not on single objects.
+
+- **Before and after.** Before the command starts, the wrapper records the process table, the project's worktrees and its tagged build caches. Afterwards it compares. What was there before is never the run's.
+- **The boundary is held from outside.** The wrapper does not depend on the agent's hooks or transcripts, so it works for any command, and when the agent is killed. A process group does not hold a run: in a measured `claude -p` run every shell command got a group of its own, and processes started with `nohup` or `setsid` outlived the agent with parent 1.
+  - On Linux the wrapper makes itself the reaper of its orphaned descendants (`PR_SET_CHILD_SUBREAPER`). A process that detaches is re-parented to the wrapper and stays its descendant. This needs no privileges and no writable cgroup, so it works in a plain container.
+  - Elsewhere, and when the wrapper is pid 1, the command gets a marker in its environment (`AGENT_GC_RUN`) that everything it starts inherits; the marker is read back from the process table. macOS hides the environment of its system programs, so those are found by the directory they work in and reported, never ended.
+- **Exact, or only reported.** A process is ended only when it is a descendant of the wrapper or carries the run's marker, and its identity (pid and start time) is checked before every signal. What is attributed by weaker evidence is reported as left.
+- **Temp files have one place.** The command runs with `TMPDIR` and `CLAUDE_CODE_TMPDIR` pointing into a directory the wrapper made, so what is in it is the run's without a comparison. It is deleted after the processes are gone.
+- **Worktrees go through the same quarantine.** A new worktree with no work in it is moved to the graveyard of §6 and can be restored; one that holds work, is locked, or may belong to someone else stays and is reported.
+- **"Clean" is never said about what was not looked at.** Every report lists what was checked and what was not. A check that could not be made gives the verdict `unknown`, and in CI a failing exit status.
+
+The result of the work (commits, branches, files in the project) is never removed. The rules, the modes and the exit statuses are on the [agent-gc run](/agent_gc/features/run/) page.
+
+## 10. Evaluation
 
 **Unit and integration tests.**
-- 293 Rust tests and 16 UI tests.
+- 954 Rust tests and 16 UI tests.
 - Every v1 rule kept its test through the migration from five ad-hoc collectors to heaps. Each migration step had to produce the same garbage as the code it replaced, and on the author's machine the old and new versions found the same set.
 - Each fix found in review has a test that we checked fails without the fix.
+
+**`agent-gc run`.** Its tests start real processes: a leftover that detaches, one that clears its environment (Linux), a service started before the wrapper (which must survive), signals passed to the command, a timeout. The Linux boundary is tested through the built binary, in a container, and once as pid 1; the marker boundary on macOS, including a real `claude -p` run. A hosted CI runner has not been measured yet.
 
 **End-to-end scenario** (`tests/e2e.sh`, 50 checks). It runs on a generated home directory with real binaries, real processes and real git:
 - confirmation gating;
@@ -280,15 +299,16 @@ The result is a warning, never a lever: it appears in `scan`, in the tray (repos
 
 **Conservatism observed in practice.** During the end-to-end run, a real agent session that had been running for five days on the same machine correctly kept a five-day-old temp directory alive through the epoch rule. The test had to age the directory to 60 days to see it collected.
 
-## 10. Limitations
+## 11. Limitations
 
 - **Claude Code, Codex CLI and Hermes Agent.** Cursor and Gemini CLI fit the same model as additional modules. For Hermes, whose `state.db` only keeps per-session totals, the start cost is measured from sessions caught at their first request by the background service (see [Supported agents](/agent_gc/features/agents/#hermes-agent)). For Codex, Agent GC measures the start cost from the first model request of each interactive rollout, lists `AGENTS.md`, skills and MCP servers (switching servers with Codex's own `enabled = false`), and recognises its MCP helpers as orphans. Codex keeps sessions without a retention setting, so they are the user's history and are not collected.
 - **Agent memory is not collected.** That includes `memory/`, claude-mem and Codex memories: deleting a memory is irreversible, and its value cannot be judged by a rule.
 - **Orphan detection is deliberately narrow.** A process is taken only if Agent GC saw it under an agent (a direct child, or inside the subtree of a configured MCP server, which covers servers started through `npx` or `uvx`), or it runs a configured MCP command, or descends from one that was orphaned. Identity is pid plus start time, never a name pattern. Processes under the agent's shells (dev servers started through the Bash tool) are the user's and are never recorded. Each process is suspended and ended on its own, never through a process group. Helpers that fit none of this are left alone.
 - **Context sources are switched off automatically only in a narrow case.** Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Hooks are excluded, because a hook's position in the list is its identity and it can hold a safety check. Nothing is switched off while any agent runs, when `settings.json` or the transcripts cannot be read, or when Claude Code keeps transcripts for fewer than 30 days (`cleanupPeriodDays` < 30), since non-use cannot then be proven. Sources installed or first seen less than 30 days ago are not unused, and anything in a repository (`CLAUDE.md`, repo skills, `.mcp.json`) is the team's and untouched. Codex is not covered yet.
+- **`agent-gc run` sees what it holds.** Files written outside the project, shared stores (Docker, package caches) and what the run started through a daemon that was already running are not looked at, and the report says so. On macOS a leftover started through a system program is reported, not ended ([What it does not see](/agent_gc/features/run/#what-it-does-not-see)).
 - **macOS and Linux only.**
 
-## 11. Related work
+## 12. Related work
 
 **Disk and process cleanup for coding agents.** We read the code and documentation of five open-source tools (December 2026):
 
@@ -308,6 +328,8 @@ Agent GC differs in five ways:
 - **Event-driven.** Helpers are suspended seconds after their agent exits, not on the next timer.
 
 Agent GC does not collect build output, `node_modules` or package caches; aigc and agent-cleanup do, and they complement it.
+
+**General cleaners.** Mole and similar tools clean the machine: caches, logs, what applications leave. Agent GC keeps no catalogue of cache paths; what it knows is which session or run made something. The two complement each other.
 
 **Context-window garbage collection** is a different problem: what to drop from a *running* conversation.
 - [Self-GC](https://arxiv.org/abs/2607.00692) (Xiaohongshu, July 2026) lets a planner model fold, mask or prune spans. It commits only at turn boundaries, so the prompt cache is not broken mid-turn. It pruned 44 % of input tokens with 85 % "no impact" on a hard set, where rule-based baselines pruned more but kept less. A fold keeps the exact payload outside the context behind a pointer.
@@ -336,6 +358,6 @@ Agent GC works one level earlier: what gets *loaded* before the conversation sta
 
 The main departure is that "free" means "quarantine" here, because a mistaken free deletes a person's work, not a few bytes of heap. That quarantine, not the re-check, is the core of the safety argument.
 
-## 12. Source
+## 13. Source
 
-The code is at [github.com/Dimitreee/agent_gc](https://github.com/Dimitreee/agent_gc). The collector lives in `crates/core/src/gc/`, live mode in `crates/core/src/live/`, and the design documents in `docs/superpowers/specs/`.
+The code is at [github.com/Dimitreee/agent_gc](https://github.com/Dimitreee/agent_gc). The collector lives in `crates/core/src/gc/`, live mode in `crates/core/src/live/`, `agent-gc run` in `crates/core/src/run/`, and the design documents in `docs/superpowers/specs/`.
