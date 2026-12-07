@@ -71,7 +71,7 @@ fn is_codex(p: &Proc) -> bool {
     base == "codex" || p.name == "codex" || p.cmdline.contains("@openai/codex")
 }
 
-fn is_claude(p: &Proc) -> bool {
+pub(crate) fn is_claude(p: &Proc) -> bool {
     procs::is_agent(p) && !is_codex(p)
 }
 
@@ -101,14 +101,33 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The watch a session marker (`w-<id>/<n>`) names; `None` for anything
+/// else, a run's marker or one nested in a watch's included.
+fn watch_of(marker: &str) -> Option<&str> {
+    let (id, n) = marker.strip_prefix("w-")?.split_once('/')?;
+    let valid = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    (valid && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
 pub fn session_start(i: &HookInput, h: &HookHost) -> Result<StartOutcome> {
-    if h.env.get("AGENT_GC_RUN").is_some_and(|v| !v.is_empty()) {
-        return Ok(StartOutcome::Skipped("inside agent-gc run"));
-    }
+    let inherited = h.env.get("AGENT_GC_RUN").filter(|v| !v.is_empty());
+    // A run's marker is never overwritten. A watch's is only when it is
+    // another Claude Code's: one started from inside a watched session
+    // (in a kept `!tmux`, a terminal app) gets its own watch.
+    let outer_watch = match inherited {
+        Some(v) => match watch_of(v) {
+            Some(w) => Some(w),
+            None => return Ok(StartOutcome::Skipped("inside agent-gc run")),
+        },
+        None => None,
+    };
     let Some(claude) = find_claude(h) else {
         return Ok(StartOutcome::Skipped("no Claude Code process"));
     };
     let id = format!("{}-{}", claude.pid, claude.start_time);
+    if outer_watch == Some(id.as_str()) {
+        return Ok(StartOutcome::Skipped("inside its own watch"));
+    }
     let dir = state::watches_dir(h.data_root);
     // The (slow) before-state is only taken when the watch is new.
     let exists = dir.join(&id).join("watch.json").is_file();
@@ -268,6 +287,60 @@ mod tests {
         let out = session_start(&input("s1", &f.home), &host(&f, &t, &env, 12)).unwrap();
         assert_eq!(out, StartOutcome::Skipped("inside agent-gc run"));
         assert!(!f.env_file.exists());
+        // A run inside a watched session: its marker nests in the watch's.
+        env.insert("AGENT_GC_RUN".into(), "w-99-1099/1/abcdef01".into());
+        let out = session_start(&input("s1", &f.home), &host(&f, &t, &env, 12)).unwrap();
+        assert_eq!(out, StartOutcome::Skipped("inside agent-gc run"));
+        assert!(!f.env_file.exists());
+    }
+
+    /// Review round 2, I1: a Claude Code started from inside a watched
+    /// session (in a kept `!tmux`, a terminal app) inherits that session's
+    /// marker; it gets a watch of its own, and its Bash commands its own
+    /// marker and temp dir.
+    #[test]
+    fn a_claude_code_inside_a_watched_session_gets_its_own_watch() {
+        let f = fx();
+        let t = table();
+        let mut env = env_with_file(&f);
+        env.insert("AGENT_GC_RUN".into(), "w-99-1099/1".into());
+        let out = session_start(&input("s1", &f.home), &host(&f, &t, &env, 12)).unwrap();
+        assert!(
+            matches!(out, StartOutcome::Started { ref watch, n: 1, .. } if watch == "10-1010"),
+            "{out:?}"
+        );
+        let tmp = f.runs.join("w-10-1010-1").join("tmp");
+        assert_eq!(
+            fs::read_to_string(&f.env_file).unwrap(),
+            format!(
+                "export AGENT_GC_RUN='w-10-1010/1'\nexport TMPDIR='{}'\n",
+                tmp.display()
+            )
+        );
+    }
+
+    /// The marker of the very Claude Code process found: nothing to add.
+    #[test]
+    fn its_own_watch_marker_is_skipped() {
+        let f = fx();
+        let t = table();
+        let mut env = env_with_file(&f);
+        env.insert("AGENT_GC_RUN".into(), "w-10-1010/1".into());
+        let out = session_start(&input("s1", &f.home), &host(&f, &t, &env, 12)).unwrap();
+        assert_eq!(out, StartOutcome::Skipped("inside its own watch"));
+        assert!(!f.env_file.exists());
+    }
+
+    #[test]
+    fn watch_of_reads_only_a_session_marker() {
+        assert_eq!(watch_of("w-10-1010/1"), Some("10-1010"));
+        assert_eq!(watch_of("w-10-1010/12"), Some("10-1010"));
+        assert_eq!(watch_of("w-10-1010/1/abcdef01"), None);
+        assert_eq!(watch_of("w-10-1010"), None);
+        assert_eq!(watch_of("w-/1"), None);
+        assert_eq!(watch_of("w-10-1010/"), None);
+        assert_eq!(watch_of("w-10 1010/1"), None);
+        assert_eq!(watch_of("abcdef01"), None);
     }
 
     #[test]
