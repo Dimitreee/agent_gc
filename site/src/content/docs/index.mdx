@@ -6,7 +6,7 @@ hero:
   title: Agent GC cleans up after coding agents and shows that it did.
   tagline: Put it in front of an agent's command. It ends the processes the run left, deletes its temp files, removes the empty worktrees, and reports what it found with an exit status a CI job can act on.
   actions:
-    - text: agent-gc run
+    - text: agc run
       link: /agent_gc/features/run/
       icon: right-arrow
       variant: primary
@@ -25,11 +25,11 @@ import Receipt from '../../components/Receipt.astro';
 ## One line in front of the agent
 
 ```sh
-agent-gc run -- claude -p "fix the failing test"
+agc run -- claude -p "fix the failing test"
 ```
 
 ```
-agent-gc run 7f3a01bc: left 2 processes, 1 directory — removed
+agc run 7f3a01bc: left 2 processes, 1 directory — removed
   process  48211  python3 -m http.server 8000   listening on :8000  ended
   process  48230  node watch.js                          ended
   temp     411 MB in 3 entries                           deleted
@@ -37,7 +37,7 @@ checked: processes (by marker), temp files, worktrees, build caches
 not checked: files outside the project, shared stores (Docker, uv, npm)
 ```
 
-The agent's own output and exit status pass through untouched. With `--mode strict` the run fails when the agent left anything at all; `--report <file>` writes the same as JSON. What it could not look at, it names: "clean" never stands for a place that was not checked. It works with any agent and reads no transcripts. [agent-gc run](/agent_gc/features/run/)
+The agent's own output and exit status pass through untouched. With `--mode strict` the run fails when the agent left anything at all; `--report <file>` writes the same as JSON. What it could not look at, it names: "clean" never stands for a place that was not checked. It works with any agent and reads no transcripts. [agc run](/agent_gc/features/run/)
 
 ## On your machine
 
@@ -70,11 +70,11 @@ Your coding agent also pays for everything it loads before you type a word: plug
 	</TabItem>
 </Tabs>
 
-Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent_gc/install/).
+Then run `agc scan` to see your own receipt. More options: [Install](/agent_gc/install/).
 
 ## What it won't do without asking
 
-- **Nothing is removed or switched off** until you confirm once. `agent-gc run` removes without that confirmation, and only what the run you started with it left behind; so do [session hooks](/agent_gc/features/session-hooks/) once you switch them on, and only what that session left.
+- **Nothing is removed or switched off** until you confirm once. `agc run` removes without that confirmation, and only what the run you started with it left behind; so do [session hooks](/agent_gc/features/session-hooks/) once you switch them on, and only what that session left.
 - **Everything it removes or switches off can be brought back for a while** — a switched-off source can be switched back on at any time.
 - **It never ends an agent session**, never touches agent memory and never deletes a config.
 - **Nothing leaves your machine** — no telemetry, no network calls.
@@ -82,8 +82,8 @@ Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent
 ## What it does
 
 <CardGrid>
-	<Card title="agent-gc run" icon="approve-check">
-		Run an agent's command, remove what the run left, and get a report and an exit status for CI. [agent-gc run](/agent_gc/features/run/)
+	<Card title="agc run" icon="approve-check">
+		Run an agent's command, remove what the run left, and get a report and an exit status for CI. [agc run](/agent_gc/features/run/)
 	</Card>
 	<Card title="Session hooks" icon="random">
 		The same cleanup before and after every Claude Code session, however it was started, with nothing asked of the agent. What you started yourself is kept. [Session hooks](/agent_gc/features/session-hooks/)
@@ -100,11 +100,11 @@ Then run `agent-gc scan` to see your own receipt. More options: [Install](/agent
 	<Card title="Repository budget" icon="document">
 		A repository says how many tokens a session should cost at start; Agent GC shows who is over. [Repository budget](/agent_gc/features/repo-budget/)
 	</Card>
-	<Card title="agent-gc top" icon="list-format">
-		A live view of every running Claude Code session and its subagents, and how much each piles up, in context and on disk. [agent-gc top](/agent_gc/features/top/)
+	<Card title="agc top" icon="list-format">
+		A live view of every running Claude Code session and its subagents, and how much each piles up, in context and on disk. [agc top](/agent_gc/features/top/)
 	</Card>
-	<Card title="agent-gc sched" icon="warning">
-		Warns or stops an agent that is stuck or burning through its budget. Never kills a session. [agent-gc sched](/agent_gc/features/sched/)
+	<Card title="agc sched" icon="warning">
+		Warns or stops an agent that is stuck or burning through its budget. Never kills a session. [agc sched](/agent_gc/features/sched/)
 	</Card>
 </CardGrid>
 

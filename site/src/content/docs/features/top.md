@@ -1,15 +1,15 @@
 ---
-title: "agent-gc top"
+title: "agc top"
 description: "A live view of every running Claude Code and Hermes Agent session, and Claude Code's subagents."
 ---
 
 
-Start cost is half the story; the other half is how much a session piles up as it goes. `agent-gc top` is a live view of every running Claude Code session and its subagents:
+Start cost is half the story; the other half is how much a session piles up as it goes. `agc top` is a live view of every running Claude Code session and its subagents:
 
 ```
-agent-gc top · 12:04:31 · 3 sessions: 2 busy, 1 idle, 1 stalled · 2 agents running · ctx 1.2M · cpu 41% · mem 2.3G · disk 12.4G   sort CTX▼ · ? help  q quit
+agc top · 12:04:31 · 3 sessions: 2 busy, 1 idle, 1 stalled · 2 agents running · ctx 1.2M · cpu 41% · mem 2.3G · disk 12.4G   sort CTX▼ · ? help  q quit
 ~/.claude  5h 42% resets 17:00 · 7d 18% resets Thu · other ~8%
-~/.claude-work  limits unknown: run agent-gc limits on · %u = share of usage, last 5h
+~/.claude-work  limits unknown: run agc limits on · %u = share of usage, last 5h
    PID  %CPU   MEM  DISK   CTX             5h   +10m STATE   CMP MODEL      AGO SESSION / AGENT
  41453  31.0  956M  7.4G  712k ████████  ~12%   +40k busy      1 opus-5-5    4m ▼ blog-18      ~/blog  · subagent ac9ed17e (general-purpose): last write 10s ago
                           130k ██                  — running   0 opus-5-5   10s     └ ac9ed17e general-purpose Fix bug
@@ -39,7 +39,7 @@ Keys (`?` shows them all):
 | `P` `M` `T` `N` | sort by %CPU, memory, context, pid (as in top) |
 | `/` | filter by session name, folder or agent while you type; `enter` keeps it, `esc` clears it |
 | `K` | end the selected session: asks first, `y` sends SIGTERM and, if it is still there after 5 s, SIGKILL. Only a Claude Code or Codex process, or a Hermes process that runs this one session only (per Hermes' own session leases), and only the exact one shown (pid and start time); recorded in the journal |
-| `H` | what is in the selected session's context, entry by entry: the same list as [`agent-gc heap`](/agent_gc/features/heap/), read on a background thread. `enter` opens an entry's raw text, `/` filters by text, `f` by kind, `s` sorts by size, `n`/`N` jump between entries of 5k or more, `tab` switches to the biggest jumps and to configuration (MCP servers, what is not loaded and why), `r` reads it again, `esc` closes |
+| `H` | what is in the selected session's context, entry by entry: the same list as [`agc heap`](/agent_gc/features/heap/), read on a background thread. `enter` opens an entry's raw text, `/` filters by text, `f` by kind, `s` sorts by size, `n`/`N` jump between entries of 5k or more, `tab` switches to the biggest jumps and to configuration (MCP servers, what is not loaded and why), `r` reads it again, `esc` closes |
 | `h` | show background service sessions |
 | `q` | quit (`esc` clears a filter first) |
 
@@ -55,20 +55,20 @@ Typing into a session:
 - A line must start with a letter or digit (any alphabet) or one of `" ' ( [ { < «`: `/` opens slash commands, and characters like `!`, `#` or `?` switch Claude Code's input mode or open a menu. The one slash command that is sent is `/compact`: `c` sends it as is, and a line typed with `s` may be `/compact` followed by instructions for the summary (one line, up to 500 characters), as in `/compact keep the plan, drop test output`. A line whose last word starts with `@` is refused too, since Enter would pick a file from the completion list instead of sending.
 - tmux and iTerm2 only. The first time, macOS asks whether your terminal may control iTerm2 (Automation); if you said no, turn it on in System Settings → Privacy & Security → Automation. For sessions in other terminals `top` shows the tty and the folder. The tmux path is implemented and unit-tested but has not been tried against a live tmux yet (iTerm2 has).
 
-`agent-gc top --json` prints one snapshot as `{ "limits": [...], "disk_total": n, "sessions": [...] }` (each session carries `disk`, bytes or null; `disk_total` counts every cache once): one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall` (the diagnosis by kind, plus `"text"`: what the screen shows after the name). It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
+`agc top --json` prints one snapshot as `{ "limits": [...], "disk_total": n, "sessions": [...] }` (each session carries `disk`, bytes or null; `disk_total` counts every cache once): one entry per account (install ids, the two windows, whether the numbers are fresh, the closed sessions' share), and the same tree with each session's `share_5h` (`{"Estimated": 12.3}` or `{"Relative": 31.0}`) and `stall` (the diagnosis by kind, plus `"text"`: what the screen shows after the name). It takes one process sample, so child CPU shows as unknown there. Account ids are never printed.
 
 ## Limits
 
-On a subscription what runs out is the plan's 5-hour and 7-day limits, not dollars. Claude Code knows how much of each is used, but tells only its status line command, so `agent-gc limits on` installs one:
+On a subscription what runs out is the plan's 5-hour and 7-day limits, not dollars. Claude Code knows how much of each is used, but tells only its status line command, so `agc limits on` installs one:
 
 ```sh
-agent-gc limits on       # every Claude Code install: status line that shows `5h 42% · 7d 18%` and records the numbers
-agent-gc limits status   # per install: installed or not, who uses it (limits, sched), whether your own status line is wrapped, age of the last numbers
-agent-gc limits off      # puts back exactly the status line that was there (or none), unless sched still uses it
+agc limits on       # every Claude Code install: status line that shows `5h 42% · 7d 18%` and records the numbers
+agc limits status   # per install: installed or not, who uses it (limits, sched), whether your own status line is wrapped, age of the last numbers
+agc limits off      # puts back exactly the status line that was there (or none), unless sched still uses it
 ```
 
 - `on` edits each install's `settings.json` (a backup is made first). If you already have a status line, it is kept: agent-gc runs it and appends its own numbers to the last line of its output. All lines of your command's output are kept (trailing spaces and blank lines at the end are dropped; at most 16 lines and 16 KiB, a longer output ends with `…`). A saved line that itself runs agent-gc's status line is not run, so the status line can never call itself; with no output only agent-gc's numbers are shown. Your command runs with `AGENT_GC_IN_STATUSLINE=1` in its environment, and so do its children; an agent-gc status line started under it (or under another agent-gc status line, found through the process tree, so clearing the environment does not matter) shows only its own numbers and runs no command of yours. Its output is shown whatever its exit status. Your command gets up to 5 s; if it is cut off, the last output it printed in the same session is shown instead (never another session's), and `limits status` says `your status line timed out 3m ago` until it next completes. `off` restores it.
-- The status line is shared with [`agent-gc sched`](/agent_gc/features/sched/), which needs the same numbers. Whichever of the two you turn on first installs it; turning one off keeps it while the other is on (`limits status` shows `~/.claude: on (limits, sched), snapshot 2m old`), and your own line is restored only when both are off, in any order. A status line installed by an older `sched on` is taken over on the next `limits on` or `sched on`.
+- The status line is shared with [`agc sched`](/agent_gc/features/sched/), which needs the same numbers. Whichever of the two you turn on first installs it; turning one off keeps it while the other is on (`limits status` shows `~/.claude: on (limits, sched), snapshot 2m old`), and your own line is restored only when both are off, in any order. A status line installed by an older `sched on` is taken over on the next `limits on` or `sched on`.
 - Your status line's `padding` is kept while ours is on. If `AGENT_GC_DATA_DIR` is set when you run `limits on`, the installed command carries `--data-dir <that folder>`, since Claude Code runs the status line without your shell's environment.
 - The status line writes the latest numbers to agent-gc's data folder, one file per install. Nothing goes over the network: the numbers are the ones Claude Code passes to its status line.
 - Numbers from several sessions of one install are merged per window: the highest usage within the current block wins, and a session that reports nothing never erases them.
@@ -83,7 +83,7 @@ input + 1.25 × cache write + 0.1 × cache read + 5 × output   (tokens)
 
 The weights of all transcripts (sessions and their subagents, open or closed) since the current 5-hour block started are summed per session, and the window's used percentage is split in proportion. Subagents count toward the session that started them; sessions that are no longer running are summed into `other ~8%` in the header. This assumes the account is used only from Claude Code on this machine: usage from claude.ai, the desktop app or another computer on the same account would be attributed to the local sessions. Background sessions hidden from the list (until you press `h`) still count: their share is part of the totals, so the visible rows may add up to less than the window's used percentage. A transcript is read back at most 16 MB from its end, so a very large session whose last 5 hours span more than that is undercounted.
 
-Without fresh numbers the header says `limits unknown: run agent-gc limits on` when there are none at all, or `limits stale (last numbers 20m old)` when the status line has not run in the last 15 minutes or the window has reset since; the column then shows `31%u`: the session's share of all local usage in the last 5 hours, by the same weights. It says how the sessions compare, not how much of the plan is left. The 7-day window is shown in the header only.
+Without fresh numbers the header says `limits unknown: run agc limits on` when there are none at all, or `limits stale (last numbers 20m old)` when the status line has not run in the last 15 minutes or the window has reset since; the column then shows `31%u`: the session's share of all local usage in the last 5 hours, by the same weights. It says how the sessions compare, not how much of the plan is left. The 7-day window is shown in the header only.
 
 ## Stalled sessions
 

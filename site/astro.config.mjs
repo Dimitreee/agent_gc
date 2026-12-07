@@ -28,14 +28,14 @@ export default defineConfig({
 				{
 					label: 'Features',
 					items: [
-						{ label: 'agent-gc run', slug: 'features/run' },
+						{ label: 'agc run', slug: 'features/run' },
 						{ label: 'Session hooks', slug: 'features/session-hooks' },
 						{ label: 'Start cost & context sources', slug: 'features/start-cost' },
 						{ label: 'Automatic cleaning', slug: 'features/cleaning' },
 						{ label: 'Repository budget', slug: 'features/repo-budget' },
-						{ label: 'agent-gc top', slug: 'features/top' },
-						{ label: 'agent-gc heap', slug: 'features/heap' },
-						{ label: 'agent-gc sched', slug: 'features/sched' },
+						{ label: 'agc top', slug: 'features/top' },
+						{ label: 'agc heap', slug: 'features/heap' },
+						{ label: 'agc sched', slug: 'features/sched' },
 						{ label: 'Supported agents', slug: 'features/agents' },
 					],
 				},

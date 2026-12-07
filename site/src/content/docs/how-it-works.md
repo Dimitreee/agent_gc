@@ -18,7 +18,7 @@ Agent GC treats the second problem as garbage collection, with vocabulary borrow
 
 For the first problem it measures the real start cost of each session from the agent's own transcripts, and offers a reversible switch for every source of that context.
 
-The collector works from what it recognises. `agent-gc run` (§9) starts from the other end: it starts the agent's command itself, compares the place before and after, and so can say whether that run left it clean.
+The collector works from what it recognises. `agc run` (§9) starts from the other end: it starts the agent's command itself, compares the place before and after, and so can say whether that run left it clean.
 
 This document explains the model, the rules, the safety argument and how we test it.
 
@@ -191,7 +191,7 @@ Garbage dies at different speeds.
 
 Without live mode, young garbage is collected every 15 minutes and old garbage daily, with an extra old collection when the home volume has less than 10 % or 5 GB free. "Young" and "old" name these two cadences, chosen per heap; unlike a generational runtime collector, objects are never promoted from one to the other. The disk trigger is closer to a memory limit (Go's `GOMEMLIMIT`) than to a pacer with feedback.
 
-**Live mode** (`agent-gc auto on`) replaces the timer with events. It runs as a login service (a LaunchAgent on macOS, a systemd user unit on Linux) and inside the menu bar app.
+**Live mode** (`agc auto on`) replaces the timer with events. It runs as a login service (a LaunchAgent on macOS, a systemd user unit on Linux) and inside the menu bar app.
 
 ```mermaid
 sequenceDiagram
@@ -221,8 +221,8 @@ sequenceDiagram
   It takes the earliest of these, the earliest graveyard expiry and the next daily old collection. The loop sleeps exactly until then and collects only that deadline's generation. After a deadline pass, the next one waits at least 5 minutes, so a deadline that cannot be met (say, a file that will not delete) never makes the loop spin.
 - **File changes** under the temp root and the agent configuration directories (FSEvents / inotify) trigger a recomputation of deadlines after 30 s of quiet, at most every 5 minutes.
 - **Leftovers.** A collection that stops at its budget continues after 5 s.
-- **One collector.** Whoever holds `owner.lock` (flock) collects automatically; the service and the app take turns, and the other only reports. Each single collection, including a manual `agent-gc clean`, also holds `collect.lock`.
-- **Confirmation first.** Before the user confirms automatic cleaning once, there are no deadlines and nothing is collected. That one-time confirmation (**Clean automatically** in the app or the TUI, `agent-gc clean --yes`, `agent-gc auto on`) is *automatic mode*: it covers the removals and the automatic switch-off of unused context sources alike, and every consent text names both.
+- **One collector.** Whoever holds `owner.lock` (flock) collects automatically; the service and the app take turns, and the other only reports. Each single collection, including a manual `agc clean`, also holds `collect.lock`.
+- **Confirmation first.** Before the user confirms automatic cleaning once, there are no deadlines and nothing is collected. That one-time confirmation (**Clean automatically** in the app or the TUI, `agc clean --yes`, `agc auto on`) is *automatic mode*: it covers the removals and the automatic switch-off of unused context sources alike, and every consent text names both.
 
 ## 8. Measuring the start of a session
 
@@ -247,18 +247,18 @@ Turning a source off is reversible:
 - MCP servers and hooks are moved to a stash, and the config is edited atomically with a backup, retried if the agent wrote the file in between, with symlinks and key order preserved.
 
 Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Switching off sources needs its own confirmation (`auto_switch_off_confirmed`) for users who confirmed automatic mode before this version; without it the heap is not registered and takes nothing. This is the context-source heap of §4: it runs in the old generation, so a source is checked when its 30 days run out and in the daily old collection, never while an agent of the machine runs.
-- **Visible.** Each switch-off is a graveyard entry (installation, source, tokens). The app and the TUI list it with *Bring back*; `agent-gc scan` prints `switched off automatically: meshy (2k) · agent-gc restore <id>` per installation, and today's summary counts it (`switched off N · ≈Xk`).
-- **Undoable in one step.** `agent-gc restore <id>` switches the source back on and marks it *spared*: it is never taken automatically again, though the user can still switch it off by hand. When the 30 days of the entry expire, the source stays off and can be switched on from the source list.
-- **Budget.** `agent-gc budget <install-id> <tokens>|off` sets an optional start-up budget: only the heaviest unused sources are switched off, until the start cost fits.
-- **Notice (opt-in).** `agent-gc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 2k tokens). `agent-gc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
+- **Visible.** Each switch-off is a graveyard entry (installation, source, tokens). The app and the TUI list it with *Bring back*; `agc scan` prints `switched off automatically: meshy (2k) · agc restore <id>` per installation, and today's summary counts it (`switched off N · ≈Xk`).
+- **Undoable in one step.** `agc restore <id>` switches the source back on and marks it *spared*: it is never taken automatically again, though the user can still switch it off by hand. When the 30 days of the entry expire, the source stays off and can be switched on from the source list.
+- **Budget.** `agc budget <install-id> <tokens>|off` sets an optional start-up budget: only the heaviest unused sources are switched off, until the start cost fits.
+- **Notice (opt-in).** `agc notify on` adds a SessionStart hook that prints one `systemMessage` after an automatic switch-off ("Agent GC switched off meshy (unused 30 days, 2k tokens). `agc restore` to bring it back."). It is shown to the user, not added to the model's context, exits 0 and prints nothing on any error.
 
 ### 8.1 Repository budget
 
 A repository can set `max_start_tokens` in `.agent-gc.toml`. Sessions are attributed to a repository by the `cwd` recorded in the first line of a transcript (the project folder name is a lossy encoding of the path, so it only selects which folders to open and the `cwd` decides). The repository's start cost is the median of its sessions in the last 7 days, or of its last 10 when fewer than 3 are recent, per installation. Sources carry a scope: the repository's own files (`CLAUDE.md`, `.claude/CLAUDE.md`, `.claude/skills`, `.mcp.json`, project hooks) are the repo part; everything else belongs to the machine. A `.mcp.json` server counts only where Claude Code loads it: approved (`enableAllProjectMcpServers` or `enabledMcpjsonServers`) and not in `disabledMcpjsonServers`, per installation; it is estimated from its full tool schema (probed, not read from sessions like a machine server), started from the repository's root as Claude Code starts it (a relative command such as `./scripts/mcp.sh` resolves there, never in the folder Agent GC runs in) and cached per repository, and an unapproved server is never started. Among the heaviest machine sources, an MCP server configured for another project folder is left out, since it never loads in this repository. The machine part is the measured total minus the repo part, which makes it an estimate on top of a measured total.
 
-The result is a warning, never a lever: it appears in `scan`, in the tray (repositories seen in transcripts of the last 30 days, the budget file read before any transcript is opened), in `agent-gc budget repo`, and at session start through the opt-in hook, which reads `cwd` and `transcript_path` from its stdin. The hook runs before every session, so it takes a cheap path: only its own installation, only the repository's own transcripts (other project folders only when an earlier full run learnt they hold its sessions), cached MCP probe results only (nothing is started; an unprobed server counts its config length or nothing), and no calibration against the whole installation. `scan` and `budget repo` do the full sizing, and `scan` sizes each installation once for all the repositories it reports. Nothing is blocked or switched off, because the sources it would remove are shared with every other repository.
+The result is a warning, never a lever: it appears in `scan`, in the tray (repositories seen in transcripts of the last 30 days, the budget file read before any transcript is opened), in `agc budget repo`, and at session start through the opt-in hook, which reads `cwd` and `transcript_path` from its stdin. The hook runs before every session, so it takes a cheap path: only its own installation, only the repository's own transcripts (other project folders only when an earlier full run learnt they hold its sessions), cached MCP probe results only (nothing is started; an unprobed server counts its config length or nothing), and no calibration against the whole installation. `scan` and `budget repo` do the full sizing, and `scan` sizes each installation once for all the repositories it reports. Nothing is blocked or switched off, because the sources it would remove are shared with every other repository.
 
-## 9. One run: `agent-gc run`
+## 9. One run: `agc run`
 
 The collector of §3–§7 has to prove, object by object, that something is an agent's leftover. A wrapper around the agent's command does not: it was there when the run started, so what is new and belongs to the run is a leftover. That is what lets it report on a whole run and not on single objects.
 
@@ -271,7 +271,7 @@ The collector of §3–§7 has to prove, object by object, that something is an 
 - **Worktrees go through the same quarantine.** A new worktree with no work in it is moved to the graveyard of §6 and can be restored; one that holds work, is locked, or may belong to someone else stays and is reported.
 - **"Clean" is never said about what was not looked at.** Every report lists what was checked and what was not. A check that could not be made gives the verdict `unknown`, and in CI a failing exit status.
 
-The result of the work (commits, branches, files in the project) is never removed. The rules, the modes and the exit statuses are on the [agent-gc run](/agent_gc/features/run/) page.
+The result of the work (commits, branches, files in the project) is never removed. The rules, the modes and the exit statuses are on the [agc run](/agent_gc/features/run/) page.
 
 [Session hooks](/agent_gc/features/session-hooks/) apply the same comparison to interactive Claude Code sessions: a SessionStart hook takes the "before" and marks the session's commands, and the "after" is taken when the Claude Code process exits. Since the user also types commands into such a session, what they started on purpose (`!` commands, found in the transcript; tmux or screen; GUI apps; `AGENT_GC_KEEP=1`) is kept and reported.
 
@@ -282,7 +282,7 @@ The result of the work (commits, branches, files in the project) is never remove
 - Every v1 rule kept its test through the migration from five ad-hoc collectors to heaps. Each migration step had to produce the same garbage as the code it replaced, and on the author's machine the old and new versions found the same set.
 - Each fix found in review has a test that we checked fails without the fix.
 
-**`agent-gc run`.** Its tests start real processes: a leftover that detaches, one that clears its environment (Linux), a service started before the wrapper (which must survive), signals passed to the command, a timeout. The Linux boundary is tested through the built binary, in a container, and once as pid 1; the marker boundary on macOS, including a real `claude -p` run. A hosted CI runner has not been measured yet.
+**`agc run`.** Its tests start real processes: a leftover that detaches, one that clears its environment (Linux), a service started before the wrapper (which must survive), signals passed to the command, a timeout. The Linux boundary is tested through the built binary, in a container, and once as pid 1; the marker boundary on macOS, including a real `claude -p` run. A hosted CI runner has not been measured yet.
 
 **End-to-end scenario** (`tests/e2e.sh`, 50 checks). It runs on a generated home directory with real binaries, real processes and real git:
 - confirmation gating;
@@ -307,7 +307,7 @@ The result of the work (commits, branches, files in the project) is never remove
 - **Agent memory is not collected.** That includes `memory/`, claude-mem and Codex memories: deleting a memory is irreversible, and its value cannot be judged by a rule.
 - **Orphan detection is deliberately narrow.** A process is taken only if Agent GC saw it under an agent (a direct child, or inside the subtree of a configured MCP server, which covers servers started through `npx` or `uvx`), or it runs a configured MCP command, or descends from one that was orphaned. Identity is pid plus start time, never a name pattern. Processes under the agent's shells (dev servers started through the Bash tool) are the user's and are never recorded. Each process is suspended and ended on its own, never through a process group. Helpers that fit none of this are left alone.
 - **Context sources are switched off automatically only in a narrow case.** Context sources are switched off automatically only after the user has turned automatic mode on, only when unused, only between sessions, and always reversibly. Hooks are excluded, because a hook's position in the list is its identity and it can hold a safety check. Nothing is switched off while any agent runs, when `settings.json` or the transcripts cannot be read, or when Claude Code keeps transcripts for fewer than 30 days (`cleanupPeriodDays` < 30), since non-use cannot then be proven. Sources installed or first seen less than 30 days ago are not unused, and anything in a repository (`CLAUDE.md`, repo skills, `.mcp.json`) is the team's and untouched. Codex is not covered yet.
-- **`agent-gc run` sees what it holds.** Files written outside the project, shared stores (Docker, package caches) and what the run started through a daemon that was already running are not looked at, and the report says so. On macOS a leftover started through a system program is reported, not ended ([What it does not see](/agent_gc/features/run/#what-it-does-not-see)).
+- **`agc run` sees what it holds.** Files written outside the project, shared stores (Docker, package caches) and what the run started through a daemon that was already running are not looked at, and the report says so. On macOS a leftover started through a system program is reported, not ended ([What it does not see](/agent_gc/features/run/#what-it-does-not-see)).
 - **macOS and Linux only.**
 
 ## 12. Related work
@@ -362,4 +362,4 @@ The main departure is that "free" means "quarantine" here, because a mistaken fr
 
 ## 13. Source
 
-The code is at [github.com/Dimitreee/agent_gc](https://github.com/Dimitreee/agent_gc). The collector lives in `crates/core/src/gc/`, live mode in `crates/core/src/live/`, `agent-gc run` in `crates/core/src/run/`, and the design documents in `docs/superpowers/specs/`.
+The code is at [github.com/Dimitreee/agent_gc](https://github.com/Dimitreee/agent_gc). The collector lives in `crates/core/src/gc/`, live mode in `crates/core/src/live/`, `agc run` in `crates/core/src/run/`, and the design documents in `docs/superpowers/specs/`.
