@@ -132,6 +132,8 @@ fn loads_in(id: &str, repo: &Path) -> bool {
 enum Pass<'a> {
     /// Fully, reusing sources already computed (by installation id).
     Full(Option<&'a HashMap<String, Vec<Source>>>),
+    /// Full transcripts and calibration, cached MCP probes only (no spawning).
+    Cached(Option<&'a HashMap<String, Vec<Source>>>),
     /// For the session-start hook: see [`Engine::repo_budget_at_start`].
     Cheap,
 }
@@ -201,12 +203,23 @@ impl Engine {
     }
 
     pub fn scan(&self) -> Report {
-        self.scan_here(None).0
+        self.scan_with_probe(None, false).0
     }
 
     /// The scan, plus the repo budget of the repository containing `here`,
-    /// with every installation's sources sized once for both.
+    /// with every installation's sources sized once for both (cached MCP
+    /// probes only; never spawns stdio MCP servers).
     pub fn scan_here(&self, here: Option<&Path>) -> (Report, Option<RepoBudget>) {
+        self.scan_with_probe(here, false)
+    }
+
+    /// Like [`Self::scan_here`], optionally starting stdio MCP servers when
+    /// `probe` is true (`agc scan --probe`).
+    pub fn scan_with_probe(
+        &self,
+        here: Option<&Path>,
+        probe: bool,
+    ) -> (Report, Option<RepoBudget>) {
         let now = Utc::now();
         let mut installs: Vec<InstallReport> = self
             .installs()
@@ -225,7 +238,11 @@ impl Engine {
                             "sizing {} plugins, skills, MCP servers",
                             inst.label
                         ));
-                        agent.sources(&inst, &self.store)
+                        if probe {
+                            agent.sources(&inst, &self.store)
+                        } else {
+                            agent.sources_cached(&inst, &self.store)
+                        }
                     },
                     install: inst,
                 }
@@ -240,8 +257,17 @@ impl Engine {
             .iter()
             .map(|r| (r.install.id.clone(), r.sources.clone()))
             .collect();
-        let here = here
-            .and_then(|p| self.repo_budget_in(p, self.claude_installs(), Pass::Full(Some(&known))));
+        let here = here.and_then(|p| {
+            self.repo_budget_in(
+                p,
+                self.claude_installs(),
+                if probe {
+                    Pass::Full(Some(&known))
+                } else {
+                    Pass::Cached(Some(&known))
+                },
+            )
+        });
         let report = Report {
             installs,
             garbage: {
@@ -357,7 +383,7 @@ impl Engine {
         pass: Pass,
     ) -> Option<RepoBudget> {
         let repo = budget::repo_root(path)?;
-        if matches!(pass, Pass::Full(_)) {
+        if matches!(pass, Pass::Full(_) | Pass::Cached(_)) {
             crate::progress::step(format!("sizing repository {}", repo.display()));
         }
         let file = budget::read_budget(&repo);
@@ -365,7 +391,8 @@ impl Engine {
             budget::BudgetFile::Budget(n) => Some(n),
             _ => None,
         };
-        let full = matches!(pass, Pass::Full(_));
+        let full = matches!(pass, Pass::Full(_) | Pass::Cached(_));
+        let start_probes = matches!(pass, Pass::Full(_));
         // Each installation approves the repository's .mcp.json servers on
         // its own; a server listed loads in at least one of them.
         let approvals: Vec<McpApproval> = if installs.is_empty() {
@@ -376,7 +403,7 @@ impl Engine {
                 .map(|(_, inst)| McpApproval::read(&repo, Some(&inst.config_dir)))
                 .collect()
         };
-        let probing = if full {
+        let probing = if start_probes {
             Probing::Start(&self.store)
         } else {
             Probing::cached(&self.store)
@@ -406,10 +433,13 @@ impl Engine {
                 let ms = measure::measurements_of(&files);
                 let measured = measure::repo_headline(&ms, now);
                 let all = match pass {
-                    Pass::Full(Some(known)) if known.contains_key(&inst.id) => {
+                    Pass::Full(Some(known)) | Pass::Cached(Some(known))
+                        if known.contains_key(&inst.id) =>
+                    {
                         known[&inst.id].clone()
                     }
                     Pass::Full(_) => self.agents[i].sources(&inst, &self.store),
+                    Pass::Cached(_) => self.agents[i].sources_cached(&inst, &self.store),
                     Pass::Cheap => {
                         sources::sources_with(
                             &inst,

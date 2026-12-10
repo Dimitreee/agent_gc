@@ -4,16 +4,18 @@
 //! not clean).
 
 pub const HELP: &str = "\
-agc (agent-gc) — see what your coding agent loads before you type,
-switch off what you do not need, and clean up what agents leave behind.
+agc (agent-gc) — find where your coding agents waste tokens, switch off
+unused sources, and clean up what agents leave behind.
 
 Usage:
-  agc                           interactive screen (in a terminal)
+  agc [audit options]           multi-agent token-waste audit (default)
   agc <command> [options]
   agc <command> --help          help for one command
 
 See:
-  scan [--json]                 start cost, heaviest sources, what to clean
+  audit [options]               where tokens leaked across Claude, agy, Hermes
+  tui                           interactive screen (in a terminal)
+  scan [--json] [--probe]       start cost, heaviest sources, what to clean
   top [--json]                  live view of running Claude Code sessions
   heap [<session>] [--raw]      what is in a session's context, entry by entry
   heap --all                    every live session in one table
@@ -53,16 +55,40 @@ Docs: https://dimitreee.github.io/agent_gc/cli/";
 /// Help for each command, in the order of the overview.
 const COMMANDS: &[(&str, &str)] = &[
     (
-        "scan",
+        "audit",
         "\
-Usage: agc scan [--json]
+Usage: agc [audit] [--days N | --all] [--agent list] [--json] [--no-color]
 
-Start cost per installation, the heaviest sources with notes, what could be
-cleaned and what was switched off automatically (with restore ids). Inside a
-repository with an .agent-gc.toml budget, also its budget line.
+Find where tokens were wasted across Claude Code, Antigravity (agy) and
+Hermes: fat MCP responses, verbose shell output, repeated file reads, and
+bloated sessions. Local-only and read-only; never spawns subprocesses.
 
 Options:
-  --json    machine-readable report",
+  --days N      lookback window in days (default: 14; 0 for all)
+  --all         include all available history
+  --agent list  comma-separated filter: claude,agy,hermes
+  --json        machine-readable report (version 1)
+  --no-color    disable ANSI colors",
+    ),
+    (
+        "tui",
+        "\
+Usage: agc tui
+
+Open the interactive terminal screen.",
+    ),
+    (
+        "scan",
+        "\
+Usage: agc scan [--json] [--probe]
+
+Start cost per installation, the heaviest sources with notes, what could be
+cleaned and what was switched off automatically (with restore ids). Uses
+cached MCP probe results by default; pass --probe to start stdio servers.
+
+Options:
+  --json    machine-readable report
+  --probe   start stdio MCP servers to size uncached tool schemas",
     ),
     (
         "clean",
@@ -260,7 +286,9 @@ pub enum Check {
 /// Options each command accepts.
 fn options(cmd: &str) -> &'static [&'static str] {
     match cmd {
-        "scan" | "top" => &["--json"],
+        "audit" => &["--days", "--all", "--agent", "--json", "--no-color"],
+        "scan" => &["--json", "--probe"],
+        "top" => &["--json"],
         "clean" => &["--dry-run", "--yes"],
         "log" => &[
             "--since",
@@ -288,7 +316,7 @@ fn options(cmd: &str) -> &'static [&'static str] {
 }
 
 /// Commands that take no words after them (options only).
-const NO_OPERANDS: &[&str] = &["scan", "clean", "top", "daemon"];
+const NO_OPERANDS: &[&str] = &["scan", "clean", "top", "tui", "daemon"];
 
 /// Checks `args` before anything runs.
 pub fn check(args: &[String]) -> Result<Check, String> {
@@ -305,7 +333,13 @@ pub fn check(args: &[String]) -> Result<Check, String> {
         ));
     }
     if cmd.starts_with('-') {
-        return Err(format!("unknown option {cmd}\nRun `agc --help` for usage."));
+        let allowed = options("audit");
+        for a in args {
+            if a.starts_with('-') && a.len() > 1 && !allowed.contains(&a.as_str()) {
+                return Err(format!("unknown option {a}\nRun `agc --help` for usage."));
+            }
+        }
+        return Ok(Check::Run);
     }
     if command_help(cmd).is_none() && cmd != "daemon" {
         return Err(format!(
@@ -381,7 +415,7 @@ mod tests {
             &["auto", "on", "--force"],
             &["limits", "on", "--yes"],
             &["frobnicate"],
-            &["--json"],
+            &["--bogus"],
         ] {
             assert!(c(args).is_err(), "{args:?}");
         }
@@ -416,5 +450,19 @@ mod tests {
                 assert!(line.chars().count() <= 80, "{line}");
             }
         }
+    }
+
+    #[test]
+    fn bare_agc_accepts_audit_options() {
+        assert_eq!(c(&["--days", "30"]), Ok(Check::Run));
+        assert_eq!(c(&["--json"]), Ok(Check::Run));
+        assert_eq!(c(&["--agent", "claude,agy"]), Ok(Check::Run));
+        assert!(c(&["--bogus"]).is_err());
+    }
+
+    #[test]
+    fn tui_and_scan_probe_accepted() {
+        assert_eq!(c(&["tui"]), Ok(Check::Run));
+        assert_eq!(c(&["scan", "--probe"]), Ok(Check::Run));
     }
 }

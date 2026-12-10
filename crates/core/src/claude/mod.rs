@@ -33,6 +33,10 @@ impl Agent for ClaudeAgent {
     fn sources(&self, inst: &Installation, store: &Store) -> Vec<Source> {
         sources::sources(inst, store)
     }
+
+    fn sources_cached(&self, inst: &Installation, store: &Store) -> Vec<Source> {
+        sources::sources_with(inst, store, sources::Depth::FullCached).0
+    }
     fn set_enabled(
         &self,
         inst: &Installation,
