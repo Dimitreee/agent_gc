@@ -1,13 +1,13 @@
 ---
 title: Agent GC
-description: Agent GC cleans up after coding agents and shows that it did. Run an agent through it and get a report of what the run left, with an exit status a job can act on.
+description: Find where your coding agents waste tokens across Claude Code, Antigravity (agy), and Hermes — switch off unused context sources, and clean up what agents leave behind.
 template: splash
 hero:
-  title: Agent GC cleans up after coding agents and shows that it did.
-  tagline: Put it in front of an agent's command. It ends the processes the run left, deletes its temp files, removes the empty worktrees, and reports what it found with an exit status a CI job can act on.
+  title: Find where your coding agents waste tokens.
+  tagline: One command across Claude Code, Antigravity (agy), and Hermes. Spots fat MCP responses, verbose shell output, repeated file reads, and bloated sessions — then helps you switch off unused sources and clean up leftovers.
   actions:
-    - text: agc run
-      link: /agent_gc/features/run/
+    - text: Try npx agent-gc-cli
+      link: /agent_gc/features/audit/
       icon: right-arrow
       variant: primary
     - text: Quick start
@@ -22,45 +22,63 @@ hero:
 import { Tabs, TabItem, Card, CardGrid, LinkCard } from '@astrojs/starlight/components';
 import Receipt from '../../components/Receipt.astro';
 
-## One line in front of the agent
+## Zero-install token audit
 
 ```sh
-agc run -- claude -p "fix the failing test"
+npx agent-gc-cli
 ```
 
+```text
+agc audit — last 14 days (Claude Code · Antigravity · Hermes)
+
+Agents:
+  Claude Code   144 sessions (+123 subagents) ·  6,822 turns · cache read 52% · ~$412
+  Antigravity    12 sessions                  ·    190 turns · cache read 68% · ~$14.20
+  Hermes          8 sessions                  ·     95 turns · cache read 41% · ~$3.80
+
+Spend (API list-price equiv): ~$430  |  Opus 87% · Sonnet 7% · Haiku 6%  |  subagents 18% of turns
+Cost share:  cache read 52%  ·  cache write 25%  ·  output 22%  ·  input 1%
+
+Top token leaks (tool output enters context once, re-read every later turn):
+  1. Verbose shell output   4.5M chars (38%) · top: git · 9 calls >20k
+  2. Fat MCP responses      3.8M chars (31%) · top: mcp:atlassian · 57 calls >20k
+  3. Repeated file reads    0.7M chars ( 6%) · 26 files read 2+× (31% of Read)
+  4. Bloated sessions       p90 max 143k ctx · 18 sessions >100k (hermes n/a)
+
+Next:
+  • Biggest win: trim mcp:atlassian responses (3.2M chars, 26% of tool output)
+  • Run `agc audit --days 30`, `agc audit --json`, or `agc scan` for start sources
 ```
-agc run 7f3a01bc: left 2 processes, 1 directory — removed
-  process  48211  python3 -m http.server 8000   listening on :8000  ended
-  process  48230  node watch.js                          ended
-  temp     411 MB in 3 entries                           deleted
-checked: processes (by marker), temp files, worktrees, build caches
-not checked: files outside the project, shared stores (Docker, uv, npm)
-```
 
-The agent's own output and exit status pass through untouched. With `--mode strict` the run fails when the agent left anything at all; `--report <file>` writes the same as JSON. What it could not look at, it names: "clean" never stands for a place that was not checked. It works with any agent and reads no transcripts. [agc run](/agent_gc/features/run/)
+Strictly local-only and read-only: reads local transcripts and SQLite state, never spawns subprocesses, never makes network calls. [agc audit](/agent_gc/features/audit/)
 
-## On your machine
+## On your machine: start cost & unused sources
 
-Your coding agent also pays for everything it loads before you type a word: plugins, skills and MCP servers you forgot you installed. Agent GC measures that, shows where it goes, and switches off what you don't use.
+Your coding agent also pays for everything it loads before you type a word: plugins, skills and MCP servers you forgot you installed. `agc scan` measures that, shows where it goes, and `agc tui` / `agc toggle` switches off what you don't use.
 
 <Receipt />
 
 ## Install
 
 <Tabs>
+	<TabItem label="npx (no install)">
+		```sh
+		npx agent-gc-cli
+		```
+	</TabItem>
 	<TabItem label="brew">
 		```sh
 		brew install dimitreee/tap/agent-gc
 		```
 	</TabItem>
-	<TabItem label="macOS app">
-		```sh
-		brew install --cask dimitreee/tap/agent-gc-app
-		```
-	</TabItem>
 	<TabItem label="npm">
 		```sh
 		npm i -g agent-gc-cli
+		```
+	</TabItem>
+	<TabItem label="macOS app">
+		```sh
+		brew install --cask dimitreee/tap/agent-gc-app
 		```
 	</TabItem>
 	<TabItem label="curl">
@@ -70,29 +88,29 @@ Your coding agent also pays for everything it loads before you type a word: plug
 	</TabItem>
 </Tabs>
 
-Then run `agc scan` to see your own receipt. More options: [Install](/agent_gc/install/).
+Once installed, run `agc` for your token audit, `agc scan` for start sources, or `agc tui` for the interactive screen. More options: [Install](/agent_gc/install/).
 
 ## What it won't do without asking
 
 - **Nothing is removed or switched off** until you confirm once. `agc run` removes without that confirmation, and only what the run you started with it left behind; so do [session hooks](/agent_gc/features/session-hooks/) once you switch them on, and only what that session left.
 - **Everything it removes or switches off can be brought back for a while** — a switched-off source can be switched back on at any time.
 - **It never ends an agent session**, never touches agent memory and never deletes a config.
-- **Nothing leaves your machine** — no telemetry, no network calls.
+- **Nothing leaves your machine** — no telemetry, no network calls. `agc` (audit) never spawns subprocesses; `agc scan` uses cached MCP data by default (opt-in `--probe`).
 
 ## What it does
 
 <CardGrid>
+	<Card title="agc audit" icon="magnifier">
+		Multi-agent token-waste audit across Claude Code, Antigravity (agy), and Hermes: fat MCP payloads, verbose shell output, repeated reads, bloated sessions. [agc audit](/agent_gc/features/audit/)
+	</Card>
+	<Card title="Start cost & toggle" icon="setting">
+		Measure what a session start really costs and switch off any plugin, skill, MCP server or hook — or everything unused for 30 days at once. [Start cost](/agent_gc/features/start-cost/)
+	</Card>
 	<Card title="agc run" icon="approve-check">
 		Run an agent's command, remove what the run left, and get a report and an exit status for CI. [agc run](/agent_gc/features/run/)
 	</Card>
 	<Card title="Session hooks" icon="random">
-		The same cleanup before and after every Claude Code session, however it was started, with nothing asked of the agent. What you started yourself is kept. [Session hooks](/agent_gc/features/session-hooks/)
-	</Card>
-	<Card title="Measure" icon="magnifier">
-		What a session start really costs, from your agent's own transcripts. [Start cost](/agent_gc/features/start-cost/)
-	</Card>
-	<Card title="Switch off & bring back" icon="setting">
-		Any plugin, skill, MCP server or hook — or everything unused for 30 days at once. Every config edit is backed up first. [Start cost](/agent_gc/features/start-cost/)
+		The same cleanup before and after every Claude Code session, however it was started, with nothing asked of the agent. [Session hooks](/agent_gc/features/session-hooks/)
 	</Card>
 	<Card title="Clean up" icon="seti:clock">
 		Old temp dirs, interrupted plugin installs, orphaned MCP server processes, merged worktrees, build caches of ended sessions — restorable for a while. [Automatic cleaning](/agent_gc/features/cleaning/)
@@ -101,7 +119,7 @@ Then run `agc scan` to see your own receipt. More options: [Install](/agent_gc/i
 		A repository says how many tokens a session should cost at start; Agent GC shows who is over. [Repository budget](/agent_gc/features/repo-budget/)
 	</Card>
 	<Card title="agc top" icon="list-format">
-		A live view of every running Claude Code session and its subagents, and how much each piles up, in context and on disk. [agc top](/agent_gc/features/top/)
+		A live view of every running Claude Code and Hermes session and its subagents, in context and on disk. [agc top](/agent_gc/features/top/)
 	</Card>
 	<Card title="agc sched" icon="warning">
 		Warns or stops an agent that is stuck or burning through its budget. Never kills a session. [agc sched](/agent_gc/features/sched/)

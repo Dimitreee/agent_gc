@@ -1,39 +1,27 @@
 ---
 title: "Quick start"
-description: "Install Agent GC, run an agent through it, see your own start cost, and switch off what you don't use — in five minutes."
+description: "Run a zero-install token-waste audit in two seconds, inspect your start cost, and switch off unused sources."
 ---
 
-## 1. Install
+## 1. Run a token audit (no install needed)
+
+```sh
+npx agent-gc-cli
+```
+
+In about two seconds, Agent GC scans local logs from **Claude Code**, **Antigravity (`agy`)**, and **Hermes** and prints where your tokens actually leaked over the last 14 days: fat MCP responses, verbose shell output, repeated file reads, and bloated sessions. Nothing is modified and no subprocesses are started. [agc audit](/agent_gc/features/audit/)
+
+## 2. Install the CLI
+
+To use `agc` across commands (`scan`, `tui`, `toggle`, `run`, `hooks`, `auto`), install it permanently:
 
 ```sh
 brew install dimitreee/tap/agent-gc
 ```
 
-No Homebrew? `npm i -g agent-gc-cli`. To try it without installing, `npx agent-gc-cli scan` — but the steps below need a permanent install. All options: [Install](/agent_gc/install/).
+No Homebrew? `npm i -g agent-gc-cli`. All options: [Install](/agent_gc/install/).
 
-## 2. Run an agent and leave the place clean
-
-Put `agc run --` in front of the command that starts your agent:
-
-```sh
-agc run -- claude -p "fix the failing test"
-```
-
-The agent runs as usual. When it exits, Agent GC ends the processes the run left running, deletes its temp files, removes the new worktrees with no work in them, and prints on standard error what it found and what it did:
-
-```
-agc run 7c3f992b: clean
-checked: processes (by marker), temp files, worktrees, build caches
-not checked: files outside the project, shared stores (Docker, uv, npm)
-```
-
-Commits, branches and files in the project are never touched. To only look, add `--mode report`; to make a job fail when the agent left anything, `--mode strict`. In CI, `--report agent-gc.json` writes the same report for a machine. [agc run](/agent_gc/features/run/)
-
-For the sessions you start yourself, `agc hooks on` does the same before and after every Claude Code session, without a wrapper. [Session hooks](/agent_gc/features/session-hooks/)
-
-The rest of this page is about your own machine.
-
-## 3. See your receipt
+## 3. See your start-cost receipt
 
 ```sh
 agc scan
@@ -54,14 +42,14 @@ agc scan
 - Each line below is one context source — a plugin, skill, MCP server or hook — heaviest first, with notes like *unused 30 days* or *duplicate*. [What the notes mean](/agent_gc/features/start-cost/#see-where-it-goes).
 - The last line is what Agent GC could clean up: old temp dirs, interrupted plugin installs, orphaned processes, merged worktrees, build caches of sessions that have ended.
 
-Nothing has been changed yet. `scan` only looks.
+Nothing has been changed yet. `scan` only looks and uses cached MCP probe data by default (pass `--probe` to size uncached stdio servers).
 
 ## 4. Switch something off
 
 The easiest way is the terminal screen:
 
 ```sh
-agc
+agc tui
 ```
 
 Arrows move, space switches a source off or on, `o` switches off everything unused for 30 days (after asking), `q` quits. The next session starts without it.
@@ -74,7 +62,19 @@ agc toggle claude:~/.claude mcp:global:meshy on
 
 `agc scan --json` lists the installation and source ids.
 
-## 5. Let it run on its own (optional)
+## 5. Run an agent and leave the place clean (optional)
+
+Put `agc run --` in front of the command that starts your agent:
+
+```sh
+agc run -- claude -p "fix the failing test"
+```
+
+When the agent exits, Agent GC ends the processes the run left running, deletes its temp files, removes empty worktrees, and prints what it found on standard error. [agc run](/agent_gc/features/run/)
+
+For sessions you start yourself, `agc hooks on` does the same before and after every Claude Code session without a wrapper. [Session hooks](/agent_gc/features/session-hooks/)
+
+## 6. Let it run on its own (optional)
 
 ```sh
 agc auto on

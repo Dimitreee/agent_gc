@@ -13,7 +13,7 @@ export default defineConfig({
 		starlight({
 			title: 'Agent GC',
 			description:
-				'Your coding agent pays for everything it loads before you type a word. Agent GC measures it, shows where it goes, and switches off what you do not use.',
+				'Find where your coding agents waste tokens across Claude Code, Antigravity (agy), and Hermes — switch off unused sources, and clean up what agents leave behind.',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/Dimitreee/agent_gc' }],
 			customCss: ['./src/styles/custom.css'],
 			head: [
@@ -28,9 +28,10 @@ export default defineConfig({
 				{
 					label: 'Features',
 					items: [
+						{ label: 'agc audit', slug: 'features/audit' },
+						{ label: 'Start cost & context sources', slug: 'features/start-cost' },
 						{ label: 'agc run', slug: 'features/run' },
 						{ label: 'Session hooks', slug: 'features/session-hooks' },
-						{ label: 'Start cost & context sources', slug: 'features/start-cost' },
 						{ label: 'Automatic cleaning', slug: 'features/cleaning' },
 						{ label: 'Repository budget', slug: 'features/repo-budget' },
 						{ label: 'agc top', slug: 'features/top' },

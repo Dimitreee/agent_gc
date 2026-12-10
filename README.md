@@ -108,6 +108,7 @@ The full rules, what is cleaned and when: [Automatic cleaning](https://dimitreee
 
 **https://dimitreee.github.io/agent_gc/**
 
+- [agc audit](https://dimitreee.github.io/agent_gc/features/audit/) — multi-agent token-waste audit across Claude Code, Antigravity (`agy`), and Hermes
 - [agc run](https://dimitreee.github.io/agent_gc/features/run/) — run an agent, end and delete what it left behind, report it with an exit status for CI
 - [Quick start](https://dimitreee.github.io/agent_gc/quick-start/) — install, see your own start cost, switch something off, in five minutes
 - [Start cost & context sources](https://dimitreee.github.io/agent_gc/features/start-cost/) — what the notes mean, switching off and back on, per-installation budget

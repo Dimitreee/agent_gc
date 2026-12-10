@@ -46,7 +46,7 @@ const rules = [
 		name: 'landing-numbers',
 		test(files) {
 			const html = files.get('index.html') ?? '';
-			for (const needle of ['68k', '31k', '−55%', 'agc scan']) {
+			for (const needle of ['npx agent-gc-cli', 'agc audit', '68k', '31k', '−55%', 'agc scan']) {
 				if (!html.includes(needle)) return `index.html: missing "${needle}"`;
 			}
 			return null;
@@ -57,11 +57,11 @@ const rules = [
 		test(files) {
 			const home = files.get('index.html') ?? '';
 			const qs = files.get('quick-start/index.html') ?? '';
-			// npx leaves no `agc` on PATH: offer a permanent npm install instead.
+			// Permanent install must be offered alongside zero-install npx.
 			if (!home.includes('npm i -g agent-gc-cli')) return 'index.html: npm tab must be "npm i -g agent-gc-cli"';
-			for (const [path, html] of [['index.html', home], ['quick-start/index.html', qs]]) {
-				if (/npx agent-gc-cli(?! scan)/.test(html)) return `${path}: bare "npx agent-gc-cli" is followed by agc commands that npx does not provide`;
-			}
+			if (!home.includes('npx agent-gc-cli')) return 'index.html: missing zero-install "npx agent-gc-cli"';
+			if (!qs.includes('npx agent-gc-cli')) return 'quick-start: missing zero-install "npx agent-gc-cli"';
+			if (!qs.includes('agc tui')) return 'quick-start: terminal screen command must be "agc tui"';
 			// A source switched off by hand comes back with toggle, not restore.
 			const back = qs.indexOf('Let it run on its own');
 			if (back < 0 || qs.indexOf('agc restore') < back) return 'quick-start: agc restore must only appear under automatic mode';
@@ -102,7 +102,7 @@ const rules = [
 		test(files) {
 			// Every command in USAGE (crates/cli/src/main.rs) must be documented.
 			const html = files.get('cli/index.html') ?? '';
-			const commands = ['scan', 'clean', 'top', 'restore', 'auto on', 'auto switch-off on', 'toggle', 'budget', 'budget repo', 'notify', 'sched on', 'sched release'];
+			const commands = ['audit', 'tui', 'scan', 'scan --probe', 'run', 'hooks on', 'clean', 'top', 'heap', 'restore', 'log', 'auto on', 'auto switch-off on', 'toggle', 'budget', 'budget repo', 'notify', 'limits on', 'sched on', 'sched release'];
 			for (const c of commands) {
 				if (!html.includes(`agc ${c}`)) return `cli/index.html: missing "agc ${c}"`;
 			}

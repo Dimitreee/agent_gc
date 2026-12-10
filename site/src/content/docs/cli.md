@@ -3,22 +3,43 @@ title: "CLI reference"
 description: "Every agc command and flag."
 ---
 
-`agc` with no arguments opens the same screen as the app, in the terminal: arrows move, space switches, `o` switches off everything unused for 30 days after asking, tab changes installation, `c` cleans, `q` quits.
+`agc` with no arguments (or `npx agent-gc-cli`) runs the multi-agent token-waste audit across Claude Code, Antigravity (`agy`), and Hermes. To open the interactive terminal screen, run `agc tui`.
 
 Installation ids look like `claude:~/.claude`; `agc scan --json` lists them, and the ids of every source.
 
 `agc --help` shows every command, `agc <command> --help` one of them; `--help` never runs anything. An option a command does not know is an error, so a typo such as `clean --dryrun` stops instead of cleaning.
 
-In a terminal, `scan`, `clean`, `budget repo` and `toggle … unused off` show a progress line on stderr while they work (what they are doing and for how long, e.g. `⠹ scanning · starting MCP servers to count their tools (3/12) · 4.1s`); it is erased before the results, and never appears when stderr is not a terminal.
+In a terminal, `scan`, `clean`, `budget repo` and `toggle … unused off` show a progress line on stderr while they work (it is erased before the results, and never appears when stderr is not a terminal).
+
+## agc audit
+
+```sh
+agc                           # default: last 14 days, all detected agents
+agc audit --days 30           # custom lookback window (--all for all history)
+agc audit --agent claude,agy  # filter by agent: claude, agy, hermes
+agc audit --json              # machine-readable report (version 1)
+agc audit --no-color          # disable ANSI colors
+```
+
+All flags also work without typing `audit` (e.g. `agc --days 30`, `agc --json`). Strictly local-only and read-only; never spawns subprocesses. See [agc audit](/agent_gc/features/audit/).
+
+## agc tui
+
+```sh
+agc tui
+```
+
+Opens the same interactive screen as the desktop app, in the terminal: arrows move, space switches a source off or on, `o` switches off everything unused for 30 days after asking, tab changes installation, `c` cleans, `q` quits.
 
 ## agc scan
 
 ```sh
-agc scan            # cost, top sources, cleanable items
+agc scan            # cost, top sources, cleanable items (cached MCP probes)
+agc scan --probe    # also start uncached stdio MCP servers to size their tools
 agc scan --json
 ```
 
-Start cost per installation, the heaviest sources with notes, what could be cleaned, what was switched off automatically (with restore ids) and, inside a repository with a budget file, its repo budget line. Changes no config and removes nothing. To size MCP servers it starts your configured stdio servers it has not counted in the last 24 hours; a repository's `.mcp.json` servers only in a folder you trusted in Claude Code.
+Start cost per installation, the heaviest sources with notes, what could be cleaned, what was switched off automatically (with restore ids) and, inside a repository with a budget file, its repo budget line. Changes no config and removes nothing. Uses cached MCP probe results by default so it never spawns stdio MCP servers unexpectedly; pass `--probe` to size uncached stdio servers (a repository's `.mcp.json` servers only in a folder you trusted in Claude Code).
 
 ## agc run
 
