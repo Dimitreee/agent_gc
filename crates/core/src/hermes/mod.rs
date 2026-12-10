@@ -29,7 +29,7 @@ use crate::agent::Agent;
 use crate::claude::measure::headline;
 use crate::claude::sources::{calibrate, estimate_tokens_n, source};
 use crate::config_edit::edit_text;
-use crate::mcp_probe::{probe_config, Probe};
+use crate::mcp_probe::Probe;
 use crate::model::{AgentKind, Flag, Installation, Measurement, Source, SourceKind};
 use crate::store::Store;
 

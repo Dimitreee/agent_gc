@@ -2,7 +2,37 @@
 
 [![CI](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml/badge.svg)](https://github.com/Dimitreee/agent_gc/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Dimitreee/agent_gc)](https://github.com/Dimitreee/agent_gc/releases/latest)
 
-Agent GC cleans up after coding agents and shows that it did.
+Find where your coding agents actually waste tokens — across **Claude Code**, **Antigravity (`agy`)**, and **Hermes** — switch off unused context sources, and clean up what agents leave behind. Local-only, read-only, zero telemetry.
+
+```sh
+npx agent-gc-cli
+```
+
+```text
+agc audit — last 14 days (Claude Code · Antigravity · Hermes)
+
+Agents:
+  Claude Code   144 sessions (+123 subagents) ·  6,822 turns · cache read 52% · ~$412
+  Antigravity    12 sessions                  ·    190 turns · cache read 68% · ~$14.20
+  Hermes          8 sessions                  ·     95 turns · cache read 41% · ~$3.80
+
+Spend (API list-price equiv): ~$430  |  Opus 87% · Sonnet 7% · Haiku 6%  |  subagents 18% of turns
+Cost share:  cache read 52%  ·  cache write 25%  ·  output 22%  ·  input 1%
+
+Top token leaks (tool output enters context once, re-read every later turn):
+  1. Verbose shell output   4.5M chars (38%) · top: git · 9 calls >20k
+  2. Fat MCP responses      3.8M chars (31%) · top: mcp:atlassian · 57 calls >20k
+  3. Repeated file reads    0.7M chars ( 6%) · 26 files read 2+× (31% of Read)
+  4. Bloated sessions       p90 max 143k ctx · 18 sessions >100k (hermes n/a)
+
+Next:
+  • Biggest win: trim mcp:atlassian responses (3.2M chars, 26% of tool output)
+  • Run `agc audit --days 30`, `agc audit --json`, or `agc scan` for start sources
+```
+
+- **Zero install:** `npx agent-gc-cli` (or `agc` once installed) reads local transcripts and SQLite state read-only and never spawns subprocesses.
+- **Flags:** `--days N` (default 14), `--all`, `--agent claude,agy,hermes`, `--json` (version 1 schema).
+- **Interactive screen:** `agc tui`.
 
 **Documentation:** https://dimitreee.github.io/agent_gc/
 
@@ -29,7 +59,7 @@ Agent GC is a small tray app for macOS and Linux that
 
 Agent GC looks only at what agents leave behind; for cleaning the rest of a Mac, Mole is a good general cleaner.
 
-Nothing leaves your machine. No telemetry, no network calls of its own. To look around it runs `git`, `ps` and, to count their tools, your configured stdio MCP servers (a repository's `.mcp.json` servers only in folders you trusted in Claude Code; remote servers are never contacted). A server started through `npx`/`uvx` may download its package, as it would in your agent. Opt-in features also run your own status line command (`limits`), `osascript`/`tmux` to type into a session you chose (`top`), and `launchctl`/`systemctl` for the login service (`auto on`).
+Nothing leaves your machine. No telemetry, no network calls of its own. `agc` (audit) reads local transcripts and SQLite databases read-only and never spawns subprocesses. `agc scan` uses cached MCP probe results by default; pass `--probe` to start configured stdio MCP servers to size uncached tool schemas (a repository's `.mcp.json` servers only in folders you trusted in Claude Code; remote servers are never contacted). Opt-in features also run your own status line command (`limits`), `osascript`/`tmux` to type into a session you chose (`top`), and `launchctl`/`systemctl` for the login service (`auto on`).
 
 Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`), **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers) and **Hermes Agent** (`$HERMES_HOME`: start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, live sessions in `agc top`). Cursor and Gemini CLI are next.
 
@@ -42,7 +72,7 @@ Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_
 ```sh
 brew install dimitreee/tap/agent-gc                 # CLI, macOS and Linux
 brew install --cask dimitreee/tap/agent-gc-app      # menu bar app, macOS
-npm i -g agent-gc-cli                               # or try once: npx agent-gc-cli scan
+npm i -g agent-gc-cli                               # or try once: npx agent-gc-cli
 curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
 ```
 
