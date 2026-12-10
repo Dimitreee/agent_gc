@@ -32,7 +32,7 @@ Every plugin, skill, MCP server and hook is listed, heaviest first. Its share is
 
 ## Switch off and back on
 
-Any source can be switched off and back on — in the app, in the terminal screen (`agc` with no arguments; space switches), or with `agc toggle`. Or everything unused for 30 days at once (`o` in the terminal screen, `agc toggle <install-id> unused off`). Nothing is deleted, and every config edit is backed up first.
+Any source can be switched off and back on — in the app, in the terminal screen (`agc tui`; space switches), or with `agc toggle`. Or everything unused for 30 days at once (`o` in the terminal screen, `agc toggle <install-id> unused off`). Nothing is deleted, and every config edit is backed up first.
 
 Once you turn on [automatic mode](/agent_gc/features/cleaning/), sources unused for 30 days are switched off for you, and each one can be brought back in one step.
 

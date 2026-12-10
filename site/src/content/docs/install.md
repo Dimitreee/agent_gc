@@ -5,13 +5,14 @@ description: "Homebrew, npm, curl or a direct download for macOS and Linux."
 
 
 ```sh
+npx agent-gc-cli                                    # try once without installing (token audit)
 brew install dimitreee/tap/agent-gc                 # CLI, macOS and Linux
+npm i -g agent-gc-cli                               # CLI via npm
 brew install --cask dimitreee/tap/agent-gc-app      # menu bar app, macOS
-npx agent-gc-cli                                    # or: npm i -g agent-gc-cli
 curl -fsSL https://raw.githubusercontent.com/Dimitreee/agent_gc/main/install.sh | sh
 ```
 
-The command is `agc` (`agc top`, `agc scan`, `agc run -- claude`); every way of installing gives you it. `agent-gc` is its full name and does the same, and settings that Agent GC writes for Claude Code always name `agent-gc`.
+The command is `agc` (`agc` for token audit, `agc tui`, `agc scan`, `agc top`, `agc run -- claude`); every permanent way of installing gives you it. `agent-gc` is its full name and does the same, and settings that Agent GC writes for Claude Code always name `agent-gc`.
 
 Or download the latest build straight from CI:
 

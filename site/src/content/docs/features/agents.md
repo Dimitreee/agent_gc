@@ -1,13 +1,22 @@
 ---
 title: "Supported agents"
-description: "Claude Code, Codex CLI and Hermes Agent today; Cursor and Gemini CLI next."
+description: "Claude Code, Antigravity (agy), Hermes Agent, and Codex CLI."
 ---
 
-Supported today: **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`), **Codex CLI** (`$CODEX_HOME`: start cost from its session rollouts, AGENTS.md, skills, MCP servers switched with Codex's own `enabled` key, orphaned MCP helpers) and **Hermes Agent** (`$HERMES_HOME`: start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, live sessions in `agc top`). Cursor and Gemini CLI are next.
+Supported today:
+
+- **Claude Code** (including several installs via `CLAUDE_CONFIG_DIR`): full support — `agc audit`, start cost, context sources, toggling, `agc top`, `agc heap`, `agc sched`, `agc hooks`, and build-cache/worktree cleanup.
+- **Antigravity (`agy`)**: `agc audit` across `~/.gemini/antigravity-cli/brain` and `~/.gemini/antigravity/brain` (per-turn tokens, cache read share, peak context, MCP/shell/read leaks).
+- **Hermes Agent** (`$HERMES_HOME`): `agc audit` (from read-only `state.db`), start cost of sessions caught at their first request, `SOUL.md`, skills switched through `skills.disabled`, MCP servers switched with Hermes' own `enabled` key, and live sessions in `agc top`.
+- **Codex CLI** (`$CODEX_HOME`): start cost from its session rollouts, `AGENTS.md`, skills, MCP servers switched with Codex's own `enabled` key, and orphaned MCP helpers.
 
 [`agc run`](/agent_gc/features/run/) is not tied to any of them: it wraps a command and works from the processes and files of that run, so it works with any agent. It also sets `CLAUDE_CODE_TMPDIR`, so Claude Code's own temp files land in the run's directory.
 
 `agc top` shows Claude Code and Hermes Agent sessions; `agc sched` works with Claude Code only. Build caches are attributed to Claude Code sessions only: a cache made in a Codex or Hermes session is not collected.
+
+## Antigravity (`agy`)
+
+`agc audit` discovers Antigravity conversations under `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl` and `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` (overridable via `AGY_BRAIN_DIRS`). It reads `PLANNER_RESPONSE` token counts and links subsequent tool-result steps back to `call_mcp_tool`, `run_command`, and `read_file`/`view_file` calls.
 
 ## Hermes Agent
 
