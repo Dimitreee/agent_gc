@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 pub mod aggregate;
+pub mod claude;
 pub mod pricing;
 
 pub const REPORT_VERSION: u32 = 1;
