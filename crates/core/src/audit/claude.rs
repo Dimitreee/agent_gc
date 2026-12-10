@@ -227,10 +227,11 @@ fn parse_transcript(path: &Path, cutoff: Option<DateTime<Utc>>) -> Option<RawSes
                         .get("tool_use_id")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    let (tk, label, fp) = pending
-                        .get(id)
-                        .cloned()
-                        .unwrap_or((ToolLeakKind::Other, "unknown".into(), None));
+                    let (tk, label, fp) = pending.get(id).cloned().unwrap_or((
+                        ToolLeakKind::Other,
+                        "unknown".into(),
+                        None,
+                    ));
                     tool_results.push(RawToolResult {
                         kind: tk,
                         label,

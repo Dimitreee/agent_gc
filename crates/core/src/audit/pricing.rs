@@ -97,7 +97,10 @@ pub fn lookup(model: &str) -> Option<ModelPrice> {
             output: 10.0,
         });
     }
-    if m.starts_with("gpt-5") || m.starts_with("gpt-4") || m.starts_with("o3") || m.starts_with("o4")
+    if m.starts_with("gpt-5")
+        || m.starts_with("gpt-4")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
     {
         if m.contains("mini") || m.contains("nano") {
             return Some(ModelPrice {

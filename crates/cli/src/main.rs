@@ -108,9 +108,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
     if args.is_empty()
         || args.first().map(String::as_str) == Some("audit")
-        || args
-            .first()
-            .is_some_and(|a| a.starts_with('-'))
+        || args.first().is_some_and(|a| a.starts_with('-'))
     {
         return audit::run(&args);
     }
@@ -120,9 +118,8 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Some("scan") => {
             let probe = has("--probe");
             if has("--json") {
-                let report = progress::while_running("scanning", || {
-                    engine.scan_with_probe(None, probe).0
-                });
+                let report =
+                    progress::while_running("scanning", || engine.scan_with_probe(None, probe).0);
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }

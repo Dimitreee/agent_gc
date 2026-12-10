@@ -135,13 +135,15 @@ pub fn collect_from_dir(dir: &Path, cutoff: Option<DateTime<Utc>>) -> AgentAudit
             }) {
                 for row in rows.flatten() {
                     let (sid, parent, model, calls, inp, cw, cr, out, actual, est) = row;
-                    let entry = sessions_map.entry(sid.clone()).or_insert_with(|| RawSession {
-                        id: sid,
-                        is_subagent: parent.is_some(),
-                        turns: Vec::new(),
-                        tool_results: Vec::new(),
-                        peak_context: None,
-                    });
+                    let entry = sessions_map
+                        .entry(sid.clone())
+                        .or_insert_with(|| RawSession {
+                            id: sid,
+                            is_subagent: parent.is_some(),
+                            turns: Vec::new(),
+                            tool_results: Vec::new(),
+                            peak_context: None,
+                        });
                     entry.turns.push(RawTurn {
                         model,
                         turn_count: calls,
@@ -176,13 +178,15 @@ pub fn collect_from_dir(dir: &Path, cutoff: Option<DateTime<Utc>>) -> AgentAudit
                 }
                 let (kind, label) = classify_hermes_tool(&tool_name);
                 let chars = content.chars().count();
-                let entry = sessions_map.entry(sid.clone()).or_insert_with(|| RawSession {
-                    id: sid,
-                    is_subagent: false,
-                    turns: Vec::new(),
-                    tool_results: Vec::new(),
-                    peak_context: None,
-                });
+                let entry = sessions_map
+                    .entry(sid.clone())
+                    .or_insert_with(|| RawSession {
+                        id: sid,
+                        is_subagent: false,
+                        turns: Vec::new(),
+                        tool_results: Vec::new(),
+                        peak_context: None,
+                    });
                 entry.tool_results.push(RawToolResult {
                     kind,
                     label,

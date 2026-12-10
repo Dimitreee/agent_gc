@@ -14,8 +14,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
 
     let mut opts = AuditOptions::default();
     let mut json = false;
-    let mut no_color = std::env::var_os("NO_COLOR").is_some()
-        || !std::io::stdout().is_terminal();
+    let mut no_color = std::env::var_os("NO_COLOR").is_some() || !std::io::stdout().is_terminal();
 
     let mut i = 0;
     while i < slice.len() {
@@ -40,9 +39,7 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
                 let mut parsed = Vec::new();
                 for part in val.split(',') {
                     let Some(a) = AgentKind::parse(part) else {
-                        anyhow::bail!(
-                            "unknown agent {part:?} (expected claude, agy, or hermes)"
-                        );
+                        anyhow::bail!("unknown agent {part:?} (expected claude, agy, or hermes)");
                     };
                     if !parsed.contains(&a) {
                         parsed.push(a);

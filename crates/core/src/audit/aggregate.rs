@@ -172,17 +172,13 @@ pub fn build(inputs: Vec<AgentAuditInput>, window_days: Option<u32>) -> AuditRep
                 let fat = usize::from(tr.chars > FAT_RESULT_CHARS);
                 match tr.kind {
                     ToolLeakKind::Mcp => {
-                        let e = mcp_acc
-                            .entry((tr.label, agent_key.clone()))
-                            .or_default();
+                        let e = mcp_acc.entry((tr.label, agent_key.clone())).or_default();
                         e.chars += tr.chars;
                         e.calls += 1;
                         e.fat_calls += fat;
                     }
                     ToolLeakKind::Shell => {
-                        let e = shell_acc
-                            .entry((tr.label, agent_key.clone()))
-                            .or_default();
+                        let e = shell_acc.entry((tr.label, agent_key.clone())).or_default();
                         e.chars += tr.chars;
                         e.calls += 1;
                         e.fat_calls += fat;
@@ -366,7 +362,7 @@ pub fn build(inputs: Vec<AgentAuditInput>, window_days: Option<u32>) -> AuditRep
             ),
         });
     }
-    tool_leaks.sort_by(|a, b| b.total_chars.cmp(&a.total_chars));
+    tool_leaks.sort_by_key(|a| std::cmp::Reverse(a.total_chars));
 
     if bloated_sessions.over_100k > 0 {
         let unavail = if bloated_sessions.unavailable_agents.is_empty() {
