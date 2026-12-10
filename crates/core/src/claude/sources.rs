@@ -51,6 +51,9 @@ pub enum Depth<'a> {
     /// is read for last use, and the estimates are calibrated against the
     /// installation's measured start cost (adding "system & other").
     Full,
+    /// Full transcripts and calibration, but cached MCP probe results only
+    /// (never spawns stdio MCP servers).
+    FullCached,
     /// For the session-start hook: cached MCP probe results only (an unknown
     /// server counts 0), hook output from `recent` only, no last use (no
     /// `Unused` flags, `complete` is false) and no calibration.
@@ -60,7 +63,8 @@ pub enum Depth<'a> {
 /// The sources, sized as `depth` allows; see [`sources_checked`].
 pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<Source>, bool) {
     let cfg = &inst.config_dir;
-    let full = matches!(depth, Depth::Full);
+    let full = matches!(depth, Depth::Full | Depth::FullCached);
+    let probe = matches!(depth, Depth::Full);
     let settings = read_json(&cfg.join("settings.json"));
     let enabled_map = settings["enabledPlugins"]
         .as_object()
@@ -78,7 +82,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
             complete: usage_complete,
         },
     ) = match depth {
-        Depth::Full => (recent_sessions(cfg), last_used(cfg, store)),
+        Depth::Full | Depth::FullCached => (recent_sessions(cfg), last_used(cfg, store)),
         Depth::Cheap { recent } => (
             newest_sessions(recent.to_vec()),
             Usage {
@@ -163,7 +167,7 @@ pub fn sources_with(inst: &Installation, store: &Store, depth: Depth) -> (Vec<So
             .into_iter()
             .flat_map(|(_, servers)| servers.into_iter().map(|(_, c)| c)),
     );
-    let probing = if full {
+    let probing = if probe {
         Probing::Start(store)
     } else {
         Probing::cached(store)

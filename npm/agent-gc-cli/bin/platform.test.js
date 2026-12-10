@@ -12,3 +12,10 @@ test("Linux x64 has a package, other platforms do not", () => {
   assert.equal(binaryPackage("linux", "arm64"), null);
   assert.equal(binaryPackage("win32", "x64"), null);
 });
+
+test("package.json exposes agent-gc-cli, agent-gc, and agc bins for npx", () => {
+  const pkg = require("../package.json");
+  assert.equal(pkg.bin["agent-gc-cli"], "bin/agent-gc.js");
+  assert.equal(pkg.bin["agent-gc"], "bin/agent-gc.js");
+  assert.equal(pkg.bin["agc"], "bin/agent-gc.js");
+});

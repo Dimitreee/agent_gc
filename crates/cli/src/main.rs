@@ -2,6 +2,7 @@
 //! `agent-gc restore [id]` and `agent-gc toggle`.
 
 mod args;
+mod audit;
 mod heap;
 mod heap_all;
 mod hooks_cmd;
@@ -105,12 +106,20 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         Ok(args::Check::Run) => {}
         Err(e) => anyhow::bail!(e),
     }
+    if args.is_empty()
+        || args.first().map(String::as_str) == Some("audit")
+        || args.first().is_some_and(|a| a.starts_with('-'))
+    {
+        return audit::run(&args);
+    }
     let engine = Engine::system()?;
     match args.first().map(String::as_str) {
-        None if std::io::IsTerminal::is_terminal(&std::io::stdout()) => tui::run(&engine),
-        None | Some("scan") => {
+        Some("tui") => tui::run(&engine),
+        Some("scan") => {
+            let probe = has("--probe");
             if has("--json") {
-                let report = progress::while_running("scanning", || engine.scan());
+                let report =
+                    progress::while_running("scanning", || engine.scan_with_probe(None, probe).0);
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
@@ -122,7 +131,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             let file = here.as_deref().map(agent_gc_core::budget::read_budget);
             let budgeted = matches!(file, Some(agent_gc_core::budget::BudgetFile::Budget(_)));
             let (report, here_budget) = progress::while_running("scanning", || {
-                engine.scan_here(here.as_deref().filter(|_| budgeted))
+                engine.scan_with_probe(here.as_deref().filter(|_| budgeted), probe)
             });
             for inst in &report.installs {
                 let cost = inst

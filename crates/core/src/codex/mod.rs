@@ -26,7 +26,7 @@ use crate::agent::Agent;
 use crate::claude::measure::headline;
 use crate::claude::sources::{calibrate, estimate_tokens_n, source};
 use crate::config_edit::edit_text;
-use crate::mcp_probe::{probe_config, Probe};
+use crate::mcp_probe::Probe;
 use crate::model::{AgentKind, Flag, Installation, Measurement, Source, SourceKind};
 use crate::store::Store;
 
@@ -213,6 +213,14 @@ fn skills(dir: &Path) -> Vec<(String, usize)> {
 }
 
 pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
+    sources_with_probe(inst, &crate::mcp_probe::Probing::Start(store))
+}
+
+pub fn sources_cached(inst: &Installation, store: &Store) -> Vec<Source> {
+    sources_with_probe(inst, &crate::mcp_probe::Probing::cached(store))
+}
+
+fn sources_with_probe(inst: &Installation, probing: &crate::mcp_probe::Probing) -> Vec<Source> {
     let dir = &inst.config_dir;
     let mut list = vec![];
     if let Some((name, chars)) = instructions(dir) {
@@ -240,16 +248,17 @@ pub fn sources(inst: &Installation, store: &Store) -> Vec<Source> {
     for (name, cfg, on) in mcp_servers(dir) {
         let mut flags = vec![];
         let tokens = if on {
-            match probe_config(&cfg, store) {
-                Probe::Tools { schema_chars, .. } => estimate_tokens_n(schema_chars),
-                Probe::Failed(_) => {
+            match probing.get(&cfg) {
+                Some(Probe::Tools { schema_chars, .. }) => estimate_tokens_n(schema_chars),
+                Some(Probe::Failed(_)) => {
                     flags.push(Flag::NotConnecting);
                     0
                 }
-                Probe::Remote => {
+                Some(Probe::Remote) => {
                     flags.push(Flag::Remote);
                     0
                 }
+                None => 0,
             }
         } else {
             0
@@ -324,6 +333,10 @@ impl Agent for CodexAgent {
     }
     fn sources(&self, inst: &Installation, store: &Store) -> Vec<Source> {
         sources(inst, store)
+    }
+
+    fn sources_cached(&self, inst: &Installation, store: &Store) -> Vec<Source> {
+        sources_cached(inst, store)
     }
     fn set_enabled(
         &self,
