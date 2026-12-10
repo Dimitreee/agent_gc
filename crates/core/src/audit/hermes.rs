@@ -76,49 +76,83 @@ pub fn collect_from_dir(dir: &Path, cutoff: Option<DateTime<Utc>>) -> AgentAudit
     let mut sessions_map: HashMap<String, RawSession> = HashMap::new();
 
     // 1. Usage rows from session_model_usage joined with sessions.
-    let usage_sql = "SELECT u.session_id, s.parent_session_id,
-                            COALESCE(u.model, ''),
-                            COALESCE(u.input_tokens, 0),
-                            COALESCE(u.cache_write_tokens, 0),
-                            COALESCE(u.cache_read_tokens, 0),
-                            COALESCE(u.output_tokens, 0),
-                            u.actual_cost_usd,
-                            u.estimated_cost_usd
-                     FROM session_model_usage u
-                     LEFT JOIN sessions s ON s.id = u.session_id
-                     WHERE u.last_seen IS NULL OR u.last_seen >= ?1";
-    if let Ok(mut stmt) = db.prepare(usage_sql) {
-        if let Ok(rows) = stmt.query_map([cutoff_ts], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?.max(0) as u64,
-                r.get::<_, i64>(4)?.max(0) as u64,
-                r.get::<_, i64>(5)?.max(0) as u64,
-                r.get::<_, i64>(6)?.max(0) as u64,
-                r.get::<_, Option<f64>>(7)?,
-                r.get::<_, Option<f64>>(8)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                let (sid, parent, model, inp, cw, cr, out, actual, est) = row;
-                let entry = sessions_map.entry(sid.clone()).or_insert_with(|| RawSession {
-                    id: sid,
-                    is_subagent: parent.is_some(),
-                    turns: Vec::new(),
-                    tool_results: Vec::new(),
-                    peak_context: None,
-                });
-                entry.turns.push(RawTurn {
-                    model,
-                    input_tokens: inp,
-                    cache_write_tokens: cw,
-                    cache_read_tokens: cr,
-                    output_tokens: out,
-                    context_tokens: None,
-                    explicit_cost_usd: actual.or(est),
-                });
+    // Check available columns so older Hermes schemas lacking actual_cost_usd
+    // or estimated_cost_usd still return token usage.
+    let cols: Vec<String> = db
+        .prepare("PRAGMA table_info(session_model_usage)")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let has_col = |name: &str| cols.iter().any(|c| c == name);
+    if !cols.is_empty() {
+        let calls_expr = if has_col("api_call_count") {
+            "COALESCE(u.api_call_count, 1)"
+        } else {
+            "1"
+        };
+        let actual_expr = if has_col("actual_cost_usd") {
+            "u.actual_cost_usd"
+        } else {
+            "NULL"
+        };
+        let est_expr = if has_col("estimated_cost_usd") {
+            "u.estimated_cost_usd"
+        } else {
+            "NULL"
+        };
+        let usage_sql = format!(
+            "SELECT u.session_id, s.parent_session_id,
+                    COALESCE(u.model, ''),
+                    {calls_expr},
+                    COALESCE(u.input_tokens, 0),
+                    COALESCE(u.cache_write_tokens, 0),
+                    COALESCE(u.cache_read_tokens, 0),
+                    COALESCE(u.output_tokens, 0),
+                    {actual_expr},
+                    {est_expr}
+             FROM session_model_usage u
+             LEFT JOIN sessions s ON s.id = u.session_id
+             WHERE u.last_seen IS NULL OR u.last_seen >= ?1"
+        );
+        if let Ok(mut stmt) = db.prepare(&usage_sql) {
+            if let Ok(rows) = stmt.query_map([cutoff_ts], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?.max(1) as usize,
+                    r.get::<_, i64>(4)?.max(0) as u64,
+                    r.get::<_, i64>(5)?.max(0) as u64,
+                    r.get::<_, i64>(6)?.max(0) as u64,
+                    r.get::<_, i64>(7)?.max(0) as u64,
+                    r.get::<_, Option<f64>>(8)?,
+                    r.get::<_, Option<f64>>(9)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (sid, parent, model, calls, inp, cw, cr, out, actual, est) = row;
+                    let entry = sessions_map.entry(sid.clone()).or_insert_with(|| RawSession {
+                        id: sid,
+                        is_subagent: parent.is_some(),
+                        turns: Vec::new(),
+                        tool_results: Vec::new(),
+                        peak_context: None,
+                    });
+                    entry.turns.push(RawTurn {
+                        model,
+                        turn_count: calls,
+                        input_tokens: inp,
+                        cache_write_tokens: cw,
+                        cache_read_tokens: cr,
+                        output_tokens: out,
+                        context_tokens: None,
+                        explicit_cost_usd: actual.or(est),
+                    });
+                }
             }
         }
     }
@@ -213,7 +247,9 @@ mod tests {
         assert!(!main.is_subagent);
         assert!(sub.is_subagent);
         assert_eq!(main.turns.len(), 1);
+        assert_eq!(main.turns[0].turn_count, 10);
         assert_eq!(main.turns[0].explicit_cost_usd, Some(0.42));
+        assert_eq!(sub.turns[0].turn_count, 4);
         assert_eq!(sub.turns[0].explicit_cost_usd, Some(0.05));
         assert!(main
             .tool_results
@@ -236,5 +272,30 @@ mod tests {
         drop(conn);
         let out2 = collect_from_dir(bare.path(), None);
         assert!(out2.sessions.is_empty());
+    }
+
+    #[test]
+    fn hermes_falls_back_when_actual_cost_column_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, parent_session_id TEXT);
+             CREATE TABLE session_model_usage (
+                session_id TEXT, model TEXT, api_call_count INTEGER,
+                input_tokens INTEGER, output_tokens INTEGER,
+                cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+                estimated_cost_usd REAL, last_seen REAL
+             );
+             INSERT INTO sessions VALUES ('old1', NULL);
+             INSERT INTO session_model_usage VALUES
+                ('old1', 'claude-sonnet-4-6', 7, 2000, 400, 8000, 0, 0.19, 1800000000.0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let out = collect_from_dir(dir.path(), None);
+        assert_eq!(out.sessions.len(), 1);
+        assert_eq!(out.sessions[0].turns[0].turn_count, 7);
+        assert_eq!(out.sessions[0].turns[0].explicit_cost_usd, Some(0.19));
     }
 }

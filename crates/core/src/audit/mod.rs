@@ -81,6 +81,7 @@ pub enum ToolLeakKind {
 #[derive(Clone, Debug)]
 pub struct RawTurn {
     pub model: String,
+    pub turn_count: usize,
     pub input_tokens: u64,
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,

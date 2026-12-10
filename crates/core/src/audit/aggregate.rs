@@ -106,9 +106,10 @@ pub fn build(inputs: Vec<AgentAuditInput>, window_days: Option<u32>) -> AuditRep
         let mut a_unpriced: BTreeSet<String> = BTreeSet::new();
 
         for sess in input.sessions {
+            let sess_turn_sum: usize = sess.turns.iter().map(|t| t.turn_count.max(1)).sum();
             if sess.is_subagent {
                 a_subagents += 1;
-                subagent_turns += sess.turns.len();
+                subagent_turns += sess_turn_sum;
             } else {
                 a_sessions += 1;
                 if input.supports_peak_context {
@@ -119,7 +120,8 @@ pub fn build(inputs: Vec<AgentAuditInput>, window_days: Option<u32>) -> AuditRep
             }
 
             for t in sess.turns {
-                a_turns += 1;
+                let tc = t.turn_count.max(1);
+                a_turns += tc;
                 a_in += t.input_tokens;
                 a_cw += t.cache_write_tokens;
                 a_cr += t.cache_read_tokens;
@@ -155,7 +157,7 @@ pub fn build(inputs: Vec<AgentAuditInput>, window_days: Option<u32>) -> AuditRep
                 }
 
                 let m = models_acc.entry(t.model).or_default();
-                m.turns += 1;
+                m.turns += tc;
                 m.input_tokens += t.input_tokens;
                 m.cache_write_tokens += t.cache_write_tokens;
                 m.cache_read_tokens += t.cache_read_tokens;
@@ -387,42 +389,53 @@ pub fn build(inputs: Vec<AgentAuditInput>, window_days: Option<u32>) -> AuditRep
         });
     }
 
-    // Pick single largest named offender for Next: Biggest win.
+    // Pick single largest actionable offender across MCP, shell, and repeated reads.
+    let fmt_c = |n: usize| -> String {
+        if n >= 1_000_000 {
+            format!("{:.1}M", n as f64 / 1_000_000.0)
+        } else if n >= 1_000 {
+            format!("{:.0}k", n as f64 / 1_000.0)
+        } else {
+            format!("{n}")
+        }
+    };
     let mut next_actions: Vec<String> = Vec::new();
-    let best_mcp = mcp_servers.first();
-    let best_shell = shell_commands.first();
-    match (best_mcp, best_shell) {
-        (Some(m), Some(s)) if m.chars >= s.chars => {
-            next_actions.push(format!(
-                "Biggest win: trim {} responses ({:.1}M chars, {:.0}% of tool output)",
+    let mut candidates: Vec<(usize, String)> = Vec::new();
+    if let Some(m) = mcp_servers.first() {
+        candidates.push((
+            m.chars,
+            format!(
+                "Biggest win: trim {} responses ({} chars, {:.0}% of tool output)",
                 m.name,
-                m.chars as f64 / 1e6,
+                fmt_c(m.chars),
                 m.share_pct
-            ));
-        }
-        (_, Some(s)) => {
-            next_actions.push(format!(
-                "Biggest win: trim `{}` shell output ({:.1}M chars, {:.0}% of tool output)",
+            ),
+        ));
+    }
+    if let Some(s) = shell_commands.first() {
+        candidates.push((
+            s.chars,
+            format!(
+                "Biggest win: trim `{}` shell output ({} chars, {:.0}% of tool output)",
                 s.name,
-                s.chars as f64 / 1e6,
+                fmt_c(s.chars),
                 s.share_pct
-            ));
-        }
-        (Some(m), None) => {
-            next_actions.push(format!(
-                "Biggest win: trim {} responses ({:.1}M chars, {:.0}% of tool output)",
-                m.name,
-                m.chars as f64 / 1e6,
-                m.share_pct
-            ));
-        }
-        (None, None) if repeated_reads.wasted_chars > 0 => {
-            next_actions.push(format!(
-                "Biggest win: avoid re-reading {} files ({:.0}% of Read output)",
-                repeated_reads.files, repeated_reads.pct_of_reads
-            ));
-        }
-        _ => {}
+            ),
+        ));
+    }
+    if repeated_reads.wasted_chars > 0 {
+        candidates.push((
+            repeated_reads.wasted_chars,
+            format!(
+                "Biggest win: avoid re-reading {} files ({} chars, {:.0}% of Read output)",
+                repeated_reads.files,
+                fmt_c(repeated_reads.wasted_chars),
+                repeated_reads.pct_of_reads
+            ),
+        ));
+    }
+    if let Some((_, msg)) = candidates.into_iter().max_by_key(|(chars, _)| *chars) {
+        next_actions.push(msg);
     }
 
     let subagent_turn_pct = if total_turns > 0 {
@@ -461,6 +474,7 @@ mod tests {
     fn turn(model: &str, input: u64, cw: u64, cr: u64, out: u64) -> RawTurn {
         RawTurn {
             model: model.to_string(),
+            turn_count: 1,
             input_tokens: input,
             cache_write_tokens: cw,
             cache_read_tokens: cr,
@@ -632,5 +646,50 @@ mod tests {
         );
         assert_eq!(report.bloated_sessions.unavailable_agents, vec!["hermes"]);
         assert!(report.bloated_sessions.covered_agents.is_empty());
+    }
+
+    #[test]
+    fn biggest_win_picks_repeated_reads_when_largest_and_formats_k_chars() {
+        let report = build(
+            vec![AgentAuditInput {
+                agent: AgentKind::Claude,
+                supports_peak_context: true,
+                cross_window_cumulative: false,
+                sessions: vec![RawSession {
+                    id: "s1".into(),
+                    is_subagent: false,
+                    turns: vec![turn("claude-opus-5-5", 0, 1_000, 1_000, 100)],
+                    tool_results: vec![
+                        RawToolResult {
+                            kind: ToolLeakKind::Shell,
+                            label: "ls".into(),
+                            chars: 50,
+                            file_path: None,
+                        },
+                        RawToolResult {
+                            kind: ToolLeakKind::Read,
+                            label: "Read".into(),
+                            chars: 40_000,
+                            file_path: Some("/big.rs".into()),
+                        },
+                        RawToolResult {
+                            kind: ToolLeakKind::Read,
+                            label: "Read".into(),
+                            chars: 40_000,
+                            file_path: Some("/big.rs".into()),
+                        },
+                    ],
+                    peak_context: Some(2_000),
+                }],
+            }],
+            Some(14),
+        );
+        assert!(!report.next_actions.is_empty());
+        assert!(
+            report.next_actions[0].contains("re-reading"),
+            "got: {}",
+            report.next_actions[0]
+        );
+        assert!(!report.next_actions[0].contains("0.0M"));
     }
 }

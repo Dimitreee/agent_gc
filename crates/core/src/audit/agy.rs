@@ -139,6 +139,7 @@ fn parse_transcript(path: &Path, cutoff: Option<DateTime<Utc>>) -> Option<RawSes
                     .to_string();
                 turns.push(RawTurn {
                     model,
+                    turn_count: 1,
                     input_tokens: input,
                     cache_write_tokens: 0,
                     cache_read_tokens: cr,

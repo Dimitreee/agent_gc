@@ -136,15 +136,27 @@ pub fn render(report: &AuditReport, color: bool) -> String {
         } else {
             String::new()
         };
+        let all_unpriced = a.cost_usd == 0.0 && !a.unpriced_models.is_empty();
+        let cache_str = if all_unpriced {
+            "n/a".to_string()
+        } else {
+            format!("{:>2.0}%", a.cost_shares.cache_read_pct)
+        };
+        let cost_str = if all_unpriced {
+            "unpriced".to_string()
+        } else if !a.unpriced_models.is_empty() {
+            format!(
+                "{} (+{} unpriced)",
+                fmt_usd(a.cost_usd),
+                a.unpriced_models.len()
+            )
+        } else {
+            fmt_usd(a.cost_usd)
+        };
         let _ = writeln!(
             out,
-            "  {:<12} {:>4} sessions{:<18} · {:>6} turns · cache read {:>2.0}% · {}",
-            a.label,
-            a.sessions,
-            subs,
-            a.turns,
-            a.cost_shares.cache_read_pct,
-            fmt_usd(a.cost_usd)
+            "  {:<12} {:>4} sessions{:<18} · {:>6} turns · cache read {:>3} · {}",
+            a.label, a.sessions, subs, a.turns, cache_str, cost_str
         );
     }
 
@@ -177,24 +189,33 @@ pub fn render(report: &AuditReport, color: bool) -> String {
     } else {
         String::new()
     };
+    let all_global_unpriced = report.total_cost_usd == 0.0 && !report.unpriced_models.is_empty();
+    let spend_str = if all_global_unpriced {
+        format!("unpriced ({} models)", report.unpriced_models.len())
+    } else {
+        format!("{}{unpriced}", fmt_usd(report.total_cost_usd))
+    };
     let _ = writeln!(
         out,
-        "\n{bold}Spend (API list-price equiv):{reset} {yellow}{}{reset}{unpriced}{}{sub_part}",
-        fmt_usd(report.total_cost_usd),
+        "\n{bold}Spend (API list-price equiv):{reset} {yellow}{spend_str}{reset}{}{sub_part}",
         if model_parts.is_empty() {
             String::new()
         } else {
             format!("  |  {}", model_parts.join(" · "))
         }
     );
-    let _ = writeln!(
-        out,
-        "{bold}Cost share:{reset}  cache read {:.0}%  ·  cache write {:.0}%  ·  output {:.0}%  ·  input {:.0}%",
-        report.cost_shares.cache_read_pct,
-        report.cost_shares.cache_write_pct,
-        report.cost_shares.output_pct,
-        report.cost_shares.input_pct
-    );
+    if all_global_unpriced {
+        let _ = writeln!(out, "{bold}Cost share:{reset}  n/a (unpriced models)");
+    } else {
+        let _ = writeln!(
+            out,
+            "{bold}Cost share:{reset}  cache read {:.0}%  ·  cache write {:.0}%  ·  output {:.0}%  ·  input {:.0}%",
+            report.cost_shares.cache_read_pct,
+            report.cost_shares.cache_write_pct,
+            report.cost_shares.output_pct,
+            report.cost_shares.input_pct
+        );
+    }
 
     if !report.top_leaks.is_empty() {
         let _ = writeln!(
@@ -255,6 +276,7 @@ mod tests {
                 is_subagent: false,
                 turns: vec![RawTurn {
                     model: "claude-opus-5-5".into(),
+                    turn_count: 1,
                     input_tokens: 100,
                     cache_write_tokens: 50_000,
                     cache_read_tokens: 500_000,
@@ -280,6 +302,7 @@ mod tests {
                 is_subagent: false,
                 turns: vec![RawTurn {
                     model: "claude-sonnet-4-6".into(),
+                    turn_count: 1,
                     input_tokens: 1_000,
                     cache_write_tokens: 0,
                     cache_read_tokens: 5_000,
@@ -299,5 +322,37 @@ mod tests {
         assert!(out.contains("Top token leaks"));
         assert!(out.contains("hermes n/a"));
         assert!(out.contains("Next:"));
+    }
+
+    #[test]
+    fn render_unpriced_only_agent_shows_na_not_zero_usd() {
+        let report = aggregate::build(
+            vec![AgentAuditInput {
+                agent: AgentKind::Hermes,
+                supports_peak_context: false,
+                cross_window_cumulative: true,
+                sessions: vec![RawSession {
+                    id: "u1".into(),
+                    is_subagent: false,
+                    turns: vec![RawTurn {
+                        model: "custom-local-llm".into(),
+                        turn_count: 5,
+                        input_tokens: 10_000,
+                        cache_write_tokens: 0,
+                        cache_read_tokens: 20_000,
+                        output_tokens: 1_000,
+                        context_tokens: None,
+                        explicit_cost_usd: None,
+                    }],
+                    tool_results: vec![],
+                    peak_context: None,
+                }],
+            }],
+            Some(14),
+        );
+        let out = render(&report, false);
+        assert!(out.contains("unpriced"), "got:\n{out}");
+        assert!(out.contains("n/a"), "got:\n{out}");
+        assert!(!out.contains("~$0.000"), "got:\n{out}");
     }
 }
