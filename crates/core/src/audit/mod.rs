@@ -7,6 +7,7 @@ use serde::Serialize;
 pub mod aggregate;
 pub mod agy;
 pub mod claude;
+pub mod hermes;
 pub mod pricing;
 
 pub const REPORT_VERSION: u32 = 1;
@@ -209,4 +210,23 @@ pub struct AuditReport {
     pub bloated_sessions: BloatedSessionsSummary,
     pub top_leaks: Vec<TopLeak>,
     pub next_actions: Vec<String>,
+}
+
+/// Run a multi-agent token-waste audit for the selected agents and lookback window.
+pub fn run(opts: &AuditOptions) -> AuditReport {
+    let cutoff = opts
+        .days
+        .map(|d| opts.now - chrono::Duration::days(i64::from(d)));
+    let mut inputs = Vec::new();
+    for agent in &opts.agents {
+        let input = match agent {
+            AgentKind::Claude => claude::collect(cutoff),
+            AgentKind::Agy => agy::collect(cutoff),
+            AgentKind::Hermes => hermes::collect(cutoff),
+        };
+        if !input.sessions.is_empty() {
+            inputs.push(input);
+        }
+    }
+    aggregate::build(inputs, opts.days)
 }
